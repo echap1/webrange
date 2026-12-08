@@ -18,7 +18,7 @@
 // as they are and the receiving guest accepts them (kwnet marks received
 // frames CHECKSUM_UNNECESSARY); a capture will need them fixed up.
 
-import { createDhcp, createStack } from "../vendor/tcpip/dist/tcpip.mjs";
+import { createDhcp, createStack } from "../vendor/deps/dist/deps.mjs";
 
 export const ip4 = (s) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
 export const ip4str = (n) => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;

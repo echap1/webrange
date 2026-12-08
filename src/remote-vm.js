@@ -90,6 +90,16 @@ export class RemoteVm {
 		return pty;
 	}
 
+	/** A store path the page kept in memory (no OPFS): give this box its own copy. */
+	addStorePath(path) {
+		this.worker.postMessage({ t: "store-add", path });
+	}
+
+	/** The page installed paths into OPFS: drop cached "not there" answers. */
+	refreshStore() {
+		this.worker.postMessage({ t: "store-refresh" });
+	}
+
 	terminate() {
 		this.worker.terminate();
 	}

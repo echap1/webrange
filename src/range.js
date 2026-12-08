@@ -7,7 +7,8 @@
 //     boxes: [{ name, distro, color, memoryMiB?,
 //               nics: [{ net, ip }],          // first NIC only for now (kwnet is one eth0)
 //               init?: "shell script run as root once the network is up",
-//               packages?: ["pkg", ...] }],   // reserved: nix / apk packages, later
+//               packages?: ["nmap", "python3@3.12.4", "/nix/store/<hash>-name"] }],
+//                 // Nix packages for aarch64-linux, from the shared store (nix-store.js)
 //   }
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
@@ -22,6 +23,7 @@ export const DEFAULT_RANGE = {
 			distro: "alpine",
 			color: "#d9480f",
 			nics: [{ net: "lan", ip: "10.10.0.10" }],
+			packages: ["nmap", "tcpdump"],
 			init: "echo 'attacker ready'",
 		},
 		{

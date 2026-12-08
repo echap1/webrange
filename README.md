@@ -6,16 +6,17 @@ compiled to WebAssembly) booted in the page, and the boxes are joined by a
 virtual Ethernet switch written in JavaScript. There is no backend: the
 page is static files, and the range itself is encoded in the URL fragment.
 
-Milestone 1 (this commit): two Alpine boxes, `attacker` (10.10.0.10) and
-`target` (10.10.0.20), each with its own colour-labelled terminal window,
-on one switched LAN. They ping each other, resolve each other by name, and
-`target` serves a toy HTTP page on port 80.
+The default range: two Alpine boxes, `attacker` (10.10.0.10, with `nmap`
+and `tcpdump` from Nix) and `target` (10.10.0.20, serving a toy HTTP page
+on port 80), each with its own colour-labelled terminal window, on one
+switched LAN.
 
 ## Run it
 
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
-the unkernel SDK and kernel, tcpip.js (bundled with esbuild from
-`nix/tcpip/package-lock.json`), xterm.js and the Alpine image, plus Node and
+the unkernel SDK and kernel, the npm deps (tcpip.js, fzstd, xzwasm,
+bundled with esbuild from `nix/deps/package-lock.json`), Trynix's Nix
+client modules, xterm.js and the Alpine image, plus Node and
 Chromium for development. There is no npm install step.
 
 ```sh
@@ -36,7 +37,9 @@ to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
 
 The smoke test boots the range in headless Chromium, pings both ways,
 resolves names, fetches `target`'s web page, pushes 8 MiB of TCP across
-the bridge, and types into both terminal windows.
+the bridge, runs `nmap` from the Nix store against `target`, reloads to
+check the store came from OPFS (zero NAR downloads), and types into both
+terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
 
 ## How it fits together
 
@@ -62,6 +65,21 @@ the bridge, and types into both terminal windows.
 - **Range spec** (`src/range.js`): networks, boxes, IPs, colours and an
   init script per box. Stored in the fragment as
   `#r=base64url(deflate-raw(JSON))`; "Copy range link" shares it.
+- **Nix packages** (`src/nix-store.js`, `src/store-fs.js`). A box's
+  `packages` (names, `name@version`, or store paths) are aarch64-linux
+  store paths fetched straight from cache.nixos.org (it serves CORS) by the
+  page, using [Trynix](https://github.com/fzakaria/trynix)'s client
+  modules, vendored unmodified at a pinned rev (closure walk, Ed25519
+  signature and NAR hash checks, NAR parsing, nixpkgs-multiverse lookups).
+  Names in `vendor/pins.json` (built by the flake from its own nixpkgs)
+  need no lookup; others go to the multiverse index. Each store path is
+  unpacked once into **one shared store in OPFS**, which every box's worker
+  serves into its guest read-only at `/nix/store` over 9p; programs are
+  linked into `/usr/local/bin`. A second visit downloads nothing.
+  The page asks `navigator.storage.persist()` so the browser doesn't evict
+  the store. Where OPFS is unavailable (private windows, blocked site
+  data) or fills up, paths are kept in memory and copied to each box for
+  that page load instead; the status bar says which.
 - **Windows.** Each terminal is a login shell on its own pty (`vm.spawn()`),
   in a window whose frame and title bar carry the box's colour and name,
   Qubes-style. `+` opens another terminal on the same box.
@@ -79,10 +97,12 @@ the bridge, and types into both terminal windows.
   cross-origin isolation headers.
 - One NIC per box (kwnet is a single `eth0`); multi-homed routers need
   VLANs or a second device.
-- Not yet: Nix packages (Trynix-style), GUI windows (Wayland via unkernel's
-  display), Wireshark.
+- The store is written from the page with `createWritable()`, which Safari
+  lacks on the main thread; Safari falls back to the in-memory store.
+- Not yet: lazy download-on-first-use (Trynix has it), GUI windows
+  (Wayland via unkernel's display), Wireshark.
 
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; xterm.js and tcpip.js are MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0; xterm.js, tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.

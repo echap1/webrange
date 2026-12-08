@@ -2,8 +2,14 @@
   description = "WebRange: a serverless, in-browser cyber range of networked Linux boxes (unkernel)";
 
   inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
+  # Trynix's page-side Nix client (MIT): narinfo/closure walk, signature
+  # and NAR-hash checks, NAR parsing, nixpkgs-multiverse lookups.
+  inputs.trynix = {
+    url = "git+https://github.com/fzakaria/trynix?rev=4891a14f1ee9bb5e438be13158e9a75f5c223a5e&shallow=1";
+    flake = false;
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, trynix }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -31,23 +37,48 @@
         };
       };
 
-      # tcpip.js (lwIP in wasm: the bridge between boxes) and @tcpip/dhcp,
-      # bundled into one browser module. Deps pinned by nix/tcpip/package-lock.json.
-      tcpipFor = pkgs: pkgs.buildNpmPackage {
-        pname = "webrange-tcpip";
-        version = "0.4.1";
-        src = ./nix/tcpip;
-        npmDepsHash = "sha256-qPVGtclSR3O1oogC+a57puK2iW/75j5DGAg8S0PlfOQ=";
+      # npm deps bundled into one browser module (nix/deps, pinned by its
+      # package-lock.json): tcpip.js + @tcpip/dhcp (the bridge between
+      # boxes), fzstd and xzwasm (NAR decompression). xzwasm gets Trynix's
+      # fix for its reused output buffer.
+      depsFor = pkgs: pkgs.buildNpmPackage {
+        pname = "webrange-deps";
+        version = "1";
+        src = ./nix/deps;
+        npmDepsHash = "sha256-mXAQWdjKU9Oj2z09oHck4niUdCjY0IANxFvF1aqJvHY=";
         nativeBuildInputs = [ pkgs.esbuild ];
         dontNpmBuild = true;
         installPhase = ''
+          for p in ${trynix}/patches/xzwasm/*.patch; do patch -p1 -d node_modules/xzwasm/dist/package < "$p"; done
           mkdir -p $out/dist
           esbuild entry.js --bundle --format=esm --platform=browser \
-            --external:fs --external:stream --external:node:* --outfile=$out/dist/tcpip.mjs
+            --external:fs --external:stream --external:node:* --outfile=$out/dist/deps.mjs
           cp node_modules/tcpip/tcpip.wasm $out/tcpip.wasm
-          cp node_modules/tcpip/LICENSE $out/LICENSE
         '';
       };
+
+      # The Trynix modules WebRange reuses, unmodified, beside our config.js.
+      trynixModules = [ "cache.js" "closure.js" "hash.js" "multiverse.js" "nar.js" "substituters.js" ];
+      trynixFor = pkgs: pkgs.runCommand "webrange-trynix" { } ''
+        mkdir -p $out
+        for m in ${toString trynixModules}; do cp ${trynix}/site/js/$m $out/; done
+        cp ${./nix/trynix/config.js} $out/config.js
+        mkdir -p $out/site-cache && echo '{"paths":[],"drivers":[]}' > $out/site-cache/drivers.json
+        cp ${trynix}/LICENSE $out/LICENSE
+      '';
+
+      # Package names a range can use without any index lookup: each name's
+      # aarch64-linux store path in the pinned nixpkgs (unkernel boxes run
+      # aarch64). Other names resolve through the nixpkgs-multiverse index.
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" ];
+      pinsFor = pkgs:
+        let a = nixpkgs.legacyPackages.aarch64-linux; in
+        pkgs.writeText "pins.json" (builtins.toJSON {
+          system = "aarch64-linux";
+          nixpkgs = nixpkgs.rev or "unknown";
+          packages = nixpkgs.lib.genAttrs pinnedPackages (n:
+            let p = if n == "tshark" then a.wireshark-cli else a.${n}; in "${builtins.unsafeDiscardStringContext p.outPath}");
+        });
 
       vendorFor = pkgs:
         let s = sources pkgs; in
@@ -60,7 +91,9 @@
           tar -xzf ${s.xterm} -C work && cp work/package/lib/xterm.mjs work/package/css/xterm.css $out/xterm/ && rm -rf work/package
           tar -xzf ${s.xtermFit} -C work && cp work/package/lib/addon-fit.mjs $out/xterm/
           cp ${s.alpine} $out/distros/alpine.erofs
-          cp -r ${tcpipFor pkgs} $out/tcpip
+          cp -r ${depsFor pkgs} $out/deps
+          cp -r ${trynixFor pkgs} $out/trynix
+          cp ${pinsFor pkgs} $out/pins.json
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -77,7 +110,7 @@
     {
       packages = forAll (pkgs: rec {
         vendor = vendorFor pkgs;
-        tcpip = tcpipFor pkgs;
+        deps = depsFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
         default = site;

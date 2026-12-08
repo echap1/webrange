@@ -15,7 +15,26 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "trynix": "trynix"
+      }
+    },
+    "trynix": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796252640,
+        "narHash": "sha256-8PeuvBexyuE+97iXitssg409ydeM1+apFQ1JxVBPlZk=",
+        "ref": "refs/heads/main",
+        "rev": "4891a14f1ee9bb5e438be13158e9a75f5c223a5e",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/fzakaria/trynix"
+      },
+      "original": {
+        "rev": "4891a14f1ee9bb5e438be13158e9a75f5c223a5e",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/fzakaria/trynix"
       }
     }
   },

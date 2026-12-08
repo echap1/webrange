@@ -1,0 +1,12 @@
+{
+  "name": "webrange-deps",
+  "private": true,
+  "type": "module",
+  "description": "Browser deps for WebRange bundled into one ES module by flake.nix: tcpip.js (+DHCP) for the bridge, fzstd and xzwasm for NAR decompression",
+  "dependencies": {
+    "tcpip": "0.4.1",
+    "@tcpip/dhcp": "0.3.0",
+    "fzstd": "0.1.1",
+    "xzwasm": "0.1.2"
+  }
+}

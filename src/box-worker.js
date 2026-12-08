@@ -7,14 +7,21 @@
 // switch as transferred ArrayBuffers. exec() and pty sessions are served
 // over the same message channel (remote-vm.js is the page side).
 //
+// The shared Nix store is mounted read-only at /nix/store (store-fs.js).
+//
 // Messages in:  {t:"boot", opts} {t:"frame", buf} {t:"exec", id, file, args, options}
+//               {t:"store-add", path} {t:"store-refresh"}
 //               {t:"spawn", id, file, args, options} {t:"pty-in", id, data}
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
 // Messages out: {t:"booted"} {t:"boot-error", message} {t:"frame", buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
 
+import { StoreFs } from "./store-fs.js";
+
 let vm = null;
+let store = null;
+const pendingStore = [];
 const ptys = new Map();
 const post = (msg, transfer = []) => self.postMessage(msg, transfer);
 
@@ -32,12 +39,16 @@ const port = {
 };
 
 async function boot(opts) {
-	const { createKernel } = await import(opts.sdk);
+	const { createKernel, FsError } = await import(opts.sdk);
 	if (opts.mac) port.mac = Uint8Array.from(opts.mac.split(":"), (h) => parseInt(h, 16));
+	store = await StoreFs.open((code) => new FsError(code));
+	for (const p of pendingStore.splice(0)) store.addMemoryPath(p);
 	vm = await createKernel({
 		distro: opts.distro,
 		net: opts.mac ? port : undefined,
 		memoryMiB: opts.memoryMiB,
+		// A lookup may wait on nothing slow (the page installs before linking), but never time out.
+		mounts: { "/nix/store": { fs: store, readOnly: true, requestTimeout: 0 } },
 		log: (msg) => post({ t: "log", msg }),
 	});
 	vm.exited.then((exit) => post({ t: "exited", exit: { code: exit.code, reason: exit.reason, kind: exit.kind } }));
@@ -69,6 +80,13 @@ self.onmessage = async ({ data: m }) => {
 			} catch (e) {
 				post({ t: "boot-error", message: e?.message ?? String(e) });
 			}
+			break;
+		case "store-add":
+			if (store) store.addMemoryPath(m.path);
+			else pendingStore.push(m.path);
+			break;
+		case "store-refresh":
+			store?.refresh();
 			break;
 		case "frame":
 			port.kernel?.receiveFrame(new Uint8Array(m.buf));

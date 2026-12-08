@@ -2,6 +2,7 @@
 // join them with virtual switches, and give each a labelled terminal window.
 import { checkSupport } from "../vendor/unkernel/web.mjs";
 import { RemoteVm } from "./remote-vm.js";
+import { NixStore } from "./nix-store.js";
 import { Terminal } from "../vendor/xterm/xterm.mjs";
 import { FitAddon } from "../vendor/xterm/addon-fit.mjs";
 import { VirtualSwitch, macStr } from "./switch.js";
@@ -12,7 +13,7 @@ const $ = (sel, el = document) => el.querySelector(sel);
 const status = (msg) => ($("#status").textContent = msg);
 
 /** Everything live in the page, for the console and tests (window.webrange). */
-const range = { spec: null, switches: new Map(), boxes: new Map() };
+const range = { spec: null, switches: new Map(), boxes: new Map(), store: null };
 window.webrange = range;
 
 class Box {
@@ -39,8 +40,9 @@ class Box {
 		const net = this.ports[0];
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`${this.name}: unknown distro ${this.spec.distro}`);
-		// Each box's kernel runs in its own Web Worker (box-worker.js).
-		this.vm = await RemoteVm.boot({
+		// Each box's kernel runs in its own Web Worker (box-worker.js), with
+		// the shared Nix store mounted at /nix/store.
+		this.vm = new RemoteVm({
 			name: this.name,
 			distro,
 			mac: net ? boxMac(this.index, 0) : undefined,
@@ -48,6 +50,8 @@ class Box {
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			log: (m) => console.debug(`[${this.name}]`, m),
 		});
+		for (const [basename, p] of range.store.memory) this.vm.addStorePath({ basename, ...p });
+		await this.vm.booted;
 		this.vm.exited.then((e) => this.windows.forEach((w) => w.banner(`\r\n[${this.name} halted: ${e.reason ?? e.kind}]\r\n`)));
 		// The guest's own boot ran udhcpc on eth0, which the switch answers;
 		// wait for that job, then name the box and run its init script.
@@ -57,11 +61,32 @@ class Box {
 		// Every box of the range resolves by name.
 		const hosts = range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
+		await this.installPackages(sh);
 		if (this.spec.init) {
 			// Detached into its own session so services it starts outlive the exec.
 			const r = await sh(`setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`);
 			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
 		}
+	}
+
+	/**
+	 * Fetch the box's Nix packages into the shared store (once per browser,
+	 * when OPFS keeps them) and put their programs on PATH in the box.
+	 */
+	async installPackages(sh) {
+		const specs = this.spec.packages ?? [];
+		if (!specs.length) return;
+		const store = range.store;
+		const roots = await Promise.all(specs.map((p) => store.resolve(p)));
+		await store.install(roots, ({ phase, done, total }) => {
+			if (phase === "fetch") status(`${this.name}: Nix packages ${done}/${total}`);
+		});
+		for (const b of range.boxes.values()) b.vm?.refreshStore();
+		// Programs go where every shell and exec() already look.
+		const links = roots.map((r) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" /usr/local/bin/; done`).join("; ");
+		const r = await sh(`sleep 1.1; mkdir -p /usr/local/bin; ${links}; true`);
+		if (r.exitCode) throw new Error(`${this.name}: linking packages failed: ${r.stderr}`);
+		this.installed = roots;
 	}
 
 	/** Open a new labelled terminal window on this box (a login shell on its own pty). */
@@ -157,6 +182,8 @@ async function main() {
 		spec = DEFAULT_RANGE;
 	}
 	range.spec = spec;
+	range.store = await NixStore.open({ log: (m) => console.warn(m) });
+	range.store.onMemoryPath = (p) => { for (const b of range.boxes.values()) b.vm?.addStorePath(p); };
 	if (!location.hash) history.replaceState(null, "", "#" + (await encodeRange(spec)));
 	$("#share").onclick = async () => {
 		await navigator.clipboard.writeText(location.href);
@@ -177,7 +204,11 @@ async function main() {
 	}
 	const results = await Promise.allSettled(boxes.map((b) => b.ready));
 	const failed = results.flatMap((r, i) => (r.status === "rejected" ? [`${boxes[i].name}: ${r.reason?.message ?? r.reason}`] : []));
-	status(failed.length ? `Some boxes failed: ${failed.join("; ")}` : `Range up: ${boxes.length} boxes on ${spec.networks.length} network(s).`);
+	const st = range.store;
+	const storeNote = st.mode === "opfs"
+		? `Nix store in OPFS${st.persisted ? " (persistent)" : " (may be evicted under storage pressure)"}`
+		: "Nix store in memory only (this browser gave no OPFS); packages download again next visit";
+	status(failed.length ? `Some boxes failed: ${failed.join("; ")}` : `Range up: ${boxes.length} boxes on ${spec.networks.length} network(s). ${storeNote}.`);
 	range.ready = true;
 }
 
