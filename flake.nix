@@ -31,6 +31,24 @@
         };
       };
 
+      # tcpip.js (lwIP in wasm: the bridge between boxes) and @tcpip/dhcp,
+      # bundled into one browser module. Deps pinned by nix/tcpip/package-lock.json.
+      tcpipFor = pkgs: pkgs.buildNpmPackage {
+        pname = "webrange-tcpip";
+        version = "0.4.1";
+        src = ./nix/tcpip;
+        npmDepsHash = "sha256-qPVGtclSR3O1oogC+a57puK2iW/75j5DGAg8S0PlfOQ=";
+        nativeBuildInputs = [ pkgs.esbuild ];
+        dontNpmBuild = true;
+        installPhase = ''
+          mkdir -p $out/dist
+          esbuild entry.js --bundle --format=esm --platform=browser \
+            --external:fs --external:stream --external:node:* --outfile=$out/dist/tcpip.mjs
+          cp node_modules/tcpip/tcpip.wasm $out/tcpip.wasm
+          cp node_modules/tcpip/LICENSE $out/LICENSE
+        '';
+      };
+
       vendorFor = pkgs:
         let s = sources pkgs; in
         pkgs.runCommand "webrange-vendor-${unkernelVersion}" { } ''
@@ -42,6 +60,7 @@
           tar -xzf ${s.xterm} -C work && cp work/package/lib/xterm.mjs work/package/css/xterm.css $out/xterm/ && rm -rf work/package
           tar -xzf ${s.xtermFit} -C work && cp work/package/lib/addon-fit.mjs $out/xterm/
           cp ${s.alpine} $out/distros/alpine.erofs
+          cp -r ${tcpipFor pkgs} $out/tcpip
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -58,6 +77,7 @@
     {
       packages = forAll (pkgs: rec {
         vendor = vendorFor pkgs;
+        tcpip = tcpipFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
         default = site;
@@ -74,7 +94,11 @@
           PLAYWRIGHT_CORE = "${pkgs.playwright-driver}/index.mjs";
           shellHook = ''
             # The working tree serves vendor/ straight from the Nix store.
-            ln -sfn ${vendorFor pkgs} vendor
+            if [ -e vendor ] && [ ! -L vendor ]; then
+              echo "vendor/ is a real directory; move it aside to use the Nix-built one" >&2
+            else
+              ln -sfn ${vendorFor pkgs} vendor
+            fi
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''export CHROME=''${CHROME:-${pkgs.chromium}/bin/chromium}''}
             echo "webrange dev shell: 'node scripts/serve.mjs' to serve, 'node scripts/smoke.mjs' to test"
           '';

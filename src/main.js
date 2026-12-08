@@ -27,14 +27,16 @@ class Box {
 		this.ready = null;
 	}
 
-	async boot() {
+	/** Plug the box's NIC into its network's switch (before the switch is bridged). */
+	async connect() {
 		const nic = this.spec.nics?.[0];
-		let net;
-		if (nic) {
-			const sw = range.switches.get(nic.net);
-			net = sw.addPort(this.name, boxMac(this.index, 0), nic.ip);
-			this.ports.push(net);
-		}
+		if (!nic) return;
+		const sw = range.switches.get(nic.net);
+		this.ports.push(await sw.addPort(this.name, boxMac(this.index, 0), nic.ip));
+	}
+
+	async boot() {
+		const net = this.ports[0];
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`${this.name}: unknown distro ${this.spec.distro}`);
 		// Each box's kernel runs in its own Web Worker (box-worker.js).
@@ -161,9 +163,11 @@ async function main() {
 		status("Range link copied.");
 	};
 
-	for (const n of spec.networks) range.switches.set(n.name, new VirtualSwitch(n));
+	for (const n of spec.networks) range.switches.set(n.name, await VirtualSwitch.create(n));
 	const boxes = spec.boxes.map((b, i) => new Box(b, i));
 	for (const b of boxes) range.boxes.set(b.name, b);
+	for (const b of boxes) await b.connect();
+	for (const sw of range.switches.values()) await sw.ready();
 
 	renderLegend(spec, boxes);
 	status(`Booting ${boxes.length} boxes…`);

@@ -1,0 +1,7 @@
+{
+  "name": "webrange-tcpip-bundle",
+  "private": true,
+  "type": "module",
+  "description": "tcpip.js + @tcpip/dhcp bundled into one browser ES module for WebRange (built by flake.nix)",
+  "dependencies": { "tcpip": "0.4.1", "@tcpip/dhcp": "0.3.0" }
+}

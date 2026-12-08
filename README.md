@@ -14,7 +14,8 @@ on one switched LAN. They ping each other, resolve each other by name, and
 ## Run it
 
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
-the unkernel SDK and kernel, xterm.js and the Alpine image, plus Node and
+the unkernel SDK and kernel, tcpip.js (bundled with esbuild from
+`nix/tcpip/package-lock.json`), xterm.js and the Alpine image, plus Node and
 Chromium for development. There is no npm install step.
 
 ```sh
@@ -34,8 +35,8 @@ To bump a pinned file, change its version in `flake.nix`, set its `hash`
 to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
 
 The smoke test boots the range in headless Chromium, pings both ways,
-resolves names, fetches `target`'s web page, and types into both terminal
-windows.
+resolves names, fetches `target`'s web page, pushes 8 MiB of TCP across
+the bridge, and types into both terminal windows.
 
 ## How it fits together
 
@@ -44,17 +45,20 @@ windows.
                    │                    │   postMessage: frames, exec, pty I/O       (unkernel, one per box)
                    │                    │ kwnet frames
                    │                 SwitchPort ◄──► VirtualSwitch  (src/switch.js, page thread)
-                   │                                  ├─ MAC learning, flood/forward
-                   │                                  ├─ DHCP: fixed lease per box MAC
-                   │                                  └─ tap(fn): every frame (pcap later)
+                   │                   (tcpip.js tap)   ├─ tcpip.js bridge (lwIP in wasm): MAC learning, forwarding
+                   │                                    ├─ @tcpip/dhcp on the bridge: fixed lease per box MAC
+                   │                                    └─ tap(fn): every frame (pcap later)
                    └── TermWindow ── vm.spawn() pty ◄──► xterm.js   (window framed in the box's colour)
 ```
 
 - **Networking.** unkernel's guest NIC (kwnet) hands raw Ethernet frames
-  to a host `NetDevice`. Instead of unkernel's NAT stack, each box gets a
-  port on a JS learning switch, so guests talk to each other with their own
-  Linux TCP/IP stacks (ARP, ICMP, TCP, UDP, anything). The switch answers
-  DHCP so the guests' normal boot path configures `eth0`.
+  to a host `NetDevice`. Instead of unkernel's NAT stack, each box's NIC is
+  a tap interface on a [tcpip.js](https://github.com/chipmk/tcpip.js)
+  bridge, so guests talk to each other with their own Linux TCP/IP stacks
+  (ARP, ICMP, TCP, UDP, anything). The bridge has the subnet's last usable
+  address and serves DHCP from it, so the guests' normal boot configures
+  `eth0`. The same lwIP stack can later route, NAT and open TCP connections
+  into boxes from the page.
 - **Range spec** (`src/range.js`): networks, boxes, IPs, colours and an
   init script per box. Stored in the fragment as
   `#r=base64url(deflate-raw(JSON))`; "Copy range link" shares it.
@@ -81,4 +85,4 @@ windows.
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; xterm.js is MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0; xterm.js and tcpip.js are MIT. `vendor/` is built by Nix, not committed.

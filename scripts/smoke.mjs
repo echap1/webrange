@@ -34,6 +34,10 @@ const checks = [
 	["target", "ping -c 3 -W 2 10.10.0.10"],
 	["attacker", "wget -qO- -T 5 http://10.10.0.20/"],
 	["target", "ping -c 1 -W 2 attacker"],
+	// Bulk TCP: 8 MiB across the bridge (kwnet sends 64 KiB TSO segments).
+	["target", "setsid sh -c 'nc -l -p 9000 | wc -c > /tmp/got' </dev/null >/dev/null 2>&1 & sleep 0.3; echo listening"],
+	["attacker", "time sh -c 'dd if=/dev/zero bs=64k count=128 2>/dev/null | nc -w 3 target 9000'"],
+	["target", "sleep 1; cat /tmp/got; test $(cat /tmp/got) = 8388608"],
 ];
 let ok = true;
 for (const [box, cmd] of checks) {
