@@ -8,6 +8,8 @@
 // over the same message channel (remote-vm.js is the page side).
 //
 // The shared Nix store is mounted read-only at /nix/store (store-fs.js).
+// A container image box also gets its image, merged from its layers,
+// read-only at /webrange/image (oci-fs.js); box.js lays it out from there.
 //
 // Extra NICs (eth1, eth2, ...): kwnet is the kernel's only network driver,
 // so each further card is a TAP device made in the guest by tapvsock
@@ -24,6 +26,7 @@
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
 
 import { StoreFs } from "./store-fs.js";
+import { OciFs } from "./oci-fs.js";
 import { NIC_PORT_BASE } from "./range.js";
 import { segmentTcp } from "./segment.js";
 
@@ -113,15 +116,17 @@ async function boot(opts) {
 		tools.writeFile(`/${name}`, new Uint8Array(await r.arrayBuffer()), { mode: 0o755 });
 	}
 	for (let n = 1; n < (opts.nics ?? 1); n++) nics[n] = new VsockNic(n);
+	const mounts = {
+		"/nix/store": { fs: store, readOnly: true, requestTimeout: 0 },
+		"/opt/webrange": { fs: tools, readOnly: true },
+	};
+	if (opts.image) mounts["/webrange/image"] = { fs: await OciFs.open(opts.image, (code) => new FsError(code)), readOnly: true, requestTimeout: 0 };
 	vm = await createKernel({
 		distro: opts.distro,
 		net: opts.mac ? port : undefined,
 		memoryMiB: opts.memoryMiB,
 		// A lookup may wait on nothing slow (the page installs before linking), but never time out.
-		mounts: {
-			"/nix/store": { fs: store, readOnly: true, requestTimeout: 0 },
-			"/opt/webrange": { fs: tools, readOnly: true },
-		},
+		mounts,
 		log: (msg) => post({ t: "log", msg }),
 	});
 	for (const nic of nics.slice(1)) nic.listen(vm);

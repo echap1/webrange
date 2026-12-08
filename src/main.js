@@ -6,6 +6,7 @@
 
 import { checkSupport } from "../vendor/unkernel/web.mjs";
 import { NixStore } from "./nix-store.js";
+import { ImageStore } from "./oci.js";
 import { VirtualSwitch } from "./switch.js";
 import { Box } from "./box.js";
 import { validateRange } from "./range.js";
@@ -59,6 +60,7 @@ class App {
 		}
 		this.store = await NixStore.open({ log: (m) => console.warn(m) });
 		this.store.onMemoryPath = (p) => { for (const b of this.boxes.values()) b.vm?.addStorePath(p); };
+		this.images = await ImageStore.open({ log: (m) => console.warn(m) });
 		this.sidebar = new Sidebar($("#sidebar"), this);
 		this.settings = new Settings(this);
 		$("#settings").onclick = () => this.openSettings();

@@ -380,7 +380,7 @@ class TermTab {
 		this.fit();
 		let pty;
 		try {
-			pty = await box.vm.spawn(undefined, undefined, { cols: this.term.cols, rows: this.term.rows });
+			pty = await box.spawnShell({ cols: this.term.cols, rows: this.term.rows });
 		} catch (e) {
 			clearTimeout(wait);
 			this.term.write(`\r\n${SGR.red}could not open a shell: ${e.message}${SGR.off}\r\n`);
@@ -491,6 +491,8 @@ export const TitleWatch = {
 				tabs.forEach((t, i) => {
 					const [fg = "", cwd = "", shell = ""] = (lines[i] ?? "").split("\t");
 					let dir = cwd;
+					// An image box's shells are chrooted into its root: show their own paths.
+					if (box.root && (dir === box.root || dir.startsWith(box.root + "/"))) dir = dir.slice(box.root.length) || "/";
 					for (const [home, tilde] of HOMES) if (dir === home || dir.startsWith(home + "/")) dir = tilde + dir.slice(home.length);
 					if (dir.length > 1 && !dir.startsWith("~")) dir = dir.split("/").pop() || "/";
 					else if (dir.startsWith("~/")) dir = dir.split("/").pop();

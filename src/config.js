@@ -44,6 +44,7 @@ boxes:
 
   - name: target
     distro: alpine
+    # Or run a Docker/OCI image as the box: image: nginx:alpine
     color: "#1971c2"
     nics:
       - net: lan
@@ -76,6 +77,11 @@ export const SCHEMA = {
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
+			image: { ...str, doc: "A container image to run as the box, e.g. nginx:alpine or ghcr.io/owner/name:tag (Docker Hub by default). Its command runs as the box's service; terminals open in it." },
+			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64"], doc: "The box's machine: arm64 (default, fast) or amd64." },
+			env: { type: "map", any: true, doc: "Environment for an image box's command, terminals and init (like docker run -e), e.g. MARIADB_ROOT_PASSWORD: secret." },
+			command: { type: "args", doc: "An image box's command instead of the image's CMD (its ENTRYPOINT stays): a list of arguments, or a string run with sh -c." },
+			platform: { ...str, pattern: /^(linux\/)?[a-z0-9]+(\/v[0-9]+)?$/, hint: "a platform like amd64, arm64 or linux/arm/v7", doc: "Which image of a multi-platform image to run (default: the box's arch; others run emulated through qemu-user)." },
 			color: { ...str, pattern: /^#[0-9a-fA-F]{6}$/, hint: 'a quoted #rrggbb colour, like "#1971c2"', doc: "Window and label colour." },
 			memoryMiB: { ...int(64, 4096), doc: "Guest RAM (default 256)." },
 			nics: { type: "list", of: { type: "map", required: ["net", "ip"], map: {
@@ -119,6 +125,11 @@ export function parseConfig(text) {
 		switch (schema.type) {
 			case "map": {
 				if (!isMap(node)) return err(`${where}: expected a mapping (key: value lines)`, node);
+				if (schema.any) {
+					// Free-form keys (env): every value a scalar.
+					for (const pair of node.items) if (!isScalar(pair.value)) err(`${where}.${pair.key?.value}: expected a single value`, pair.value ?? pair.key);
+					return;
+				}
 				const seen = new Set();
 				for (const pair of node.items) {
 					const key = isScalar(pair.key) ? String(pair.key.value) : null;
@@ -132,6 +143,12 @@ export function parseConfig(text) {
 					check(pair.value, sub, path ? `${path}.${key}` : key, pair.key);
 				}
 				for (const r of schema.required ?? []) if (!seen.has(r)) err(`${where}: needs ${r}`, isPair(node) ? node.key : node);
+				return;
+			}
+			case "args": {
+				// A string, or a list of strings (an image box's command).
+				if (isScalar(node)) return;
+				if (!isSeq(node) || !node.items.every((i) => isScalar(i))) return err(`${where}: expected a string or a list of arguments`, node);
 				return;
 			}
 			case "list": {
@@ -169,6 +186,8 @@ function toSpec(js) {
 			let v = obj?.[k];
 			if (v == null) continue;
 			if (sub.type === "string") v = String(v);
+			else if (sub.type === "map" && sub.any) v = Object.fromEntries(Object.entries(v).map(([a, b]) => [a, String(b ?? "")]));
+			else if (sub.type === "args") v = Array.isArray(v) ? v.map(String) : String(v);
 			else if (sub.type === "list") v = v.map((x) => (sub.of.type === "map" ? pick(x, sub.of) : String(x)));
 			out[k] = v;
 		}
