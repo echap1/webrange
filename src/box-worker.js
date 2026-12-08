@@ -26,8 +26,8 @@
 //               {t:"store-add", path} {t:"store-refresh"}
 //               {t:"spawn", id, file, args, options} {t:"pty-in", id, data}
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
-//               {t:"gui-send", id, data} {t:"gui-close", id}
-// Messages out: {t:"booted"} {t:"boot-error", message} {t:"frame", nic, buf}
+//               {t:"gui-send", id, data} {t:"gui-close", id} {t:"vk-status", id} {t:"vk-image", id, ref}
+// Messages out: {t:"booted", vk} {t:"boot-error", message} {t:"frame", nic, buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
 //               {t:"gui-open", id} {t:"gui-data", id, data} {t:"gui-end", id}
@@ -131,8 +131,12 @@ async function acceptGui(conn) {
 /** NIC n's device: kwnet's port for 0, a VsockNic after. */
 const nics = [port];
 
+/** Whether this browser gives WebGPU an adapter (any: a GPU, or a software one such as SwiftShader). */
+let vkAdapter = false;
+
 async function boot(opts) {
 	const { createKernel, FsError, MemoryFs } = await import(opts.sdk);
+	vkAdapter = !!opts.vk && !!(await globalThis.navigator?.gpu?.requestAdapter().catch(() => null));
 	port.segment = !!opts.segment;
 	if (opts.mac) port.mac = Uint8Array.from(opts.mac.split(":"), (h) => parseInt(h, 16));
 	store = await StoreFs.open((code) => new FsError(code));
@@ -156,6 +160,11 @@ async function boot(opts) {
 		memoryMiB: opts.memoryMiB,
 		// A lookup may wait on nothing slow (the page installs before linking), but never time out.
 		mounts,
+		// Guest Vulkan (the base's kw ICD) renders on this worker's WebGPU
+		// device; nothing loads before a program's first VkInstance. Only
+		// where the browser gives a WebGPU adapter: elsewhere programs find
+		// no Vulkan device and draw on the CPU, as before.
+		vk: vkAdapter ? { log: true } : false,
 		log: (msg) => post({ t: "log", msg }),
 	});
 	for (const nic of nics.slice(1)) nic.listen(vm);
@@ -185,7 +194,7 @@ self.onmessage = async ({ data: m }) => {
 		case "boot":
 			try {
 				await boot(m.opts);
-				post({ t: "booted" });
+				post({ t: "booted", vk: vkAdapter });
 			} catch (e) {
 				post({ t: "boot-error", message: e?.message ?? String(e) });
 			}
@@ -227,6 +236,16 @@ self.onmessage = async ({ data: m }) => {
 		case "pty-close":
 			ptys.get(m.id)?.close();
 			break;
+		case "vk-status":
+			post({ t: "exec-done", id: m.id, result: { status: vm?.vk?.status ?? null, stats: vm?.vk?.stats ?? null } });
+			break;
+		case "vk-image": {
+			// A Vulkan swapchain image wland's compositor shows (external buffers): copied GPU to GPU, transferred.
+			let bm = null;
+			try { bm = vm?.vk?.externalImage(m.ref) ?? null; } catch {}
+			post({ t: "exec-done", id: m.id, result: bm }, bm ? [bm] : []);
+			break;
+		}
 		case "gui-send":
 			guiConns.get(m.id)?.writer.write(new Uint8Array(m.data)).catch(() => {});
 			break;

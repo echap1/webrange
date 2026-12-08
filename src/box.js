@@ -13,9 +13,18 @@ const TOOLS = {
 	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
 	enter: new URL("../vendor/enter/enter", import.meta.url).href,
 	wlandr: new URL("../vendor/wland/wlandr-arm64", import.meta.url).href,
+	"kwvk-x86_64.so": new URL("../vendor/kwvk-x86_64/libvulkan_kw.so", import.meta.url).href,
 };
-/** Packages every box gets, not listed in the range: a font, so GUI apps have text. */
-const SYSTEM_PACKAGES = ["dejavu_fonts"];
+/**
+ * Packages every box gets, not listed in the range: a font, so GUI apps
+ * have text, and libwayland-client, which the Vulkan ICD (and vkcube)
+ * dlopen by name, put where every program looks (GUI_ENV LD_LIBRARY_PATH).
+ */
+const SYSTEM_PACKAGES = ["dejavu_fonts", "wayland"];
+/** kwvk's manifests: the base's aarch64 driver, and our x86_64 build for programs under qemu-user. */
+const VK_ICD = "/usr/share/vulkan/icd.d/kw_icd.json";
+const VK_ICD_X86 = "/etc/webrange/kw_icd_x86_64.json";
+const KWVK_X86_JSON = JSON.stringify({ file_format_version: "1.0.0", ICD: { library_path: "/usr/lib/kw/x86_64/libvulkan_kw.so", api_version: "1.0.314" } });
 /**
  * GUI apps (gui.js): the session environment every login shell gets, and
  * the fontconfig file that finds fonts linked from the Nix store.
@@ -30,6 +39,13 @@ const GUI_ENV = {
 	SDL_VIDEODRIVER: "wayland",
 	MOZ_ENABLE_WAYLAND: "1",
 	FONTCONFIG_FILE: "/etc/webrange/fonts.conf",
+	// Vulkan: unkernel's ICD (kwvk) in the base, drawn on the page's WebGPU (glibc, so Nix
+	// programs load it). x86_64 programs run by qemu-user get our x86_64 build of it instead:
+	// qemu sets QEMU_SET_ENV's variables for the programs it runs, and only for them.
+	VK_DRIVER_FILES: VK_ICD,
+	VK_ICD_FILENAMES: VK_ICD,
+	QEMU_SET_ENV: `VK_DRIVER_FILES=${VK_ICD_X86},VK_ICD_FILENAMES=${VK_ICD_X86}`,
+	LD_LIBRARY_PATH: "/etc/webrange/lib",
 };
 const FONTS_CONF = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
@@ -39,7 +55,6 @@ const FONTS_CONF = `<?xml version="1.0"?>
   <include ignore_missing="yes">/etc/fonts/conf.d</include>
 </fontconfig>
 `;
-export const guiEnv = () => ({ ...GUI_ENV });
 
 /** Link a store path's programs onto PATH, and its fonts where fontconfig looks (FONTS_CONF), under `root` (an image box's). */
 const linkCmd = (r, root = "") =>
@@ -99,6 +114,17 @@ export class Box {
 		this.gui = new BoxGui(this, range);
 	}
 
+	/**
+	 * The GUI session's variables. Without a WebGPU adapter (the worker
+	 * found none) the Vulkan ones are left out: programs then find no
+	 * Vulkan device and draw on the CPU, as everywhere before Vulkan.
+	 */
+	get guiEnv() {
+		if (this.vm?.vk) return GUI_ENV;
+		const { VK_DRIVER_FILES, VK_ICD_FILENAMES, QEMU_SET_ENV, ...cpu } = GUI_ENV;
+		return cpu;
+	}
+
 	/** Where the box's root is in its Alpine host: "" for plain boxes, the image's root for image boxes. */
 	get root() {
 		return this.spec.image ? IMAGE_ROOT : "";
@@ -121,7 +147,7 @@ export class Box {
 		if (u) args.push("-u", u);
 		if (c.WorkingDir) args.push("-w", c.WorkingDir);
 		// GUI apps (gui.js) find the box's session; the image's own Env can override it.
-		for (const [k, v] of Object.entries(GUI_ENV)) args.push("-e", `${k}=${v}`);
+		for (const [k, v] of Object.entries(this.guiEnv)) args.push("-e", `${k}=${v}`);
 		for (const e of c.Env ?? []) args.push("-e", e);
 		// The range's own env comes last, so it wins (like docker run -e).
 		for (const [k, v] of Object.entries(this.spec.env ?? {})) args.push("-e", `${k}=${v}`);
@@ -360,7 +386,7 @@ export class Box {
 	 * through xwayland-satellite on :0 when it is installed (with Xwayland).
 	 */
 	async startGui() {
-		const env = Object.entries(GUI_ENV).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
+		const env = Object.entries(this.guiEnv).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
 		const r = await this.sh([
 			`mkdir -p -m 700 ${GUI_ENV.XDG_RUNTIME_DIR} /etc/webrange /usr/share/fonts /var/cache/fontconfig /etc/profile.d`,
 			`printf '%s\\n' ${shq(env)} > /etc/profile.d/webrange-gui.sh`,
@@ -368,14 +394,18 @@ export class Box {
 			// The relay wants its X11 helper executable at startup; the package may come later.
 			`printf '#!/bin/sh\\nexec /usr/local/bin/xwayland-satellite "$@"\\n' > /etc/webrange/xwayland-satellite`,
 			`chmod +x /etc/webrange/xwayland-satellite`,
+			`mkdir -p /usr/lib/kw/x86_64 && cp /opt/webrange/kwvk-x86_64.so /usr/lib/kw/x86_64/libvulkan_kw.so`,
+			`printf '%s\\n' ${shq(KWVK_X86_JSON)} > ${VK_ICD_X86}`,
 			`XDG_RUNTIME_DIR=${GUI_ENV.XDG_RUNTIME_DIR} PATH=/usr/local/bin:$PATH setsid /opt/webrange/wlandr --link vsock:2:${GUI_PORT} --link-on-demand ` +
-				`--display ${GUI_ENV.WAYLAND_DISPLAY} --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >/var/log/wland.log 2>&1 &`,
+				`--display ${GUI_ENV.WAYLAND_DISPLAY} --external-buffers --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >/var/log/wland.log 2>&1 &`,
 			// An image box's programs see the same session: the sockets and our files inside its root.
 			...(this.root ? [
 				`R=${this.root}; mkdir -p -m 700 $R${GUI_ENV.XDG_RUNTIME_DIR} && mount --bind ${GUI_ENV.XDG_RUNTIME_DIR} $R${GUI_ENV.XDG_RUNTIME_DIR}`,
 				`mkdir -p -m 1777 /tmp/.X11-unix $R/tmp/.X11-unix && mount --bind /tmp/.X11-unix $R/tmp/.X11-unix`,
 				`mkdir -p $R/etc/webrange $R/usr/share/fonts $R/var/cache/fontconfig $R/etc/profile.d`,
 				`cp /etc/webrange/fonts.conf $R/etc/webrange/ && cp /etc/profile.d/webrange-gui.sh $R/etc/profile.d/`,
+				// The Vulkan ICD at the same paths (glibc images can load it).
+				`mkdir -p $R/usr/lib/kw $R/usr/share/vulkan/icd.d && cp -a /usr/lib/kw/libvulkan_kw.so /usr/lib/kw/x86_64 $R/usr/lib/kw/ && cp ${VK_ICD} $R/usr/share/vulkan/icd.d/ && cp ${VK_ICD_X86} $R/etc/webrange/`,
 			] : []),
 		].join("\n"));
 		if (r.exitCode) console.warn(`[${this.name}] GUI setup exited ${r.exitCode}:`, r.stderr);
@@ -388,7 +418,9 @@ export class Box {
 			const roots = await Promise.all(SYSTEM_PACKAGES.map((p) => store.resolve(p)));
 			await store.install(roots, () => {});
 			for (const b of this.range.boxes.values()) b.vm?.refreshStore();
-			await this.sh(`sleep 1.1; ${roots.map((r) => linkCmd(r, this.root)).join("; ")}; true`);
+			const lib = `${this.root}${GUI_ENV.LD_LIBRARY_PATH}`;
+			const wl = roots.map((r) => `[ -e ${r}/lib/libwayland-client.so.0 ] && ln -sf ${r}/lib/libwayland-client.so.0 ${lib}/`);
+			await this.sh(`sleep 1.1; mkdir -p ${lib}; ${[...roots.map((r) => linkCmd(r, this.root)), ...wl].join("; ")}; true`);
 		} catch (e) {
 			console.warn(`[${this.name}] system packages:`, e.message);
 		}

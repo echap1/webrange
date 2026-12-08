@@ -8,7 +8,9 @@
 // box costs nothing; box-worker.js hands that connection to the page as a
 // byte stream, and wland's compositor (wasm, vendor/wland) runs here, one
 // per box, painting each app surface into a canvas. Pixels travel as the
-// relay's compressed damage rectangles (--buffers copy).
+// relay's compressed damage rectangles (--buffers copy); Vulkan apps'
+// frames come from the box's WebGPU renderer as images, by id
+// (--external-buffers).
 //
 // wland draws no window frames: with decorations "server", apps that let
 // the compositor decorate them (Qt apps such as Wireshark, SDL, foot) get
@@ -88,6 +90,14 @@ export class BoxGui {
 			interactive: (ev, press) => this.interactive(ev, press),
 			// The page's own Alt+F9/F10/F11 stay; Alt+drag moves our frame (interactive).
 			shortcuts: { keys: true, drag: true },
+			// Vulkan apps (unkernel's ICD, on the box worker's WebGPU) present
+			// swapchain images by id: the worker copies each to an ImageBitmap,
+			// GPU to GPU. Where it can't, the ICD falls back to shared memory.
+			// Without WebGPU (no guest Vulkan) apps aren't offered external buffers at all.
+			gpu: this.box.vm?.vk ? {
+				resolveExternal: (ref) => this.box.vm?.vkImage(ref).catch(() => null) ?? null,
+				release: (img) => img.close?.(),
+			} : undefined,
 		});
 		const bounds = () => {
 			const W = desktop.clientWidth, H = desktop.clientHeight;

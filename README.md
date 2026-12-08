@@ -27,7 +27,7 @@ node scripts/serve.mjs              #   serve the working tree
 node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
 node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
 node scripts/images.mjs [root]      #   container image boxes (needs Docker Hub; NODE_USE_ENV_PROXY=1 behind a proxy)
-node scripts/gui.mjs [root]         #   GUI apps: Wireshark and xterm in windows (downloads ~480 MB once)
+node scripts/gui.mjs [root]         #   GUI apps: Wireshark, xterm, Vulkan (downloads ~500 MB once)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
@@ -144,10 +144,25 @@ a network card in Settings.
   DejaVu fonts from Nix with a fontconfig file that also finds the fonts
   of any package it installs. **X11 apps** work once the box has
   `xwayland-satellite` (which brings Xwayland): the relay starts it on :0
-  for the first X client. Apps render at scale 1 in software, since every
-  pixel is drawn by the emulated CPU; Wireshark wants `memoryMiB: 1536`.
-  `node scripts/gui.mjs` checks Wireshark (window, live capture, keys,
-  its dialogs) and xterm through Xwayland.
+  for the first X client. Apps render at scale 1, since every pixel a
+  program draws on the CPU is drawn by the emulated CPU; Wireshark wants
+  `memoryMiB: 1536`.
+- **Vulkan** for GUI apps, where the browser has WebGPU (a GPU, or a
+  software adapter such as SwiftShader): every box boots with unkernel's
+  `vk` option, and its guest Vulkan driver (kwvk, in the base system)
+  sends a program's Vulkan calls over vsock to a renderer on the box
+  worker's WebGPU device, which programs see as "kwvk (WebGPU)", Vulkan
+  1.2. Nothing loads until a program creates a VkInstance. The relay runs
+  with `--external-buffers`, so a Vulkan window's frames go from the
+  renderer to wland's canvas as ImageBitmaps, GPU to GPU, with no
+  readback. x86_64 programs run through qemu-user (amd64 images, x86_64
+  store paths) get kwvk built for x86_64 from unkernel's source at the
+  pinned release (`kwvkX86For` in `flake.nix`), through `QEMU_SET_ENV`.
+  Without WebGPU the worker leaves `vk` off and shells get no Vulkan
+  variables: programs find no Vulkan device and draw on the CPU, as
+  before. `node scripts/gui.mjs` checks Wireshark (window, live capture,
+  keys, its dialogs), xterm through Xwayland, and vulkaninfo and vkcube
+  for aarch64 and x86_64; `NO_WEBGPU=1` runs it with WebGPU off.
 - **Container images** (`src/oci.js`, `src/oci-fs.js`, `src/tar.js`,
   `nix/enter`). A box with `image: nginx:alpine` (any Docker Hub, ghcr.io,
   quay.io, ECR Public, MCR, GCR/Artifact Registry or GitLab reference, by
@@ -213,10 +228,13 @@ a network card in Settings.
 - GUI pixels travel as the relay's compressed damage rectangles
   (`--buffers copy`), compressed by the emulated CPU. `--buffers kwshm`
   (the page reading app buffers straight from guest memory) needs the
-  compositor to read the worker's memory, one round trip per commit; GL
-  apps render in software (no `gl`/`gpu` on the boxes yet).
+  compositor to read the worker's memory, one round trip per commit. GL
+  apps render in software (unkernel's `gl`/`gpu`, virgl on WebGL2, is not
+  wired up yet). vkcube dlopens libwayland-client by name: every box has
+  one in `LD_LIBRARY_PATH` for aarch64, but an x86_64 one must be given.
+  amd64 boxes on QEMU (system emulation) have no GUI or Vulkan path yet.
 
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; wterm is Apache-2.0; wland is MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0 (so is the x86_64 kwvk we build from it); wterm is Apache-2.0; wland is MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.

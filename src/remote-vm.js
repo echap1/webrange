@@ -40,7 +40,10 @@ export class RemoteVm {
 		this.booted = new Promise((resolve, reject) => {
 			this.worker.onmessage = ({ data: m }) => {
 				switch (m.t) {
-					case "booted": return resolve();
+					case "booted":
+						/** Guest Vulkan is on (the browser has a WebGPU adapter); else programs draw on the CPU. */
+						this.vk = !!m.vk;
+						return resolve();
 					case "boot-error": return reject(new Error(m.message));
 					case "frame": return ports[m.nic ?? 0]?.send(new Uint8Array(m.buf));
 					case "log": return this.log(m.msg);
@@ -66,7 +69,7 @@ export class RemoteVm {
 			const buf = frame.buffer.byteLength === frame.byteLength ? frame.buffer : frame.slice().buffer;
 			this.worker.postMessage({ t: "frame", nic, buf }, [buf]);
 		} }));
-		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image } });
+		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image, vk: true } });
 	}
 
 	/** The relay connected: hand the page's compositor a byte stream over the worker's vsock connection. */
@@ -104,6 +107,16 @@ export class RemoteVm {
 		this.pending.delete(id);
 		if (error) p?.reject(new Error(error));
 		else p?.resolve(value);
+	}
+
+	/** The guest Vulkan renderer's state ({status, stats}: unkernel's vm.vk), or null status where the worker has no WebGPU. */
+	vkStatus() {
+		return this.call({ t: "vk-status" })[1];
+	}
+
+	/** A guest Vulkan swapchain image (wland's external buffer ref) as an ImageBitmap, or null (gui.js). */
+	vkImage(ref) {
+		return this.call({ t: "vk-image", ref })[1];
 	}
 
 	/** Like KernelInstance.exec(): resolves {stdout, stderr, exitCode, signal}. */

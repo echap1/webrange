@@ -9,7 +9,14 @@
     flake = false;
   };
 
-  outputs = { self, nixpkgs, trynix }:
+  # unkernel's source at the pinned release's commit, for its guest Vulkan
+  # driver (kwvk), which we also build for x86_64 programs (qemu-user).
+  inputs.unkernel-src = {
+    url = "git+https://github.com/pithings/unkernel?rev=8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f&shallow=1";
+    flake = false;
+  };
+
+  outputs = { self, nixpkgs, trynix, unkernel-src }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -69,6 +76,28 @@
 
       # enter (nix/enter): runs terminals, exec and the image's command
       # inside a container image box's root. Static aarch64, like tapvsock.
+      # kwvk, unkernel's guest Vulkan ICD (GPL-2.0+), for x86_64 programs: the
+      # base system carries only the aarch64 one, so x86_64 programs run
+      # through qemu-user (amd64 images, x86_64 store paths) load this. Built
+      # as unkernel's vk/icd/build.sh builds the guest's, for x86_64 glibc
+      # 2.36, against nixpkgs' Vulkan headers. It speaks to the same renderer
+      # (vsock port 1018, which qemu-user passes through).
+      kwvkX86For = pkgs: pkgs.runCommand "webrange-kwvk-x86_64" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        cd ${unkernel-src}/vk/icd
+        zig cc -target x86_64-linux-gnu.2.36 -mcpu=x86_64 -O2 -g0 -fPIC -fvisibility=hidden -s \
+          -I ${pkgs.vulkan-headers}/include -D_GNU_SOURCE \
+          -shared -Wl,-soname,libvulkan_kw.so -o $out/libvulkan_kw.so \
+          icd.c link.c spirv.c wsi.c -lpthread -ldl -lm
+        cat > $out/kw_icd.json <<EOF
+        {
+            "file_format_version": "1.0.0",
+            "ICD": { "library_path": "/usr/lib/kw/x86_64/libvulkan_kw.so", "api_version": "1.0.314" }
+        }
+        EOF
+      '';
+
       enterFor = pkgs: pkgs.runCommand "webrange-enter" { nativeBuildInputs = [ pkgs.zig ]; } ''
         export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
         mkdir -p $out
@@ -88,7 +117,7 @@
       # Package names a range can use without any index lookup: each name's
       # aarch64-linux store path in the pinned nixpkgs (unkernel boxes run
       # aarch64). Other names resolve through the nixpkgs-multiverse index.
-      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" ];
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" "vulkan-tools" "wayland" ];
       pinsFor = pkgs:
         let a = nixpkgs.legacyPackages.aarch64-linux; in
         pkgs.writeText "pins.json" (builtins.toJSON {
@@ -118,6 +147,7 @@
           cp ${pinsFor pkgs} $out/pins.json
           cp -r ${tapvsockFor pkgs} $out/tapvsock
           cp -r ${enterFor pkgs} $out/enter
+          cp -r ${kwvkX86For pkgs} $out/kwvk-x86_64
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''

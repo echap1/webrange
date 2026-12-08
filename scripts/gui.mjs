@@ -2,6 +2,7 @@
 // window on the page, captures traffic from the network, and takes input.
 //
 //   analyst (wireshark) ── lan ── target (xterm, X11)
+//                            └──── gpu (Vulkan: vulkan-tools; target has the x86_64 ones)
 //
 // Checks that the box's wland relay is up, that `wireshark -i eth0 -k`
 // opens a framed window in analyst's colour with Wireshark's title,
@@ -9,7 +10,13 @@
 // that keys and clicks reach it (Ctrl+E stops the capture: the title
 // changes), and that its dialogs open as windows of their own over it.
 // Then an X11 app: xterm on target, through xwayland-satellite, opens as a
-// window and takes typing. Screenshots go to SHOT (default /tmp/webrange-shots/).
+// window and takes typing. Then Vulkan on the page's WebGPU: vulkaninfo
+// sees kwvk for aarch64 and for x86_64 under qemu-user, and vkcube from
+// each opens a window whose frames come GPU to GPU (external buffers).
+// Headless Chromium gets SwiftShader's WebGPU (the flags below); a real
+// browser uses the GPU. NO_WEBGPU=1 runs it in a browser without WebGPU:
+// everything draws on the CPU as before, and programs find no Vulkan
+// device. Screenshots go to SHOT (default /tmp/webrange-shots/).
 //
 // Wireshark's closure is about 400 MB to download (1.7 GB unpacked), once
 // per browser profile: PROFILE=dir keeps it in a persistent profile so a
@@ -31,16 +38,26 @@ process.on("exit", () => server.kill());
 const shots = process.env.SHOT ?? "/tmp/webrange-shots/";
 mkdirSync(shots, { recursive: true });
 
+// x86_64-linux store paths (the pinned nixpkgs' vulkan-tools and wayland), run through qemu-user.
+const X86 = {
+	vulkanTools: "/nix/store/awmp4y0sjsb2n226cp6n862w9qasyr7z-vulkan-tools-1.4.363.0",
+	wayland: "/nix/store/skpm4x2gspvmzphjpkga9cj5fmcya83f-wayland-1.26.0",
+};
+
 const spec = {
 	v: 1,
 	networks: [{ name: "lan", subnet: "10.10.0.0/24" }],
 	boxes: [
 		{ name: "analyst", distro: "alpine", color: "#2f9e44", memoryMiB: 1536, nics: [{ net: "lan", ip: "10.10.0.10" }], packages: ["wireshark"] },
-		{ name: "target", distro: "alpine", color: "#1971c2", memoryMiB: 512, nics: [{ net: "lan", ip: "10.10.0.20" }], packages: ["xwayland-satellite", "xterm"] },
+		{ name: "target", distro: "alpine", color: "#1971c2", memoryMiB: 512, nics: [{ net: "lan", ip: "10.10.0.20" }], packages: ["xwayland-satellite", "xterm", "qemu-user", X86.vulkanTools, X86.wayland] },
+		{ name: "gpu", distro: "alpine", color: "#9c36b5", memoryMiB: 768, nics: [{ net: "lan", ip: "10.10.0.30" }], packages: ["vulkan-tools"] },
 	],
 };
 
-const opts = { executablePath: process.env.CHROME ?? "chromium", headless: true, viewport: { width: 1440, height: 900 } };
+// WebGPU on SwiftShader in headless Chromium, with OffscreenCanvas images that keep their device (kwvk's external present).
+const args = ["--enable-unsafe-webgpu", "--enable-features=Vulkan,WebGPUService", "--use-vulkan=swiftshader", "--use-angle=vulkan", "--enable-unsafe-swiftshader"];
+const noGpu = !!process.env.NO_WEBGPU;
+const opts = { executablePath: process.env.CHROME ?? "chromium", headless: true, args: noGpu ? ["--disable-features=WebGPU"] : args, viewport: { width: 1440, height: 900 } };
 const ctx = process.env.PROFILE
 	? await chromium.launchPersistentContext(process.env.PROFILE, opts)
 	: await (await chromium.launch(opts)).newContext({ viewport: opts.viewport });
@@ -167,6 +184,42 @@ else {
 	await xwin.locator(".ctl.close").click();
 	const xgone = await page.waitForFunction(() => !document.querySelector(".win.gui[data-box=target]"), null, { timeout: 60_000, polling: 1000 }).then(() => true, () => false);
 	check("closing the X11 window ends xterm", xgone && (await run("target", "sleep 1; pgrep -x xterm || echo gone")).out === "gone");
+}
+
+const vkOn = (box) => run(box, ". /etc/profile.d/webrange-gui.sh; echo ${VK_DRIVER_FILES:-none}");
+if (noGpu) {
+	// No WebGPU: no guest Vulkan, and everything above drew on the CPU.
+	check("without WebGPU, boxes get no Vulkan driver", (await vkOn("gpu")).out === "none" && (await page.evaluate(() => window.webrange.boxes.get("gpu").vm.vk)) === false);
+	const none = await run("gpu", ". /etc/profile.d/webrange-gui.sh; unset DISPLAY; timeout 60 vulkaninfo --summary >/dev/null 2>&1; echo $?");
+	check("without WebGPU, Vulkan programs find no device and exit (no hang)", none.out !== "124", `exit ${none.out}`);
+} else {
+	// Vulkan: kwvk on the page's WebGPU, for aarch64 programs and x86_64 ones under qemu-user.
+	const vk = (cmd, box = "gpu") => run(box, `. /etc/profile.d/webrange-gui.sh; unset DISPLAY; ${cmd}`);
+	const info = await vk("vulkaninfo --summary 2>&1 | grep -E 'deviceName|ERROR|WARNING'");
+	check("aarch64 vulkaninfo sees kwvk (WebGPU)", /deviceName\s*=\s*kwvk \(WebGPU\)/.test(info.out) && !/ERROR|WARNING/.test(info.out), info.out.replace(/\n/g, " | "));
+	const info86 = await vk(`qemu-x86_64 ${X86.vulkanTools}/bin/vulkaninfo --summary 2>&1 | grep -E 'deviceName|ERROR|WARNING'`, "target");
+	check("x86_64 vulkaninfo (qemu-user) sees kwvk (WebGPU)", /deviceName\s*=\s*kwvk \(WebGPU\)/.test(info86.out) && !/ERROR|WARNING/.test(info86.out), info86.out.replace(/\n/g, " | "));
+
+	const presents = (box) => page.evaluate((b) => window.webrange.boxes.get(b).vm.vkStatus().then((s) => s.stats.renderer?.externalPresents ?? 0), box);
+	const cube = async (label, cmd, box) => {
+		const t = Date.now();
+		await vk(`cd /tmp; setsid ${cmd} </dev/null >/tmp/vkcube.log 2>&1 & sleep 0.5`, box);
+		const w = page.locator(`.win.gui[data-box=${box}]`, { hasText: "vkcube" }).first();
+		const up = await w.waitFor({ timeout: 5 * 60_000 }).then(() => true, () => false);
+		await page.waitForTimeout(5000);
+		const p0 = await presents(box), s0 = up && (await w.screenshot()).toString("base64");
+		await page.waitForTimeout(3000);
+		const p1 = await presents(box), s1 = up && (await w.screenshot()).toString("base64");
+		await shot(`8-vkcube-${label}`);
+		check(`${label} vkcube opens a window in ${((Date.now() - t) / 1000).toFixed(1)} s and spins`, up && p1 > p0 && s0 !== s1, `${p1 - p0} frames in 3 s, GPU to GPU`);
+		if (!up) console.log((await vk("cat /tmp/vkcube.log", box)).out);
+		await w.locator(".ctl.close").click().catch(() => {});
+		await page.waitForFunction((b) => !document.querySelector(`.win.gui[data-box=${b}]`), box, { timeout: 60_000 }).catch(() => {});
+		await vk("pkill vkcube; pkill -f qemu-x86_64; true", box);
+	};
+	await cube("aarch64", "vkcube --wsi wayland", "gpu");
+	// vkcube dlopens libwayland-client by name; an x86_64 one for it under qemu-user.
+	await cube("x86_64", `env QEMU_SET_ENV="$QEMU_SET_ENV,LD_LIBRARY_PATH=${X86.wayland}/lib" qemu-x86_64 ${X86.vulkanTools}/bin/vkcube --wsi wayland`, "target");
 }
 
 console.log(ok ? "PASS" : "FAILED");
