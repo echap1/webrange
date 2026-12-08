@@ -81,8 +81,8 @@ export class BoxGui {
 		this.wl = await createWland({
 			container: this.layer,
 			link: createStreamLink(this.streams()),
-			// Present on a 2D canvas, not WebGL: Chromium with its Vulkan backend on (Linux) composites
-			// these WebGL canvases black. The pixels come from an emulated CPU (or as ImageBitmaps from
+			// Present on a CPU-backed 2D canvas (flake.nix patches wland's), not WebGL: Chromium with
+			// its Vulkan backend on (Linux) shows WebGL and GPU-backed 2D canvases black. The pixels come from an emulated CPU (or as ImageBitmaps from
 			// the Vulkan renderer), so WebGL saves little. WEBRANGE_WEBGL = "auto" | "always" overrides.
 			webgl: globalThis.WEBRANGE_WEBGL ?? "off",
 			// Apps render at scale 1: every pixel is drawn by an emulated CPU.

@@ -157,6 +157,11 @@
           tar -xzf ${s.wland} -C work && mv work/package work/wland
           for f in work/wland/dist/*.mjs work/wland/dist/wland.wasm work/wland/LICENSE; do cp "$f" $out/wland/; done
           rm -f $out/wland/cli.mjs $out/wland/index.mjs
+          # Windows present on a CPU-backed 2D canvas: with Chromium's Vulkan backend on
+          # (Linux), GPU-backed 2D canvases lose everything drawn into them (fillRect and
+          # putImageData read back 0,0,0,0; the window shows black), and WebGL ones show
+          # black too (src/gui.js presents on 2D). willReadFrequently keeps the canvas in CPU memory.
+          substituteInPlace $out/wland/present.mjs --replace-fail '{ desynchronized: true }' '{ willReadFrequently: true }'
           brotli -d -c work/wland/dist/wlandr-linux-arm64.br > $out/wland/wlandr-arm64
           tar -xzf ${s.coi} -C work package/coi-serviceworker.js && cp work/package/coi-serviceworker.js $out/coi-serviceworker.js
           cp -r ${depsFor pkgs} $out/deps
