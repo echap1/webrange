@@ -31,6 +31,15 @@ const pages = {
 <form id="f" method="post" action="/echo"><input name="q" value="a b&c"><button>send</button></form></body></html>`,
 	"/style.css": "h1 { color: rgb(1, 2, 3); }",
 	"/dark.html": `<!doctype html><style>html { color-scheme: light dark; }</style><h1 id="d">both schemes</h1>`,
+	"/nav.html": `<!doctype html><title>Nav</title><p id="nav">nav page</p>
+<button id="loc" onclick="location.href='/page2.html'">location</button>
+<button id="assign" onclick="location.assign('http://web/page2.html')">assign</button>
+<button id="wopen" onclick="window.open('/page2.html')">open</button>
+<button id="push" onclick="history.pushState({}, '', '/pushed?x=1'); document.title = 'Pushed'">push</button>
+<a id="blank" href="/page2.html" target="_blank">new window</a>
+<form id="sub" method="post" action="/echo"><input name="via" value="submit()"></form>
+<button id="fsub" onclick="document.getElementById('sub').submit()">form.submit</button>
+<button id="top" onclick="try { document.title = 'parent ' + parent.document.title } catch (e) { document.title = 'blocked ' + e.name }">parent</button>`,
 	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
 };
 const serverPy = `
@@ -52,6 +61,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/whoami": return self.send(200, "remote=" + self.client_address[0])
         if p == "/cookie": return self.send(200, "cookie=" + (self.headers.get("Cookie") or ""), extra=[("Set-Cookie", "visit=yes; Path=/")])
         if p == "/redir": return self.send(302, "", extra=[("Location", "/page2.html")])
+        if p == "/csp": return self.send(200, "<!doctype html><title>CSP page</title><p id=csp>strict</p>", "text/html", extra=[("Content-Security-Policy", "default-src 'self'; script-src 'self'")])
         if p == "/gz": return self.send(200, gzip.compress(b"zipped hello"), extra=[("Content-Encoding", "gzip")])
         if p == "/chunked":
             self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
@@ -167,6 +177,30 @@ check("gzip body decoded", await settle(async () => (await body()) === "zipped h
 
 await go("web/chunked");
 check("chunked body", await settle(async () => (await body()) === "one two three", "chunked"), await body());
+
+// Script navigations stay in the view (the runtime), and the page can't reach the WebRange tab.
+const nav = async (btn, want, label) => {
+	await go("web/nav.html");
+	await settle(async () => (await text("#nav")) === "nav page", "nav page");
+	await frame().click(btn);
+	check(label, await settle(async () => (await want()), label), await addr());
+};
+const onPage2 = async () => (await text("#p2")) === "this is page two" && (await addr()) === "http://web/page2.html";
+await nav("#loc", onPage2, "script location = '/path' stays in the view");
+await nav("#assign", onPage2, "location.assign('http://web/...') stays in the view");
+await nav("#wopen", onPage2, "window.open() opens in the browser window");
+await nav("#blank", onPage2, "target=_blank link opens in the browser window");
+await nav("#fsub", async () => (await body()) === "method=POST body=via=submit%28%29", "form.submit() posts through the view");
+await nav("#push", async () => (await addr()) === "http://web/pushed?x=1" && (await page.textContent(".win.browser .titlebar .title")) === "Pushed", "pushState: address and title follow");
+await go("web/nav.html");
+await settle(async () => (await text("#nav")) === "nav page", "nav page");
+check("the page runs on its own origin", new URL(frame().url()).origin !== new URL(page.url()).origin, new URL(frame().url()).origin);
+await frame().click("#top");
+check("the page can't script the WebRange tab", await settle(async () => /^blocked/.test(await page.textContent(".win.browser .titlebar .title")), "blocked"), await page.textContent(".win.browser .titlebar .title"));
+const other = await frame().evaluate(async () => (await fetch(location.href.replace("/client/http/", "/web/http/"))).status);
+check("a page can't load as another box sees it", other === 403, String(other));
+await go("web/csp");
+check("a page with a strict CSP still runs the runtime", await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "CSP page", "csp title"));
 
 await go("web:81/");
 check("closed port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "error page"), (await body())?.slice(0, 120));
