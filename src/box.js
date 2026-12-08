@@ -63,6 +63,47 @@ const linkCmd = (r, root = "") =>
 	`[ -d ${r}/share/fonts ] && mkdir -p ${root}/usr/share/fonts && ln -sfn ${r}/share/fonts ${root}/usr/share/fonts/${r.split("/").pop()}`;
 export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/**
+ * Nix is the only package manager in a box. unkernel's Alpine image comes
+ * with apk wired to install things on its own: a command-not-found hook
+ * (kw-apk.sh) that runs `apk add cmd:NAME` for any unknown command, a curl
+ * shim and node/bun/uv/claude/... shims that download and apk-add on first
+ * use, and a binfmt handler (/etc/kw-qemu) that apk-adds qemu-user for
+ * foreign binaries. All of that goes, with apk itself, before any terminal
+ * opens: an unknown command is just "not found", and programs come from
+ * the box's `packages:` (Nix). Foreign binaries run through the box's own
+ * qemu-user package, if it has one. The x86 guest is built without apk
+ * (nix/x86-guest).
+ */
+const NO_APK = [
+	"rm -f /etc/profile.d/kw-apk.sh /etc/kw-apk-install /etc/kw-apk-enable /etc/kw-apk-lazy /usr/local/bin/curl",
+	"rm -f /sbin/apk /usr/lib/libapk.so* /var/log/apk.log",
+	"rm -rf /etc/apk /lib/apk /usr/share/apk /var/cache/apk /var/cache/kw-apk",
+	"for f in /usr/lib/kw/bin/*; do [ \"$(readlink \"$f\")\" = ../shim ] && rm -f \"$f\"; done",
+	`cat > /etc/kw-qemu <<'EOF'
+#!/bin/sh
+# binfmt_misc interpreter for foreign binaries (/etc/kw-binfmt.sh): the
+# box's qemu-user from Nix (packages: [qemu-user]). webrange has no apk.
+case $(od -An -tx1 -j18 -N1 "$1" 2>/dev/null) in
+*3e) arch=x86_64 ;; *f3) arch=riscv64 ;; *03) arch=i386 ;; *28) arch=arm ;;
+*) echo "$1: cannot tell the architecture" >&2; exit 126 ;;
+esac
+q=/usr/local/bin/qemu-$arch
+[ -x $q ] || { echo "$1: $arch binary: add the qemu-user package to this box to run it" >&2; exit 126; }
+f=$1 a0=$2
+shift 2
+exec $q -0 "$a0" "$f" "$@"
+EOF`,
+	"chmod 755 /etc/kw-qemu",
+	`[ -d /home/user ] && cat > /home/user/README <<'EOF'
+This is a webrange box: Alpine Linux's base system (musl, busybox) on
+unkernel, with no apk. Programs come from Nix: add them to the box's
+packages in Settings (or the range's YAML), and they appear on PATH
+(/usr/local/bin). "sudo -i" gives a root shell.
+EOF`,
+	"true",
+].join("\n");
+
 /** Where a container image box's root is, in its Alpine host (an overlay over /webrange/image). */
 const IMAGE_ROOT = "/webrange/c";
 const ENTER = "/opt/webrange/enter";
@@ -272,6 +313,10 @@ export class Box {
 		const sh = (this.sh = (cmd) => this.vm.exec("sh", ["-c", cmd], { user: "root" }));
 		// The guest's own boot ran udhcpc on eth0, which the switch answers;
 		// wait for that job, then name the box.
+		if (this.archInfo.engine === "unkernel") {
+			const r = await sh(NO_APK);
+			if (r.exitCode) console.warn(`[${this.name}] removing apk exited ${r.exitCode}:`, r.stderr);
+		}
 		await sh("/usr/lib/kw/net wait");
 		await sh(`hostname ${this.name} && echo ${this.name} > /etc/hostname`);
 		await this.configureNetwork();

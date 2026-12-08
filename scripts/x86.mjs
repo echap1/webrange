@@ -58,6 +58,7 @@ check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, states.every((s)
 
 check("arm is aarch64", (await run("arm", "uname -m")).out === "aarch64");
 check("x86 is x86_64", (await run("x86", "uname -m")).out === "x86_64");
+check("x86 has no apk (Nix only)", (await run("x86", "command -v apk || ls /etc/apk /sbin/apk 2>/dev/null")).out === "");
 const addrs = await run("x86", "ip -4 -o addr show | awk '{print $2, $4}'");
 check("x86 has eth0 and eth1", /eth0 10\.10\.0\.20\/24/.test(addrs.out) && /eth1 10\.20\.0\.1\/24/.test(addrs.out), addrs.out.replace(/\n/g, " | "));
 check("ping arm -> x86", (await run("arm", "ping -c 2 -W 3 x86")).code === 0);
