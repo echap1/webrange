@@ -12,3 +12,4 @@ export { indentWithTab } from "@codemirror/commands";
 export { yaml as yamlLanguage } from "@codemirror/lang-yaml";
 export { oneDark } from "@codemirror/theme-one-dark";
 export { linter, lintGutter, setDiagnostics } from "@codemirror/lint";
+export { compressAsync as lzmaCompress, decompressAsync as lzmaDecompress } from "lzma1";
