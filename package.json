@@ -1,0 +1,20 @@
+{
+  "name": "webrange",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A serverless, in-browser cyber range: networked Linux boxes on unkernel",
+  "type": "module",
+  "scripts": {
+    "vendor": "node scripts/vendor.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261207-8a09fc1",
+    "@xterm/xterm": "^6.0.0",
+    "@xterm/addon-fit": "*"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.63.0"
+  }
+}
