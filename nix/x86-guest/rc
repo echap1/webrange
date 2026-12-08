@@ -37,7 +37,9 @@ mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro nix /ni
 # A root file system the page gave this box (a Docker image, say), if any.
 if cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\0' '\n' | grep -qx image; then
 	mkdir -p /webrange/image
-	mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro image /webrange/image
+	# noxattr: QEMU-wasm's 9p answers xattr lookups with an emscripten errno
+	# Linux doesn't know, which overlayfs (box.js lays one over this) treats as fatal.
+	mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro,noxattr image /webrange/image
 fi
 
 chown -R user:user /home/user 2>/dev/null
