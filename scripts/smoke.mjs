@@ -115,8 +115,42 @@ check("sidebar opens a second window", (await page.locator(".win[data-box=attack
 await page.keyboard.press("Control+Shift+Q");
 check("Ctrl+Shift+Q closes it", (await page.locator(".win[data-box=attacker]").count()) === 1);
 
-// Settings: add a package to target live
+// Settings is a window on the desktop, not a modal: the terminals stay usable beside it
 await page.click("#settings");
+const settingsBox = () => page.locator("dialog.settings").boundingBox();
+const desk = await page.locator("#desktop").boundingBox();
+const s0 = await settingsBox();
+check("Settings opens as a window, not a modal", await page.evaluate(() => {
+	const d = document.querySelector("dialog.settings");
+	return d.open && !d.matches(":modal") && d.parentElement.id === "desktop";
+}));
+check("Settings is smaller than the desktop", s0.width < desk.width && s0.height < desk.height, `${s0.width}x${s0.height} in ${desk.width}x${desk.height}`);
+await page.mouse.move(s0.x + 200, s0.y + 15);
+await page.mouse.down();
+await page.mouse.move(s0.x + 120, s0.y + 55, { steps: 5 });
+await page.mouse.up();
+const s1 = await settingsBox();
+check("Settings moves by its title bar", Math.abs(s1.x - (s0.x - 80)) < 3 && Math.abs(s1.y - (s0.y + 40)) < 3, `${s0.x},${s0.y} -> ${s1.x},${s1.y}`);
+// A visible (not covered) spot on an element, for clicking where windows overlap
+const visibleSpot = (sel) => page.evaluate((sel) => {
+	const el = document.querySelector(sel), r = el.getBoundingClientRect();
+	for (let y = r.top + 4; y < r.bottom; y += 6) for (let x = r.left + 4; x < r.right; x += 6)
+		if (el.contains(document.elementFromPoint(x, y)) && !document.elementFromPoint(x, y).closest("button")) return { x, y };
+}, sel);
+let spot = await visibleSpot(".win[data-box=attacker] .titlebar");
+await page.mouse.click(spot.x, spot.y);
+const z = () => page.evaluate(() => [document.querySelector("dialog.settings"), document.querySelector(".win[data-box=attacker]")].map((e) => +getComputedStyle(e).zIndex));
+const [zs1, zt1] = await z();
+check("clicking a terminal brings it above Settings", zt1 > zs1 && await page.locator(".win[data-box=attacker]").evaluate((e) => e.classList.contains("focused")), `${zt1} > ${zs1}`);
+spot = await visibleSpot("dialog.settings .titlebar");
+await page.mouse.click(spot.x, spot.y);
+const [zs2, zt2] = await z();
+check("clicking Settings brings it back to the front", zs2 > zt2 && await page.locator("dialog.settings").evaluate((e) => e.classList.contains("focused")));
+await page.click("#settings");
+check("Settings button again keeps the one window", (await page.locator("dialog.settings[open]").count()) === 1);
+
+// Settings: add a package to target live
+await page.click("dialog nav [data-section=boxes]");
 await page.click("dialog .list button:has-text('target')");
 await page.fill("dialog .pkgadd input", "hello");
 await page.press("dialog .pkgadd input", "Enter");
