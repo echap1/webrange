@@ -11,8 +11,9 @@ export class RemoteVm {
 	 * @param {string} opts.name
 	 * @param {string} opts.distro absolute URL of the distro image
 	 * @param {number} [opts.memoryMiB]
-	 * @param {string} [opts.mac]
-	 * @param {import("./switch.js").SwitchPort} [opts.port] switch port for the NIC
+	 * @param {string} [opts.mac] eth0's MAC
+	 * @param {import("./switch.js").SwitchPort[]} [opts.ports] switch port per NIC (eth0, eth1, ...)
+	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
 	 * @param {(msg: string) => void} [opts.log]
 	 */
 	static async boot(opts) {
@@ -21,7 +22,7 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, distro, memoryMiB, mac, port, log }) {
+	constructor({ name, distro, memoryMiB, mac, ports = [], tools, log }) {
 		this.name = name;
 		this.worker = new Worker(WORKER_URL, { type: "module", name: `box:${name}` });
 		this.nextId = 1;
@@ -35,7 +36,7 @@ export class RemoteVm {
 				switch (m.t) {
 					case "booted": return resolve();
 					case "boot-error": return reject(new Error(m.message));
-					case "frame": return port?.send(new Uint8Array(m.buf));
+					case "frame": return ports[m.nic ?? 0]?.send(new Uint8Array(m.buf));
 					case "log": return this.log(m.msg);
 					case "exited": return resolveExit(m.exit);
 					case "exec-done": return this.settle(m.id, m.error, m.result);
@@ -47,11 +48,11 @@ export class RemoteVm {
 			this.worker.onerror = (e) => reject(new Error(e.message || `worker for ${name} failed`));
 		});
 		// Frames the switch delivers to this box cross into the worker (transferred).
-		if (port) port.attach({ receiveFrame: (frame) => {
+		ports.forEach((port, nic) => port?.attach({ receiveFrame: (frame) => {
 			const buf = frame.buffer.byteLength === frame.byteLength ? frame.buffer : frame.slice().buffer;
-			this.worker.postMessage({ t: "frame", buf }, [buf]);
-		} });
-		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac } });
+			this.worker.postMessage({ t: "frame", nic, buf }, [buf]);
+		} }));
+		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools } });
 	}
 
 	call(msg) {

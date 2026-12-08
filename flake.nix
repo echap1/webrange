@@ -39,23 +39,34 @@
 
       # npm deps bundled into one browser module (nix/deps, pinned by its
       # package-lock.json): tcpip.js + @tcpip/dhcp (the bridge between
-      # boxes), fzstd and xzwasm (NAR decompression). xzwasm gets Trynix's
+      # boxes), fzstd and xzwasm (NAR decompression), wterm (terminals),
+      # yaml + CodeMirror (the range config editor). xzwasm gets Trynix's
       # fix for its reused output buffer.
       depsFor = pkgs: pkgs.buildNpmPackage {
         pname = "webrange-deps";
         version = "1";
         src = ./nix/deps;
-        npmDepsHash = "sha256-mXAQWdjKU9Oj2z09oHck4niUdCjY0IANxFvF1aqJvHY=";
+        npmDepsHash = "sha256-5qBWwoFYfN6sp/Z4B7zlkUtnlpfLB3672f+VjGoQZ/k=";
         nativeBuildInputs = [ pkgs.esbuild ];
         dontNpmBuild = true;
         installPhase = ''
           for p in ${trynix}/patches/xzwasm/*.patch; do patch -p1 -d node_modules/xzwasm/dist/package < "$p"; done
           mkdir -p $out/dist
           esbuild entry.js --bundle --format=esm --platform=browser \
-            --external:fs --external:stream --external:node:* --outfile=$out/dist/deps.mjs
+            --minify --external:fs --external:stream --external:node:* --outfile=$out/dist/deps.mjs
           cp node_modules/tcpip/tcpip.wasm $out/tcpip.wasm
+          cp node_modules/@wterm/dom/src/terminal.css $out/dist/wterm.css
         '';
       };
+
+      # tapvsock (nix/tapvsock): the guest helper behind eth1, eth2, ... A
+      # static aarch64 binary (the boxes' userland), cross-built with zig cc
+      # on any host; the page serves it to each box at /opt/webrange.
+      tapvsockFor = pkgs: pkgs.runCommand "webrange-tapvsock" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tapvsock ${./nix/tapvsock/tapvsock.c}
+      '';
 
       # The Trynix modules WebRange reuses, unmodified, beside our config.js.
       trynixModules = [ "cache.js" "closure.js" "hash.js" "multiverse.js" "nar.js" "substituters.js" ];
@@ -94,6 +105,7 @@
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix
           cp ${pinsFor pkgs} $out/pins.json
+          cp -r ${tapvsockFor pkgs} $out/tapvsock
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -111,6 +123,7 @@
       packages = forAll (pkgs: rec {
         vendor = vendorFor pkgs;
         deps = depsFor pkgs;
+        tapvsock = tapvsockFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
         default = site;
