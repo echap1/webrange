@@ -5,7 +5,8 @@
 //     v: 1,
 //     networks: [{ name, subnet }],
 //     boxes: [{ name, distro, color, memoryMiB?,
-//               nics: [{ net, ip }],          // first NIC only for now (kwnet is one eth0)
+//               nics: [{ net, ip }],          // eth0, eth1, ... one per network (at most MAX_NICS)
+//               router?: bool,                // forward between its networks (default: when it has 2+ NICs)
 //               init?: "shell script run as root once the network is up",
 //               packages?: ["nmap", "python3@3.12.4", "/nix/store/<hash>-name"] }],
 //                 // Nix packages for aarch64-linux, from the shared store (nix-store.js)
@@ -44,6 +45,56 @@ export const DEFAULT_RANGE = {
 		},
 	],
 };
+
+/** At most this many NICs per box (eth0 + tapvsock cards). */
+export const MAX_NICS = 4;
+/** vsock port the guest's tapvsock for NIC n (n >= 1) connects to (box-worker.js). */
+export const NIC_PORT_BASE = 7700;
+
+/** Whether a box forwards packets between its networks. */
+export const isRouter = (b) => b.router ?? (b.nics?.length ?? 0) > 1;
+
+/**
+ * Static routes for box `name` to every network it is not on: breadth-first
+ * through routers (multi-homed boxes), so each route's next hop is a router
+ * on one of the box's own networks. Returns [{ subnet, via, dev }]; networks
+ * no router path reaches are left out.
+ */
+export function routesFor(spec, name) {
+	const me = spec.boxes.find((b) => b.name === name);
+	if (!me?.nics?.length) return [];
+	const subnetOf = new Map(spec.networks.map((n) => [n.name, n.subnet]));
+	const routers = spec.boxes.filter((b) => b.name !== name && isRouter(b));
+	// net -> { via, dev } for the first hop that reaches it
+	const reach = new Map();
+	const queue = [];
+	me.nics.forEach((nic, i) => {
+		reach.set(nic.net, null);
+		queue.push([nic.net, null]);
+	});
+	while (queue.length) {
+		const [net, hop] = queue.shift();
+		for (const r of routers) {
+			const here = r.nics.findIndex((c) => c.net === net);
+			if (here < 0) continue;
+			for (const c of r.nics) {
+				if (reach.has(c.net)) continue;
+				// The first hop: this router itself when it is on one of my networks.
+				const first = hop ?? { via: r.nics[here].ip, dev: `eth${me.nics.findIndex((m) => m.net === net)}` };
+				reach.set(c.net, first);
+				queue.push([c.net, first]);
+			}
+		}
+	}
+	const out = [];
+	for (const [net, hop] of reach) if (hop && subnetOf.has(net)) out.push({ subnet: canonical(subnetOf.get(net)), ...hop });
+	return out;
+}
+
+function canonical(cidr) {
+	const sn = parseSubnet(cidr);
+	return sn ? `${ip4str(sn.net)}/${sn.prefix}` : cidr;
+}
 
 const b64url = {
 	enc: (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
@@ -99,7 +150,11 @@ export function rangeProblems(spec) {
 		if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(b.name ?? "")) out.push(`box name ${JSON.stringify(b.name)}: use lowercase letters, digits and dashes`);
 		else if (names.has(b.name)) out.push(`two boxes are named ${b.name}`);
 		names.add(b.name);
+		if ((b.nics?.length ?? 0) > MAX_NICS) out.push(`${b.name}: at most ${MAX_NICS} network cards`);
+		const onNets = new Set();
 		for (const nic of b.nics ?? []) {
+			if (onNets.has(nic.net)) out.push(`${b.name}: two network cards on ${nic.net}`);
+			onNets.add(nic.net);
 			if (!nets.has(nic.net)) { out.push(`${b.name}: unknown network ${nic.net}`); continue; }
 			const sn = nets.get(nic.net);
 			if (!IP_RE.test(nic.ip ?? "")) { out.push(`${b.name}: ${JSON.stringify(nic.ip)} is not an IPv4 address`); continue; }
