@@ -192,6 +192,10 @@
         cp -r ${vendorFor pkgs} $out/vendor
       '';
 
+      helperFor = pkgs: pkgs.writeShellScriptBin "webrange-helper" ''
+        exec ${pkgs.nodejs_24}/bin/node ${./helper/webrange-helper.mjs} "$@"
+      '';
+
       serveFor = pkgs: root: pkgs.writeShellScriptBin "webrange-serve" ''
         exec ${pkgs.nodejs_24}/bin/node ${./scripts}/serve.mjs ${root} "$@"
       '';
@@ -206,12 +210,15 @@
         x86-guest = x86GuestFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
+        helper = helperFor pkgs;
         default = site;
       });
 
       apps = forAll (pkgs: {
         # nix run: serve the built site on http://localhost:8080/ (PORT=… to change).
         default = { type = "app"; program = "${serveFor pkgs (siteFor pkgs)}/bin/webrange-serve"; };
+        # nix run .#helper: the optional local helper (host LAN and port forwards; see the README).
+        helper = { type = "app"; program = "${helperFor pkgs}/bin/webrange-helper"; };
       });
 
       devShells = forAll (pkgs: {

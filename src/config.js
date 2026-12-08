@@ -78,7 +78,14 @@ export const SCHEMA = {
 		networks: { type: "list", of: { type: "map", required: ["name", "subnet"], map: {
 			name: { ...str, doc: "Lowercase letters, digits and dashes." },
 			subnet: { ...str, doc: "IPv4 CIDR, /8 to /29, e.g. 10.10.0.0/24." },
+			hostLan: { type: "lan", doc: "Every box on this network reaches your computer's LAN through the local helper (README: Host LAN): true for the networks your computer is on, or a list of CIDRs, e.g. [192.168.1.0/24]. The network's bridge acts as a NAT router to them. Needs the helper running; otherwise boxes get \"unreachable\"." },
 		} } },
+		helper: { ...str, pattern: /^wss?:\/\/\S+$/, hint: "a ws:// address like ws://127.0.0.1:7655", doc: "Where the local helper listens (default ws://127.0.0.1:7655). Only for hostLan and forwards; the helper is optional." },
+		forwards: { type: "list", of: { type: "map", required: ["port", "box", "to"], map: {
+			port: { ...int(1, 65535), doc: "Port on your computer: the helper listens on 127.0.0.1:port." },
+			box: { ...str, doc: "The box connections come out of." },
+			to: { type: "string", doc: "Where they go from that box: a port on the box itself (22), or host:port it can reach (10.10.0.30:80, db:5432)." },
+		} }, doc: "Port forwards from your computer into the range, through the local helper: ssh -p 2222 localhost reaches a box's port 22. Only programs on your computer can use them." },
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Base system (default alpine, the only one). Image boxes run their image on top of it." },
@@ -102,6 +109,7 @@ export const SCHEMA = {
 				mode: { ...str, pattern: /^[0-7]{3,4}$/, hint: 'an octal mode like "644" or "0755"', doc: 'Permissions in octal, e.g. "755" for a script (default 644). Quote it: YAML reads 0755 as a number.' },
 				owner: { ...str, doc: "user or user:group (names or numbers, looked up in the box's own /etc/passwd, the image's for image boxes; default root). user alone takes the user's group." },
 			} }, doc: "Files written into the box at boot (inside the image, for image boxes), after packages are linked and before the image's command and init run. They travel in the link, so keep them small." },
+			hostLan: { type: "lan", doc: "This box reaches your computer's LAN through the local helper: true, false (off even if its network has it) or a list of CIDRs. Wins over its networks' hostLan." },
 			init: { ...str, doc: "Shell script run as root once the network is up, after packages are linked (inside the image, for image boxes). Use | for several lines." },
 		} } },
 	},
@@ -148,6 +156,10 @@ export const EXAMPLES = [
       - path: /opt/blob.bin
         base64: AAEC/w==
     init: /home/user/bin/hello > /tmp/hello.txt` },
+	{ title: "Host LAN", doc: "With the local helper running on your computer (nix run github:echap1/webrange#helper), this box reaches your real LAN, e.g. ssh 192.168.1.20. Set hostLan: on a network instead for all its boxes. Forwards (top level, not under boxes:) go the other way: forwards: [{ port: 2222, box: scanner, to: 22 }] makes ssh -p 2222 localhost reach this box.", yaml: `  - name: scanner
+    hostLan: true            # or a list: [192.168.1.0/24, 10.0.0.5]
+    packages:
+      - nmap` },
 	{ title: "Router", doc: "A box on two networks forwards between them; router: false makes it a plain jump host.", yaml: `  - name: gw
     nics:
       - net: dmz
@@ -207,6 +219,12 @@ export function parseConfig(text) {
 				for (const r of schema.required ?? []) if (!seen.has(r)) err(`${where}: needs ${r}`, isPair(node) ? node.key : node);
 				return;
 			}
+			case "lan": {
+				// true / false, or a list of CIDRs (hostLan).
+				if (isScalar(node) && typeof node.value === "boolean") return;
+				if (!isSeq(node) || !node.items.every((i) => isScalar(i))) return err(`${where}: expected true, false or a list of CIDRs`, node);
+				return;
+			}
 			case "args": {
 				// A string, or a list of strings (an image box's command).
 				if (isScalar(node)) return;
@@ -250,6 +268,7 @@ function toSpec(js) {
 			if (sub.type === "string") v = String(v);
 			else if (sub.type === "map" && sub.any) v = Object.fromEntries(Object.entries(v).map(([a, b]) => [a, String(b ?? "")]));
 			else if (sub.type === "args") v = Array.isArray(v) ? v.map(String) : String(v);
+			else if (sub.type === "lan") v = Array.isArray(v) ? v.map(String) : v;
 			else if (sub.type === "list") v = v.map((x) => (sub.of.type === "map" ? pick(x, sub.of) : String(x)));
 			out[k] = v;
 		}
@@ -283,6 +302,13 @@ function locate(doc, spec, message) {
 		const parent = seqItems("networks").find((x) => isMap(x) && x.get("name") === m[1]);
 		if (/subnet/.test(message) && parent?.get("subnet", true)) return span(parent.get("subnet", true));
 		return span(n);
+	}
+	if ((m = /^forward (\S+?):/.exec(message))) {
+		const f = seqItems("forwards").find((x) => isMap(x) && String(x.get("port")) === m[1]);
+		if (f) {
+			const k = /unknown box/.test(message) ? "box" : /^forward \S+: to /.test(message) ? "to" : "port";
+			return span(f.get(k, true) ?? f);
+		}
 	}
 	if ((m = /^(box|network) name "(.*?)"/.exec(message))) return span(named(m[1] === "box" ? "boxes" : "networks", JSON.parse(`"${m[2]}"`)));
 	for (const b of seqItems("boxes")) {
@@ -337,14 +363,14 @@ function merge(doc, node, value) {
 	if (Array.isArray(value)) {
 		if (!isSeq(node)) return create(doc, value);
 		const old = [...node.items];
-		const key = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v.name ?? v.net ?? v.path ?? null : null);
-		const nodeKey = (n) => (isMap(n) ? n.get("name") ?? n.get("net") ?? n.get("path") ?? null : isScalar(n) ? n.value : null);
+		const key = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v.name ?? v.net ?? v.path ?? v.port ?? null : null);
+		const nodeKey = (n) => (isMap(n) ? n.get("name") ?? n.get("net") ?? n.get("path") ?? n.get("port") ?? null : isScalar(n) ? n.value : null);
 		const claimed = new Set();
 		const pickFor = (v, i) => {
 			const k = key(v) ?? (typeof v !== "object" ? v : null);
 			let j = k != null ? old.findIndex((n, j) => !claimed.has(j) && nodeKey(n) === k) : -1;
 			// A renamed item keeps its node (and comments) if its slot is free.
-			if (j < 0 && i < old.length && !claimed.has(i) && (typeof v === "object") && !value.some((x) => key(x) === nodeKey(old[i]))) j = i;
+			if (j < 0 && i < old.length && !claimed.has(i) && (typeof v === "object") && !value.some((x) => key(x) != null && key(x) === nodeKey(old[i]))) j = i;
 			if (j >= 0) claimed.add(j);
 			return j;
 		};

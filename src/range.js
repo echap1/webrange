@@ -17,7 +17,11 @@
 //               platform?: "amd64",           // which of its platforms (default: the box's arch, else emulated)
 //               files?: [{ path: "/abs/path",  // written at boot, before init (box.js writeFiles)
 //                          content?: "text" | base64?: "bytes as base64",
-//                          mode?: "644", owner?: "user[:group]" }] }],
+//                          mode?: "644", owner?: "user[:group]" }],
+//               hostLan?: true | false | ["192.168.1.0/24"] }],   // reach the host's LAN (hostnet.js); overrides the network's
+//     networks[].hostLan?: true | ["cidr", ...],  // every box on it reaches the host's LAN through the helper
+//     helper?: "ws://127.0.0.1:7655",             // where the local helper listens (hostnet.js)
+//     forwards?: [{ port, box, to }],             // 127.0.0.1:port on the host -> box (to: port, or host:port seen from box)
 //   }
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
@@ -158,7 +162,9 @@ export function rangeProblems(spec) {
 		const sn = parseSubnet(n.subnet);
 		if (!sn) out.push(`network ${n.name}: subnet ${JSON.stringify(n.subnet)} is not a CIDR between /8 and /29`);
 		nets.set(n.name, sn);
+		out.push(...lanProblems(n.hostLan, `network ${n.name}`));
 	}
+	if (spec.helper != null && !/^wss?:\/\/[^\s/]+(\/\S*)?$/.test(spec.helper)) out.push(`helper ${JSON.stringify(spec.helper)}: expected a ws:// address like ws://127.0.0.1:7655`);
 	const names = new Set(), ips = new Set();
 	for (const b of spec.boxes) {
 		if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(b.name ?? "")) out.push(`box name ${JSON.stringify(b.name)}: use lowercase letters, digits and dashes`);
@@ -192,9 +198,28 @@ export function rangeProblems(spec) {
 			if (f.mode != null && !/^[0-7]{3,4}$/.test(String(f.mode))) out.push(`${where}: mode ${JSON.stringify(f.mode)} is not an octal mode like 644 or 0755`);
 			if (f.owner != null && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/.test(f.owner)) out.push(`${where}: owner ${JSON.stringify(f.owner)} is not user or user:group`);
 		}
+		out.push(...lanProblems(b.hostLan, b.name));
 		for (const k of Object.keys(b.env ?? {})) if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) out.push(`${b.name}: env name ${JSON.stringify(k)} isn't a variable name`);
 	}
+	const fwdPorts = new Set();
+	for (const f of spec.forwards ?? []) {
+		const where = `forward ${f.port}`;
+		if (!(Number.isInteger(Number(f.port)) && f.port >= 1 && f.port <= 65535)) out.push(`${where}: port must be 1–65535`);
+		else if (fwdPorts.has(Number(f.port))) out.push(`${where}: forwards lists port ${f.port} twice`);
+		fwdPorts.add(Number(f.port));
+		if (!names.has(f.box)) out.push(`${where}: unknown box ${JSON.stringify(f.box ?? "")}`);
+		const m = /^(?:(.+):)?(\d+)$/.exec(String(f.to ?? ""));
+		if (!m || !(m[2] >= 1 && m[2] <= 65535)) out.push(`${where}: to ${JSON.stringify(f.to ?? "")} is not a port or host:port`);
+	}
 	return out;
+}
+
+const CIDR_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}(\/([0-9]|[12]\d|3[0-2]))?$/;
+/** Problems with a hostLan: value (true, false, or a list of IPv4 CIDRs). */
+function lanProblems(v, where) {
+	if (v == null || typeof v === "boolean") return [];
+	if (!Array.isArray(v)) return [`${where}: hostLan must be true, false or a list of CIDRs`];
+	return v.filter((c) => !CIDR_RE.test(String(c))).map((c) => `${where}: hostLan ${JSON.stringify(c)} is not an IPv4 CIDR like 192.168.1.0/24`);
 }
 
 const FILE_PATH_RE = /^\/[^\0]*[^/\0]$/;

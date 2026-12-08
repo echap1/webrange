@@ -7,7 +7,8 @@
 //             colour, network cards and routing, container image (and its
 //             command, environment and platform), CPU (arm64 or amd64),
 //             base system, memory, Nix packages, files, startup script
-//   Networks  add / remove networks and set their subnets
+//   Networks  add / remove networks and set their subnets and host LAN; the
+//             local helper's address and port forwards (Your computer)
 //   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store and container images live, keeping and clearing them
 //
@@ -26,6 +27,7 @@ import { PackageSearch } from "./package-search.js";
 import { MAX_NICS, PALETTE, bytesToBase64, fileBytes, isRouter, joinArgs, nextFreeIp, parseSubnet, splitArgs } from "../range.js";
 import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
+import { DEFAULT_HELPER } from "../hostnet.js";
 import { ARCHES, normalizeArch } from "../arch.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
@@ -373,6 +375,8 @@ export class Settings {
 					? "GUI apps need an ARM64 box: x86-64 boxes have no display yet."
 					: "GUI apps (e.g. wireshark) open as windows on the page, with Vulkan where the browser has WebGPU; X11 apps (e.g. xterm) also need xwayland-satellite. Wireshark needs 1536 MiB of memory.")),
 			this.filesField(b),
+			field("Host LAN", lanControl(b, true, rerender, this.draft.networks.filter((n) => nics.some((c) => c.net === n.name) && n.hostLan != null && n.hostLan !== false).map((n) => n.name)),
+				"Reach your computer's own network from this box, through the local helper (see Networks > Your computer). As its networks follows the Networks section; a list takes CIDRs such as 192.168.1.0/24."),
 			field("Startup script", h("textarea", { rows: 4, spellcheck: false, value: b.init ?? "", oninput: (e) => { b.init = e.target.value || undefined; }, onchange: rerender }),
 				"Runs as root once the network is up, detached (services it starts keep running)."),
 			h("div", { className: "danger" },
@@ -557,7 +561,7 @@ export class Settings {
 		return h("div", {},
 			h("p", { className: "hint" }, "Each network is one switched LAN (a tcpip.js bridge). Boxes on it get their address by DHCP from the bridge, which takes the last usable address."),
 			h("table", { className: "nets" },
-				h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Subnet"), h("th", {}, "Bridge"), h("th", {}, "Boxes"), h("th", {}))),
+				h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Subnet"), h("th", {}, "Bridge"), h("th", {}, "Host LAN"), h("th", {}, "Boxes"), h("th", {}))),
 				h("tbody", {}, d.networks.map((n) => {
 					const sn = parseSubnet(n.subnet);
 					const users = d.boxes.filter((b) => b.nics?.some((c) => c.net === n.name));
@@ -569,6 +573,7 @@ export class Settings {
 						}, onchange: rerender })),
 						h("td", {}, h("input", { value: n.subnet, className: "mono", spellcheck: false, oninput: (e) => { n.subnet = e.target.value.trim(); }, onchange: rerender })),
 						h("td", { className: "mono" }, sn ? sn.bridge : "–"),
+						h("td", {}, lanControl(n, false, rerender)),
 						h("td", {}, users.map((b) => h("span", { className: "tag", style: { "--vm": b.color } }, b.name))),
 						h("td", {}, h("button", { disabled: users.length > 0, title: users.length ? "Move its boxes first" : "Remove network", onclick: () => { d.networks.splice(d.networks.indexOf(n), 1); rerender(); } }, "Remove")),
 					);
@@ -583,6 +588,61 @@ export class Settings {
 				d.networks.push({ name: `net${i}`, subnet: `10.10.${third}.0/24` });
 				rerender();
 			} }, "+ Add network"),
+			this.hostView(),
+		);
+	}
+
+	/** The running range's helper status (it changes while Settings is open). */
+	renderHostStatus() {
+		const el = this.hostStatusEl;
+		if (!el?.isConnected) return;
+		const hn = this.app.hostNet, st = hn?.link;
+		fill(el,
+			!hn ? h("p", { className: "muted" }, "Not in use: the running range has no host LAN or forwards.")
+				: st.up ? h("p", { className: "ok" }, `Helper connected. Your computer's networks: ${hn.lan.map((c) => c.text).join(", ") || "none found"}; boxes may reach ${st.hello.allow.join(", ") || "nothing"}.`)
+				: h("p", { className: "warn" }, `Helper not connected (${st.error ?? "connecting"}) at ${st.url}. Host LAN and forwards wait for it.`),
+			...hostWarnings(hn).map((w) => h("p", { className: "warn" }, w)));
+	}
+
+	/**
+	 * Your computer: the optional local helper (hostnet.js) that host LAN
+	 * and port forwards go through, its address, its status, and forwards.
+	 */
+	hostView() {
+		const d = this.draft;
+		const rerender = () => this.render();
+		queueMicrotask(() => this.renderHostStatus());
+		const fwds = d.forwards ?? [];
+		const setFwds = (list) => {
+			if (list.length) d.forwards = list;
+			else delete d.forwards;
+		};
+		const fwdRow = (f, i) => h("tr", {},
+			h("td", {}, h("input", { type: "number", min: 1, max: 65535, value: f.port ?? "", className: "mono", oninput: (e) => { f.port = Number(e.target.value) || undefined; }, onchange: rerender })),
+			h("td", {}, h("select", { onchange: (e) => { f.box = e.target.value; rerender(); } },
+				[...new Set([...d.boxes.map((b) => b.name), f.box])].filter(Boolean).map((n) => h("option", { value: n, selected: f.box === n }, n)))),
+			h("td", {}, h("input", { value: f.to ?? "", className: "mono", spellcheck: false, placeholder: "22 or host:port", oninput: (e) => { f.to = e.target.value.trim(); }, onchange: rerender })),
+			h("td", {}, h("button", { title: "Remove forward", onclick: () => { fwds.splice(i, 1); setFwds(fwds); rerender(); } }, "Remove")));
+		return h("div", { className: "hostsec" },
+			h("h3", {}, "Your computer"),
+			h("p", { className: "hint" }, "Optional. Run the local helper on your computer (",
+				h("code", {}, "nix run github:echap1/webrange#helper"), " or ", h("code", {}, "node helper/webrange-helper.mjs"),
+				") and boxes can reach your real LAN (Host LAN above, or per box), and ports on your computer can forward into the range. Browsers can't open network connections themselves; the helper does it for the page, only for WebRange pages, and only to your own subnets unless you start it with --allow."),
+			h("label", { className: "field" }, h("span", {}, "Helper address"),
+				h("input", { value: d.helper ?? "", placeholder: DEFAULT_HELPER, className: "mono", spellcheck: false, oninput: (e) => { d.helper = e.target.value.trim() || undefined; }, onchange: rerender })),
+			(this.hostStatusEl = h("div", { className: "hoststatus" })),
+			h("div", { className: "field" }, h("span", {}, "Port forwards"),
+				fwds.length ? h("table", { className: "nets fwds" },
+					h("thead", {}, h("tr", {}, h("th", {}, "localhost port"), h("th", {}, "From box"), h("th", {}, "To"), h("th", {}))),
+					h("tbody", {}, fwds.map(fwdRow))) : h("p", { className: "muted" }, "None."),
+				h("button", { className: "add", disabled: !d.boxes.length, onclick: () => {
+					let port = 2222;
+					while (fwds.some((f) => Number(f.port) === port)) port++;
+					fwds.push({ port, box: d.boxes[0].name, to: "22" });
+					setFwds(fwds);
+					rerender();
+				} }, "+ Add forward"),
+				h("small", {}, "localhost:port on your computer reaches To from that box: a port on the box itself, or host:port it can reach. Only programs on your computer can use them.")),
 		);
 	}
 
@@ -630,6 +690,39 @@ export class Settings {
 	}
 }
 
+/** Problems with the running helper setup worth showing: forwards that failed, LANs that clash with range networks. */
+export function hostWarnings(hn) {
+	if (!hn?.link.up) return [];
+	const out = [];
+	for (const [port, f] of hn.forwards) if (f.state === "failed") out.push(`Forward ${port}: ${f.error}`);
+	if (hn.mapsLan) for (const c of hn.clashes) out.push(`Your network ${c.lan} overlaps range network ${c.net} (${c.subnet}): those addresses stay in the range. Change the range's subnet to reach them.`);
+	return out;
+}
+
+/**
+ * A hostLan: control for a network or box: off / your computer's networks
+ * (true) / a list of CIDRs; boxes also have "as its networks" (unset).
+ */
+function lanControl(obj, isBox, rerender, inheritedFrom = []) {
+	const v = obj.hostLan;
+	const mode = v === undefined ? (isBox ? "inherit" : "off") : v === false ? "off" : v === true ? "lan" : "list";
+	const set = (m) => {
+		if (m === "inherit" || (m === "off" && !isBox)) delete obj.hostLan;
+		else if (m === "off") obj.hostLan = false;
+		else if (m === "lan") obj.hostLan = true;
+		else obj.hostLan = Array.isArray(v) ? v : [];
+		rerender();
+	};
+	return h("div", { className: "inline lanctl" },
+		h("select", { title: "Host LAN", onchange: (e) => set(e.target.value) },
+			isBox && h("option", { value: "inherit", selected: mode === "inherit" }, inheritedFrom.length ? `As its networks (on, from ${inheritedFrom.join(", ")})` : "As its networks (off)"),
+			h("option", { value: "off", selected: mode === "off" }, "Off"),
+			h("option", { value: "lan", selected: mode === "lan" }, "Your computer's networks"),
+			h("option", { value: "list", selected: mode === "list" }, "These ranges…")),
+		mode === "list" && h("input", { value: (v ?? []).join(", "), className: "mono", spellcheck: false, placeholder: "192.168.1.0/24, 10.0.0.5",
+			oninput: (e) => { obj.hostLan = e.target.value.split(/[\s,]+/).filter(Boolean); }, onchange: rerender }));
+}
+
 /** Every config key, from SCHEMA, as a compact reference beside the editor. */
 function reference() {
 	const rows = [];
@@ -637,7 +730,7 @@ function reference() {
 		for (const [k, sub] of Object.entries(schema.map)) {
 			const list = sub.type === "list";
 			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.enum ? [...new Set(sub.enum.map((a) => normalizeArch(a) ?? a))].join(" | ")
-				: sub.type === "args" ? "list or string" : sub.type === "map" && sub.any ? "NAME: value lines" : sub.type === "integer" ? (sub.min === sub.max ? String(sub.min) : `${sub.min}–${sub.max}`) : sub.type;
+				: sub.type === "args" ? "list or string" : sub.type === "lan" ? "true | false | list of CIDRs" : sub.type === "map" && sub.any ? "NAME: value lines" : sub.type === "integer" ? (sub.min === sub.max ? String(sub.min) : `${sub.min}–${sub.max}`) : sub.type;
 			rows.push(h("div", { className: "ref", style: { paddingLeft: `${depth * 12}px` } },
 				h("code", {}, `${k}:`), " ", h("small", {}, type),
 				(schema.required ?? []).includes(k) && h("small", { className: "req" }, " required"),

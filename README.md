@@ -25,6 +25,9 @@ What a range can have:
 - **Web browser windows** per box: a page loads as if a browser ran in
   that box (its address, routes and names), drawn by your own browser,
   so nothing heavy runs in the box.
+- **Your real network, optionally**: with a small helper running on your
+  computer, boxes can reach your LAN, and ports on your computer can
+  forward into the range.
 - Terminal windows per box (tabs, copy/paste, find, zoom), a status
   sidebar, and a Settings window with a form editor and a YAML editor.
 
@@ -42,6 +45,7 @@ switched LAN.
 - [Nix packages](#nix-packages)
 - [Container images (Docker)](#container-images-docker)
 - [GUI apps and Vulkan](#gui-apps-and-vulkan)
+- [Host LAN and port forwards (local helper)](#host-lan-and-port-forwards-local-helper)
 - [Building, deploying and testing](#building-deploying-and-testing)
 - [How it works](#how-it-works)
 - [Known limitations](#known-limitations)
@@ -88,7 +92,9 @@ Safari 27+. The default range boots in a few seconds. Change it with
     architecture, base system, memory (presets or any 64 to 4096 MiB),
     Nix packages (a search-as-you-type picker with versions and closure
     sizes), startup script.
-  - **Networks**: add/remove, subnets.
+  - **Networks**: add/remove, subnets, host LAN per network, and **Your
+    computer**: the local helper's address and status, and port forwards
+    (see [Host LAN and port forwards](#host-lan-and-port-forwards-local-helper)).
   - **Config file**: the whole range as YAML in a CodeMirror editor,
     two-way synced with the form, comments kept, errors and typos marked
     inline by line. Open or download a `.yaml`. **Reference** shows every
@@ -153,6 +159,8 @@ Top level:
 | `v` | | Config version, `1`. |
 | `networks` | | List of networks (below). |
 | `boxes` | yes | List of boxes (below). |
+| `forwards` | | Port forwards from your computer into the range: a list of `{ port, box, to }`. Needs the local helper; see [Host LAN and port forwards](#host-lan-and-port-forwards-local-helper). |
+| `helper` | `ws://127.0.0.1:7655` | Where the local helper listens. |
 
 Each network:
 
@@ -160,6 +168,7 @@ Each network:
 | --- | --- | --- |
 | `name` | yes | Lowercase letters, digits and dashes. |
 | `subnet` | yes | IPv4 CIDR from /8 to /29, e.g. `10.10.0.0/24`. The second-to-last address (`.254` in a /24) is the network's own bridge and DHCP server; boxes can use the rest. |
+| `hostLan` | | `true`, or a list of CIDRs: every box on this network reaches your computer's LAN through the local helper. See [Host LAN](#host-lan-and-port-forwards-local-helper). |
 
 Each box:
 
@@ -179,13 +188,16 @@ Each box:
 | `env` | | Image boxes: environment variables for the image's command, terminals and `init` (like `docker run -e`). |
 | `command` | | Image boxes: replaces the image's `CMD` (its `ENTRYPOINT` stays). A list of arguments, or a string run with `sh -c`. |
 | `platform` | the box's arch | Image boxes: which platform of a multi-platform image to run, e.g. `amd64`, `linux/arm/v7`. |
+| `hostLan` | its networks' | `true`, `false` or a list of CIDRs: whether this box reaches your computer's LAN (through the local helper). Wins over its networks' `hostLan`. |
 
 Unknown keys are warnings (with a "did you mean" hint), never errors.
 Duplicate names, duplicate addresses and addresses outside a subnet are
 errors, marked on their line in the config editor.
 
-There is no outside network: boxes reach each other, not the internet.
-Nix packages and images are downloaded by the page, not by the boxes.
+By default there is no outside network: boxes reach each other, not your
+LAN or the internet. Nix packages and images are downloaded by the page,
+not by the boxes. To let boxes reach your own network, see
+[Host LAN and port forwards](#host-lan-and-port-forwards-local-helper).
 
 ### Files
 
@@ -432,6 +444,71 @@ terminal: it opens as a window on the page, framed in the box's colour.
   the first time (once per browser), every pixel is drawn by an emulated
   CPU, and `dumpcap` takes a few seconds to start capturing.
 
+## Host LAN and port forwards (local helper)
+
+A web page can't open network connections of its own, so a range is
+sealed off from your real network. The **local helper** is an optional
+little program you run on your computer (Node 18+, no dependencies) that
+opens them for the page, the way websockify does for VNC:
+
+```sh
+nix run github:echap1/webrange#helper     # or: node helper/webrange-helper.mjs
+```
+
+It listens on `ws://127.0.0.1:7655` (`--port` to change, then set
+`helper:` in the config). WebRange only connects to it when the range
+uses one of the two features below, and nothing changes when it isn't
+running. The sidebar shows whether it's connected, and **Settings >
+Networks > Your computer** shows what it allows.
+
+**Host LAN**: boxes reach your computer's network.
+
+```yaml
+networks:
+  - name: lan
+    subnet: 10.10.0.0/24
+    hostLan: true              # every box on lan reaches your LAN
+boxes:
+  - name: scanner
+    hostLan: [192.168.1.0/24]  # per box: true, false, or CIDRs; wins over its networks'
+```
+
+`true` means the IPv4 networks your computer is on (the helper reports
+them); a list names CIDRs, or single addresses. The network's bridge, the
+boxes' default gateway, then acts as a NAT router to those addresses: a
+box connects to `192.168.1.20:22` and the helper makes that connection
+from your computer. TCP and UDP work, and so does ping (through your
+system's `ping`). Port scans behave: an open port answers, a closed one
+refuses, and a silent one stays silent, so `nmap -sT` and `-sS` give the
+same answers they would from your computer (ping-based host discovery
+only sees hosts that answer ping; use `-Pn`). Addresses inside the
+range's own networks always stay in the range; if your LAN overlaps one,
+Settings and the sidebar warn you, and changing the range's subnet fixes
+it. No inbound connections: the far side only sees your computer.
+
+**Port forwards**: your computer reaches into the range.
+
+```yaml
+forwards:
+  - port: 2222      # 127.0.0.1:2222 on your computer...
+    box: target     # ...comes out of this box...
+    to: 22          # ...to its port 22 (or host:port it can reach: 10.10.0.30:80, db:5432)
+```
+
+Then `ssh -p 2222 user@localhost` logs in to `target`. Forwards listen on
+127.0.0.1 only, so only programs on your computer can use them.
+
+**Safety.** The helper only accepts pages from local origins
+(`http://localhost:*`, `http://127.0.0.1:*`); for a deployed copy, start
+it with `--origin https://your.site`. Browsers send a page's origin with
+every WebSocket and pages can't fake it, so other sites can't use it. It
+only connects to your computer's own subnets unless you add more with
+`--allow CIDR` (`--allow any` for everywhere, e.g. with
+`hostLan: [0.0.0.0/0]` to give boxes the internet; `--only` drops the
+default subnets). Chrome may ask to allow a deployed page to reach
+"apps on this device" (Local Network Access); that is the page asking
+for the helper.
+
 ## Building, deploying and testing
 
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
@@ -482,7 +559,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | Script | Checks | Notes |
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
-| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides and files (text and base64, mode, owner) shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
+| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides, files (text and base64, mode, owner), host LAN (per network and per box), the helper address and port forwards shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
 | `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
@@ -490,6 +567,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
+| `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
 Run them one at a time: two test browsers at once can run out of memory.
@@ -533,6 +611,18 @@ and the guest control channel to the console.
   frames in as GSO; a router's eth0 gets TSO frames split into MTU-sized
   segments (`src/segment.js`), since Linux can't forward a 64 KiB packet
   out of a 1500-byte link.
+- **Host LAN and forwards** (`src/hostnet.js`, `helper/webrange-helper.mjs`).
+  When the config uses them, the page opens one WebSocket to the local
+  helper and multiplexes connections over it. A switch port hands every
+  frame a box sends to the bridge's MAC for an allowed host-LAN address to
+  `HostNet.take` instead of the bridge. UDP goes out on a helper socket per
+  flow; ICMP echo becomes one run of the system `ping`; TCP ends in the
+  page, in a small TCP of its own (in-order receive, go-back-N
+  retransmit, the box's window respected, window updates when the
+  WebSocket drains): the box's SYN waits for the helper's `connect()`,
+  then gets SYN-ACK, RST or nothing, as a real host would give. Forwards
+  run the other way: the helper accepts on 127.0.0.1 and the page opens
+  the box's side with `Box.openTcp` (tcpvsock, as browser windows do).
 - **Range config** (`src/config.js`, `src/range.js`): networks, boxes, IPs,
   colours, memory, Nix packages and an init script per box, as one
   commented YAML file that maps 1:1 onto the range spec. The YAML text
@@ -708,8 +798,13 @@ and the guest control channel to the console.
 
 ## Known limitations
 
-- **No internet in the range.** Boxes talk to each other only; there is
-  no NAT or uplink to the outside.
+- **No outside network without the helper.** Boxes talk to each other
+  only, unless the [local helper](#host-lan-and-port-forwards-local-helper)
+  runs. Through it: IPv4 TCP, UDP and ping only (no other protocols, no IP
+  fragments, no inbound connections except forwards); DNS isn't set up
+  for the outside, so use addresses (or a `files:` entry for
+  `/etc/resolv.conf` naming a server the box may reach). Your own computer
+  joins the range through forwards, not as a host on its networks.
 - **Container images**: public images only (no registry login yet).
   Docker Hub's anonymous pull limit applies (100 manifests per 6 hours per
   IP). Devices and fifos in layers are skipped (the box's `/dev` is its
