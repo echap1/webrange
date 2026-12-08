@@ -148,12 +148,12 @@ if (IMAGE) {
 }
 await page.screenshot({ path: `${shots}files.png` });
 
-// The page rewrites its link with the binaries carried raw (#z=); that link boots the same files.
+// The page rewrites its link with the binaries carried raw (#x=, LZMA); that link boots the same files.
 const hash = await page.evaluate(() => location.hash);
-check("the range link carries binaries raw (#z=), shorter", hash.startsWith("#z=") && hash.length < link.length, `${(link.length / 1024).toFixed(0)} -> ${(hash.length / 1024).toFixed(0)} KiB`);
+check("the range link carries binaries raw (#x=), shorter", hash.startsWith("#x=") && hash.length < link.length, `${(link.length / 1024).toFixed(0)} -> ${(hash.length / 1024).toFixed(0)} KiB`);
 await page.reload();
 await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 900_000 });
-check("the #z= link boots the same files", (await run("plain", "sha256sum /opt/big.bin /opt/small.bin")).out.split("\n").map((l) => l.split(" ")[0]).join() === [sha(big), sha(small)].join());
+check("the #x= link boots the same files", (await run("plain", "sha256sum /opt/big.bin /opt/small.bin")).out.split("\n").map((l) => l.split(" ")[0]).join() === [sha(big), sha(small)].join());
 check("its config text is the original", (await page.evaluate(() => window.webrange.config)) === CONFIG);
 
 await browser.close();

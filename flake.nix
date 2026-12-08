@@ -52,13 +52,13 @@
       # npm deps bundled into one browser module (nix/deps, pinned by its
       # package-lock.json): tcpip.js + @tcpip/dhcp (the bridge between
       # boxes), fzstd and xzwasm (NAR decompression), wterm (terminals),
-      # yaml + CodeMirror (the range config editor). xzwasm gets Trynix's
+      # yaml + CodeMirror (the range config editor), lzma1 (range links). xzwasm gets Trynix's
       # fix for its reused output buffer.
       depsFor = pkgs: pkgs.buildNpmPackage {
         pname = "webrange-deps";
         version = "1";
         src = ./nix/deps;
-        npmDepsHash = "sha256-5qBWwoFYfN6sp/Z4B7zlkUtnlpfLB3672f+VjGoQZ/k=";
+        npmDepsHash = "sha256-wXxmssortQcFXLiRAHipP2lOVntv0x/QuxWMb8vWLgw=";
         nativeBuildInputs = [ pkgs.esbuild ];
         dontNpmBuild = true;
         installPhase = ''
