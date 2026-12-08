@@ -1,0 +1,387 @@
+// The range config: the range spec (range.js) written as a YAML file, so
+// people can read it, comment it and edit every setting in one place.
+// The YAML text itself, comments and all, is what rides in the link:
+//
+//   #c=<base64url(deflate-raw(YAML text))>
+//
+// Links from before the YAML config (#r=, JSON) still open: they become a
+// YAML file without comments.
+//
+// The YAML maps 1:1 onto the spec object, so new spec fields need only an
+// entry in SCHEMA below (unknown keys warn; they never block Apply).
+//
+//   parseConfig(text)          -> { spec | null, problems: [{ message, severity, from, to, line }] }
+//   configFromSpec(spec, text) -> YAML for `spec`, keeping `text`'s comments and layout where they still apply
+
+import { parseDocument, isMap, isSeq, isScalar, isPair, Scalar } from "../vendor/deps/dist/deps.mjs";
+import { decodeRange, rangeProblems } from "./range.js";
+
+export const DEFAULT_CONFIG = `# WebRange range config. Everything a range is: its networks, boxes,
+# packages and startup scripts. The link carries this whole file,
+# comments included, so notes you write here travel with the range.
+v: 1
+
+# Each network is one switched LAN. Boxes on it get their address by
+# DHCP from the network's bridge, which takes the last usable address.
+networks:
+  - name: lan
+    subnet: 10.10.0.0/24
+
+boxes:
+  - name: attacker
+    distro: alpine
+    color: "#d9480f"    # quote colours: a bare # starts a comment
+    # Network interfaces (eth0, eth1, ...): up to 4, one per network.
+    nics:
+      - net: lan
+        ip: 10.10.0.10
+    # Nix packages (aarch64-linux): name, name@version or /nix/store/<hash>-name
+    packages:
+      - nmap
+      - tcpdump
+    # Runs as root once the network is up.
+    init: echo 'attacker ready'
+
+  - name: target
+    distro: alpine
+    color: "#1971c2"
+    nics:
+      - net: lan
+        ip: 10.10.0.20
+    # A toy web service on :80 (busybox nc, persistent with -lk -e).
+    init: |
+      cat > /usr/local/bin/hello-http <<'END'
+      #!/bin/sh
+      while IFS= read -r l && [ -n "$(printf %s "$l" | tr -d '\\r')" ]; do :; done
+      printf 'HTTP/1.0 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\nhello from target\\n'
+      END
+      chmod +x /usr/local/bin/hello-http
+      nc -lk -p 80 -e /usr/local/bin/hello-http
+`;
+
+// --- Schema --------------------------------------------------------------
+
+const str = { type: "string" };
+const int = (min, max) => ({ type: "integer", min, max });
+/** Known keys per object, with types. "of" is a list's item type; "map" an object's keys. */
+export const SCHEMA = {
+	type: "map",
+	required: ["boxes"],
+	map: {
+		v: { type: "integer", min: 1, max: 1, doc: "Config version (1)." },
+		networks: { type: "list", of: { type: "map", required: ["name", "subnet"], map: {
+			name: { ...str, doc: "Lowercase letters, digits and dashes." },
+			subnet: { ...str, doc: "IPv4 CIDR, /8 to /29, e.g. 10.10.0.0/24." },
+		} } },
+		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
+			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
+			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
+			color: { ...str, pattern: /^#[0-9a-fA-F]{6}$/, hint: 'a quoted #rrggbb colour, like "#1971c2"', doc: "Window and label colour." },
+			memoryMiB: { ...int(64, 4096), doc: "Guest RAM (default 256)." },
+			nics: { type: "list", of: { type: "map", required: ["net", "ip"], map: {
+				net: { ...str, doc: "Network name." },
+				ip: { ...str, doc: "Fixed IPv4 address on that network." },
+			} }, doc: "Network interfaces (eth0, eth1, …), one per network." },
+			router: { type: "boolean", doc: "Forward between its networks (default: true with 2+ nics)." },
+			packages: { type: "list", of: str, doc: "Nix packages: name, name@version or /nix/store/<hash>-name." },
+			init: { ...str, doc: "Shell script run as root once the network is up." },
+		} } },
+	},
+};
+
+// --- Parse and check -----------------------------------------------------
+
+/**
+ * Parse config text into a spec and every problem with it, located in the
+ * text. `spec` is null when the text isn't a usable config (syntax errors,
+ * wrong types); otherwise it may still have semantic errors (rangeProblems).
+ */
+export function parseConfig(text) {
+	const doc = parseDocument(text, { prettyErrors: false, uniqueKeys: true });
+	const lines = lineStarts(text);
+	const problems = [];
+	const add = (severity, message, range) => {
+		const [from, to] = range ?? [0, 0];
+		problems.push({ severity, message, from, to: Math.max(to, from), line: lineOf(lines, from) });
+	};
+	for (const e of doc.errors) add("error", e.message.split("\n")[0], e.pos);
+	for (const w of doc.warnings) add("warning", w.message.split("\n")[0], w.pos);
+	if (doc.errors.length) return { spec: null, problems: sorted(problems), doc };
+
+	let structural = false;
+	const err = (message, node) => { structural = true; add("error", message, span(node)); };
+	const check = (node, schema, path, keyNode = null) => {
+		const where = path || "the config";
+		if (node == null || (isScalar(node) && node.value == null)) {
+			if (schema.type === "list" && path) return; // `packages:` with nothing after it: an empty list
+			return err(`${where}: missing a value${schema.hint ? ` (expected ${schema.hint})` : ""}`, keyNode ?? node);
+		}
+		switch (schema.type) {
+			case "map": {
+				if (!isMap(node)) return err(`${where}: expected a mapping (key: value lines)`, node);
+				const seen = new Set();
+				for (const pair of node.items) {
+					const key = isScalar(pair.key) ? String(pair.key.value) : null;
+					seen.add(key);
+					const sub = schema.map[key];
+					if (!sub) {
+						const near = closest(key, Object.keys(schema.map));
+						add("warning", `${path ? path + "." : ""}${key}: unknown setting, ignored${near ? ` (did you mean ${near}?)` : ""}`, span(pair.key));
+						continue;
+					}
+					check(pair.value, sub, path ? `${path}.${key}` : key, pair.key);
+				}
+				for (const r of schema.required ?? []) if (!seen.has(r)) err(`${where}: needs ${r}`, isPair(node) ? node.key : node);
+				return;
+			}
+			case "list": {
+				if (!isSeq(node)) return err(`${where}: expected a list (lines starting with "- ")`, node);
+				node.items.forEach((item, i) => check(item, schema.of, `${path}[${i}]`));
+				return;
+			}
+			default: {
+				if (!isScalar(node)) return err(`${where}: expected ${schema.hint ?? `a ${schema.type}`}`, node);
+				const v = node.value;
+				const ok = schema.type === "string" ? typeof v === "string" || typeof v === "number"
+					: schema.type === "integer" ? Number.isInteger(v)
+					: schema.type === "boolean" ? typeof v === "boolean" : true;
+				if (!ok) return err(`${where}: expected ${schema.hint ?? `a ${schema.type}`}, got ${JSON.stringify(v)}`, node);
+				if (schema.type === "integer" && (v < schema.min || v > schema.max))
+					return err(`${where}: must be ${schema.min === schema.max ? schema.min : `${schema.min}–${schema.max}`}`, node);
+				if (schema.enum && !schema.enum.includes(String(v))) return err(`${where}: must be one of ${schema.enum.join(", ")}`, node);
+				if (schema.pattern && !schema.pattern.test(String(v))) return err(`${where}: expected ${schema.hint}`, node);
+			}
+		}
+	};
+	check(doc.contents, SCHEMA, "");
+	if (structural) return { spec: null, problems: sorted(problems), doc };
+
+	const spec = toSpec(doc.toJS());
+	for (const message of rangeProblems(spec)) add("error", message, locate(doc, spec, message));
+	return { spec, problems: sorted(problems), doc };
+}
+
+/** The YAML's plain object as a spec: defaults filled, scalars as strings, empties dropped, unknown keys dropped. */
+function toSpec(js) {
+	const pick = (obj, schema) => {
+		const out = {};
+		for (const [k, sub] of Object.entries(schema.map)) {
+			let v = obj?.[k];
+			if (v == null) continue;
+			if (sub.type === "string") v = String(v);
+			else if (sub.type === "list") v = v.map((x) => (sub.of.type === "map" ? pick(x, sub.of) : String(x)));
+			out[k] = v;
+		}
+		return out;
+	};
+	const spec = pick(js, SCHEMA);
+	return { v: 1, networks: [], ...spec, boxes: spec.boxes ?? [] };
+}
+
+/** Best guess at where a rangeProblems() message points: the box/network it names, or an address in it. */
+function locate(doc, spec, message) {
+	const seqItems = (key) => {
+		const seq = doc.get(key, true);
+		return isSeq(seq) ? seq.items : [];
+	};
+	const named = (key, name, last = false) => {
+		const items = seqItems(key).filter((n) => isMap(n) && n.get("name") === name);
+		const n = last ? items.at(-1) : items[0];
+		return n && (n.get("name", true) ?? n);
+	};
+	let m;
+	if ((m = /^two (boxes|networks) are named (\S+)/.exec(message))) return span(named(m[1], m[2], true));
+	if ((m = /^(\d+\.\d+\.\d+\.\d+) is used twice on (\S+)/.exec(message))) {
+		const ips = [];
+		for (const b of seqItems("boxes")) for (const nic of isMap(b) && isSeq(b.get("nics", true)) ? b.get("nics", true).items : [])
+			if (isMap(nic) && nic.get("ip") === m[1] && nic.get("net") === m[2]) ips.push(nic.get("ip", true));
+		return span(ips.at(-1));
+	}
+	if ((m = /^network (\S+?):? /.exec(message))) {
+		const n = named("networks", m[1]);
+		const parent = seqItems("networks").find((x) => isMap(x) && x.get("name") === m[1]);
+		if (/subnet/.test(message) && parent?.get("subnet", true)) return span(parent.get("subnet", true));
+		return span(n);
+	}
+	if ((m = /^(box|network) name "(.*?)"/.exec(message))) return span(named(m[1] === "box" ? "boxes" : "networks", JSON.parse(`"${m[2]}"`)));
+	for (const b of seqItems("boxes")) {
+		if (!isMap(b) || !message.startsWith(`${b.get("name")}:`)) continue;
+		// Point at the setting the message talks about, if we can tell.
+		const nics = b.get("nics", true);
+		for (const nic of isSeq(nics) ? nics.items : []) {
+			if (!isMap(nic)) continue;
+			const ip = nic.get("ip"), net = nic.get("net");
+			if (ip && message.includes(String(ip))) return span(nic.get("ip", true));
+			if (net && message.includes(`network ${net}`)) return span(nic.get("net", true));
+		}
+		for (const key of Object.keys(SCHEMA.map.boxes.of.map)) if (message.toLowerCase().includes(key.toLowerCase()) && b.get(key, true)) return span(b.get(key, true));
+		return span(b.get("name", true) ?? b);
+	}
+	return [0, 0];
+}
+
+// --- Spec -> YAML, keeping comments --------------------------------------
+
+/**
+ * YAML text for `spec`. With `base` (current config text), edits it in
+ * place: values that changed are replaced, list items are matched by name,
+ * and comments, key order and quoting of everything else are kept. When
+ * `base` doesn't parse, starts fresh.
+ */
+export function configFromSpec(spec, base = null) {
+	if (base != null) {
+		const cur = parseConfig(base).spec;
+		if (cur && sameSpec(cur, spec)) return base;
+	}
+	let doc = base != null ? parseDocument(base) : null;
+	if (!doc || doc.errors.length || !isMap(doc.contents)) {
+		doc = parseDocument("v: 1\n");
+		doc.commentBefore = " WebRange range config (see Settings > Config file).";
+	}
+	const clean = JSON.parse(JSON.stringify(spec)); // drops undefined
+	doc.contents = merge(doc, doc.contents, clean);
+	return doc.toString({ lineWidth: 0, indentSeq: true });
+}
+
+function merge(doc, node, value) {
+	if (Array.isArray(value)) {
+		if (!isSeq(node)) return create(doc, value);
+		const old = [...node.items];
+		const key = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v.name ?? v.net ?? null : null);
+		const nodeKey = (n) => (isMap(n) ? n.get("name") ?? n.get("net") ?? null : isScalar(n) ? n.value : null);
+		const claimed = new Set();
+		const pickFor = (v, i) => {
+			const k = key(v) ?? (typeof v !== "object" ? v : null);
+			let j = k != null ? old.findIndex((n, j) => !claimed.has(j) && nodeKey(n) === k) : -1;
+			// A renamed item keeps its node (and comments) if its slot is free.
+			if (j < 0 && i < old.length && !claimed.has(i) && (typeof v === "object") && !value.some((x) => key(x) === nodeKey(old[i]))) j = i;
+			if (j >= 0) claimed.add(j);
+			return j;
+		};
+		const spaced = old.length > 1 && old.slice(1).every((n) => n.spaceBefore);
+		node.items = value.map((v, i) => {
+			const j = pickFor(v, i);
+			if (j >= 0) return merge(doc, old[j], v);
+			const n = create(doc, v);
+			if (spaced && i > 0) n.spaceBefore = true;
+			return n;
+		});
+		if (node.items[0]) node.items[0].spaceBefore = old[0]?.spaceBefore;
+		return node;
+	}
+	if (value && typeof value === "object") {
+		if (!isMap(node)) return create(doc, value);
+		for (const pair of [...node.items]) {
+			const k = isScalar(pair.key) ? pair.key.value : pair.key;
+			if (!(k in value)) node.items.splice(node.items.indexOf(pair), 1);
+		}
+		for (const [k, v] of Object.entries(value)) {
+			const pair = node.items.find((p) => isScalar(p.key) && p.key.value === k);
+			if (pair) pair.value = merge(doc, pair.value, v);
+			else node.add(doc.createPair(k, create(doc, v)));
+		}
+		return node;
+	}
+	if (isScalar(node) && scalarEq(node.value, value)) return node;
+	if (isScalar(node)) {
+		node.value = value;
+		node.type = styleFor(value, node.type);
+		return node;
+	}
+	return create(doc, value);
+}
+
+/** Same spec, ignoring key order. */
+export function sameSpec(a, b) {
+	const norm = (o) => (Array.isArray(o) ? o.map(norm) : o && typeof o === "object"
+		? Object.fromEntries(Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => [k, norm(o[k])])) : o);
+	return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+const scalarEq = (a, b) => a === b || (a != null && b != null && String(a) === String(b) && typeof b === "string");
+
+function styleFor(v, old) {
+	if (typeof v !== "string") return undefined;
+	if (v.includes("\n")) return Scalar.BLOCK_LITERAL;
+	return old === Scalar.BLOCK_LITERAL || old === Scalar.BLOCK_FOLDED ? undefined : old;
+}
+
+function create(doc, value) {
+	const node = doc.createNode(value);
+	const style = (n) => {
+		if (isScalar(n)) n.type = styleFor(n.value, n.type);
+		else if (isMap(n)) n.items.forEach((p) => style(p.value));
+		else if (isSeq(n)) n.items.forEach(style);
+	};
+	style(node);
+	return node;
+}
+
+// --- Link ----------------------------------------------------------------
+
+const b64url = {
+	enc: (bytes) => {
+		let s = "";
+		for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+		return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+	},
+	dec: (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0)),
+};
+const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+
+/** "c=<…>" for a config text, to put after the # of the range link. */
+export async function encodeConfig(text) {
+	return "c=" + b64url.enc(await pipe(new TextEncoder().encode(text), new CompressionStream("deflate-raw")));
+}
+
+/** The config text in a link fragment (YAML #c=, or an older JSON #r= link converted), or null if it has none. */
+export async function decodeConfig(fragment) {
+	const m = /(?:^#?|&)c=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
+	if (m) return new TextDecoder().decode(await pipe(b64url.dec(m[1]), new DecompressionStream("deflate-raw")));
+	const spec = await decodeRange(fragment);
+	return spec ? configFromSpec(spec) : null;
+}
+
+// --- Helpers -------------------------------------------------------------
+
+const span = (node) => (node?.range ? [node.range[0], node.range[1]] : [0, 0]);
+const sorted = (ps) => ps.sort((a, b) => (a.severity === b.severity ? a.from - b.from : a.severity === "error" ? -1 : 1));
+
+function lineStarts(text) {
+	const out = [0];
+	for (let i = 0; i < text.length; i++) if (text[i] === "\n") out.push(i + 1);
+	return out;
+}
+function lineOf(starts, pos) {
+	let lo = 0, hi = starts.length - 1;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (starts[mid] <= pos) lo = mid;
+		else hi = mid - 1;
+	}
+	return lo + 1;
+}
+
+/** The candidate within edit distance 2 of `word`, if any (typo hints). */
+function closest(word, candidates) {
+	if (!word) return null;
+	let best = null, bestD = 3;
+	for (const c of candidates) {
+		const d = editDistance(word.toLowerCase(), c.toLowerCase());
+		if (d < bestD) (best = c), (bestD = d);
+	}
+	return best;
+}
+function editDistance(a, b) {
+	const dp = Array.from({ length: b.length + 1 }, (_, j) => j);
+	for (let i = 1; i <= a.length; i++) {
+		let prev = dp[0];
+		dp[0] = i;
+		for (let j = 1; j <= b.length; j++) {
+			const tmp = dp[j];
+			dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+			prev = tmp;
+		}
+	}
+	return dp[b.length];
+}
