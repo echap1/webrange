@@ -80,6 +80,26 @@ await tcp("c", "a", "10.1.0.10", 4);
 await run("c", "setsid sh -c 'echo hi-from-c | nc -l -p 8080' </dev/null >/dev/null 2>&1 & sleep 0.3");
 check("short TCP exchange a -> c by name", (await run("a", "nc -w 3 c 8080 </dev/null")).out === "hi-from-c");
 
+// UI: the sidebar lists every card; Settings adds one and the range restarts with it
+const shots = process.env.SHOT ?? "/tmp/webrange-shots/";
+await page.click(".boxtab:has-text('r1')");
+const detail = await page.textContent("#sidebar .detail");
+check("sidebar lists r1's cards", /eth0\s*10\.1\.0\.1 on dmz/.test(detail) && /eth1\s*10\.2\.0\.1 on core/.test(detail), detail.slice(0, 120));
+await page.screenshot({ path: `${shots}multinet-sidebar.png` });
+await page.click("#settings");
+await page.click("dialog .list button:has-text('r1')");
+check("Settings shows r1's two cards", (await page.locator("dialog .nicrow").count()) === 2);
+await page.screenshot({ path: `${shots}multinet-settings.png` });
+await page.click("dialog .list button:has-text('c')");
+await page.click("dialog .nicfoot button:has-text('Add network card')");
+check("adding a card to c", (await page.locator("dialog .nicrow").count()) === 2);
+await page.click("dialog footer .primary");
+await page.waitForTimeout(500);
+await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 180_000 });
+const cAddrs = await run("c", "ip -4 -o addr show eth1 | awk '{print $4}'");
+check("c has eth1 after restart", /^10\.1\.0\.\d+\/24$/.test(cAddrs.out), cAddrs.out);
+check("c reaches a directly over its new card", (await run("c", "ping -c 2 -W 2 10.1.0.10")).code === 0);
+
 const snmp = await run("r1", "awk '/^Tcp:/{print}' /proc/net/snmp | tail -1");
 console.log("r1 Tcp counters:", snmp.out);
 

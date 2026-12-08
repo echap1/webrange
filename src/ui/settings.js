@@ -11,7 +11,7 @@
 // the page with the new spec. Either way the range link is updated.
 
 import { fill, h, mb } from "./dom.js";
-import { PALETTE, nextFreeIp, parseSubnet, rangeProblems } from "../range.js";
+import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet, rangeProblems } from "../range.js";
 
 const MEMORY = [128, 256, 512, 1024, 2048];
 const strip = (spec) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
@@ -93,7 +93,7 @@ export class Settings {
 		const list = h("ul", { className: "list" },
 			boxes.map((b, i) => h("li", {},
 				h("button", { className: i === this.boxIdx ? "on" : "", style: { "--vm": b.color }, onclick: () => { this.boxIdx = i; this.render(); } },
-					h("span", { className: "swatch" }), h("span", {}, b.name || "(unnamed)"), h("small", {}, b.nics?.[0]?.ip ?? "")))),
+					h("span", { className: "swatch" }), h("span", {}, b.name || "(unnamed)"), h("small", {}, (b.nics ?? []).map((c) => c.ip).join(", "))))),
 			h("li", {}, h("button", { className: "add", onclick: () => this.addBox() }, "+ Add box")),
 		);
 		const b = boxes[this.boxIdx];
@@ -119,15 +119,31 @@ export class Settings {
 	boxForm(b) {
 		const rerender = () => this.render();
 		const field = (label, input, hint) => h("label", { className: "field" }, h("span", {}, label), input, hint && h("small", {}, hint));
-		const nic = b.nics?.[0];
-		const sn = nic && parseSubnet(this.draft.networks.find((n) => n.name === nic.net)?.subnet);
-		const netSelect = h("select", {
-			onchange: (e) => {
-				const v = e.target.value;
-				b.nics = v ? [{ net: v, ip: nextFreeIp({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) }, v) }] : [];
-				rerender();
-			},
-		}, h("option", { value: "" }, "(no network)"), this.draft.networks.map((n) => h("option", { value: n.name, selected: nic?.net === n.name }, `${n.name} · ${n.subnet}`)));
+		const others = () => ({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) });
+		const nics = (b.nics ??= []);
+		const unused = this.draft.networks.filter((n) => !nics.some((c) => c.net === n.name));
+		// One row per network card: eth<i>, its network, its address.
+		const nicRow = (nic, i) => {
+			const sn = parseSubnet(this.draft.networks.find((n) => n.name === nic.net)?.subnet);
+			return h("div", { className: "nicrow" },
+				h("span", { className: "mono dev" }, `eth${i}`),
+				h("select", {
+					title: "Network",
+					onchange: (e) => { nic.net = e.target.value; nic.ip = nextFreeIp(others(), nic.net); rerender(); },
+				}, this.draft.networks.filter((n) => n.name === nic.net || !nics.some((c) => c.net === n.name))
+					.map((n) => h("option", { value: n.name, selected: nic.net === n.name }, `${n.name} · ${n.subnet}`))),
+				h("div", { className: "inline" },
+					h("input", { value: nic.ip ?? "", className: "mono", spellcheck: false, title: sn ? `usable ${ip(sn.first)} – ${ip(sn.last)}` : "", oninput: (e) => { nic.ip = e.target.value.trim(); }, onchange: rerender }),
+					h("button", { title: "Pick the next free address", onclick: () => { nic.ip = nextFreeIp(others(), nic.net); rerender(); } }, "Auto")),
+				h("button", { className: "x", title: `Remove eth${i}`, onclick: () => { nics.splice(i, 1); rerender(); } }, "×"),
+			);
+		};
+		const addNic = () => {
+			const net = unused[0]?.name;
+			if (!net) return;
+			nics.push({ net, ip: nextFreeIp(others(), net) });
+			rerender();
+		};
 		const pkgInput = h("input", { placeholder: "e.g. python3, curl@8.5.0, /nix/store/…", spellcheck: false, list: "pkg-suggest" });
 		pkgInput.setAttribute("list", "pkg-suggest");
 		const addPkg = () => {
@@ -144,15 +160,20 @@ export class Settings {
 					PALETTE.map((c) => h("button", { className: `sw${b.color === c ? " on" : ""}`, style: { "--c": c }, title: c, onclick: () => { b.color = c; rerender(); } })),
 					h("input", { type: "color", value: b.color, onchange: (e) => { b.color = e.target.value; rerender(); } }))),
 			),
-			h("div", { className: "row" },
-				field("Network", netSelect),
-				field("Address", h("div", { className: "inline" },
-					h("input", { value: nic?.ip ?? "", disabled: !nic, className: "mono", spellcheck: false, oninput: (e) => { nic.ip = e.target.value.trim(); }, onchange: rerender }),
-					h("button", { disabled: !nic, title: "Pick the next free address", onclick: () => { nic.ip = nextFreeIp({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) }, nic.net); rerender(); } }, "Auto")),
-					sn ? `usable ${ip(sn.first)} – ${ip(sn.last)}` : null),
-				field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
-					MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
-			),
+			// A div, not field()'s label: it holds several controls.
+			h("div", { className: "field" }, h("span", {}, "Network cards"), h("div", { className: "nics" },
+				nics.map(nicRow),
+				h("div", { className: "nicfoot" },
+					h("button", { disabled: !unused.length || nics.length >= MAX_NICS, onclick: addNic,
+						title: nics.length >= MAX_NICS ? `At most ${MAX_NICS} cards` : unused.length ? "" : "Already on every network" }, "+ Add network card"),
+					nics.length > 1 && h("label", { className: "check" },
+						h("input", { type: "checkbox", checked: isRouter(b), onchange: (e) => { b.router = e.target.checked ? undefined : false; rerender(); } }),
+						"Route between its networks"))),
+				h("small", {}, nics.length > 1
+					? "eth0 is the box's own card; eth1 and up are TAP cards. Other boxes reach these networks through routing boxes automatically."
+					: "One card per network. Add a second to make this box a router between networks.")),
+			field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
+				MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
 			field("Nix packages", h("div", { className: "chips" },
 				(b.packages ?? []).map((p) => h("span", { className: "chip" }, p,
 					h("button", { title: `Remove ${p}`, onclick: () => { b.packages = b.packages.filter((x) => x !== p); rerender(); } }, "×"))),
