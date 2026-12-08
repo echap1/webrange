@@ -434,8 +434,12 @@ export class Box {
 	 */
 	async startGui() {
 		const env = Object.entries(this.guiEnv).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
+		const X = GUI_ENV.XDG_RUNTIME_DIR;
+		const relay = `XDG_RUNTIME_DIR=${X} PATH=/usr/local/bin:$PATH setsid /opt/webrange/wlandr --link vsock:2:${GUI_PORT} --link-on-demand ` +
+			`--display ${GUI_ENV.WAYLAND_DISPLAY} --external-buffers --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >>/var/log/wland.log 2>&1 &`;
 		const r = await this.sh([
-			`mkdir -p -m 700 ${GUI_ENV.XDG_RUNTIME_DIR} /etc/webrange /usr/share/fonts /var/cache/fontconfig /etc/profile.d`,
+			// Readable by everyone: the box's terminals log in as its user (uid 1000), not root.
+			`mkdir -p /etc/webrange /usr/share/fonts /etc/profile.d && mkdir -p -m 1777 /var/cache/fontconfig /tmp/.X11-unix`,
 			`printf '%s\\n' ${shq(env)} > /etc/profile.d/webrange-gui.sh`,
 			`printf '%s' ${shq(FONTS_CONF)} > /etc/webrange/fonts.conf`,
 			// The relay wants its X11 helper executable at startup; the package may come later.
@@ -443,13 +447,17 @@ export class Box {
 			`chmod +x /etc/webrange/xwayland-satellite`,
 			`mkdir -p /usr/lib/kw/x86_64 && cp /opt/webrange/kwvk-x86_64.so /usr/lib/kw/x86_64/libvulkan_kw.so`,
 			`printf '%s\\n' ${shq(KWVK_X86_JSON)} > ${VK_ICD_X86}`,
-			`XDG_RUNTIME_DIR=${GUI_ENV.XDG_RUNTIME_DIR} PATH=/usr/local/bin:$PATH setsid /opt/webrange/wlandr --link vsock:2:${GUI_PORT} --link-on-demand ` +
-				`--display ${GUI_ENV.WAYLAND_DISPLAY} --external-buffers --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >/var/log/wland.log 2>&1 &`,
+			// The session (runtime dir, relay, Xwayland) belongs to the user the terminals log in as:
+			// the box's uid-1000 user, or root in an image box (whose shells enter as root or the image's user).
+			this.root ? `U=root` : `U=$(awk -F: '$3==1000{print $1; exit}' /etc/passwd); [ -n "$U" ] || U=root`,
+			`touch /var/log/wland.log && chown "$U" /var/log/wland.log`,
+			`mkdir -p -m 700 ${X} && chown "$U" ${X} && chmod 700 ${X}`,
+			`if [ "$U" = root ]; then ${relay} else su -s /bin/sh "$U" -c ${shq(relay)}; fi`,
 			// An image box's programs see the same session: the sockets and our files inside its root.
 			...(this.root ? [
-				`R=${this.root}; mkdir -p -m 700 $R${GUI_ENV.XDG_RUNTIME_DIR} && mount --bind ${GUI_ENV.XDG_RUNTIME_DIR} $R${GUI_ENV.XDG_RUNTIME_DIR}`,
-				`mkdir -p -m 1777 /tmp/.X11-unix $R/tmp/.X11-unix && mount --bind /tmp/.X11-unix $R/tmp/.X11-unix`,
-				`mkdir -p $R/etc/webrange $R/usr/share/fonts $R/var/cache/fontconfig $R/etc/profile.d`,
+				`R=${this.root}; mkdir -p -m 700 $R${X} && mount --bind ${X} $R${X}`,
+				`mkdir -p -m 1777 $R/tmp/.X11-unix && mount --bind /tmp/.X11-unix $R/tmp/.X11-unix`,
+				`mkdir -p $R/etc/webrange $R/usr/share/fonts $R/etc/profile.d && mkdir -p -m 1777 $R/var/cache/fontconfig`,
 				`cp /etc/webrange/fonts.conf $R/etc/webrange/ && cp /etc/profile.d/webrange-gui.sh $R/etc/profile.d/`,
 				// The Vulkan ICD at the same paths (glibc images can load it).
 				`mkdir -p $R/usr/lib/kw $R/usr/share/vulkan/icd.d && cp -a /usr/lib/kw/libvulkan_kw.so /usr/lib/kw/x86_64 $R/usr/lib/kw/ && cp ${VK_ICD} $R/usr/share/vulkan/icd.d/ && cp ${VK_ICD_X86} $R/etc/webrange/`,
