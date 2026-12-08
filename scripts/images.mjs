@@ -1,7 +1,8 @@
 // Headless check of container image boxes. Serves the site (with its
 // registry proxy at /_registry/), boots a range of three boxes from a link,
 // and checks: an arm64 image (nginx:alpine) pulled from Docker Hub runs its
-// own command as the box's service and serves HTTP to a plain box; an
+// own command as the box's service and serves HTTP to a plain box; a
+// busybox image runs the range's `command` with its `env`; an
 // amd64 image (alpine, platform amd64) runs through qemu-user; terminals
 // open in the image; Nix packages land on the image's PATH; the sidebar
 // shows the image; and a reload pulls nothing (layers and tags from OPFS).
@@ -44,6 +45,14 @@ boxes:
     nics:
       - net: lan
         ip: 10.30.0.30
+  - name: bb
+    image: busybox
+    command: httpd -f -p 8080 -h /etc
+    env:
+      GREETING: hello from env
+    nics:
+      - net: lan
+        ip: 10.30.0.40
   - name: client
     color: "#d9480f"
     nics:
@@ -96,7 +105,7 @@ await page.waitForTimeout(1500);
 await shot("img-1-pulling");
 await ready();
 check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, true, `${pulls.blobs} blobs, ${pulls.manifests} manifests`);
-for (const b of ["web", "x86", "client"]) check(`${b} running`, (await state(b)).state === "running", JSON.stringify(await state(b)));
+for (const b of ["web", "x86", "bb", "client"]) check(`${b} running`, (await state(b)).state === "running", JSON.stringify(await state(b)));
 
 // arm64 image: its own command is the box's service
 const info = await page.evaluate(() => { const i = window.webrange.boxes.get("web").image; return { arch: i.platform.architecture, digest: i.digest, layers: i.layers.length }; });
@@ -111,6 +120,10 @@ check("nginx runs as the image's nginx user", /nginx/.test((await inImage("web",
 check("Nix package on the image's PATH", (await inImage("web", "hello")).out === "Hello, world!");
 check("names resolve inside the image", (await inImage("web", "ping -c 1 -W 2 client >/dev/null && echo up")).out === "up");
 check("image's root is writable (overlay)", (await inImage("web", "echo hi > /etc/webrange-test && cat /etc/webrange-test")).out === "hi");
+
+// command and env from the range config
+check("command replaces the image's CMD", (await retry(() => run("client", "wget -qO- -T 3 http://bb:8080/hostname"))).out === "bb");
+check("env reaches the image", (await inImage("bb", "echo $GREETING")).out === "hello from env");
 
 // amd64 image through qemu-user
 const x = await inImage("x86", "uname -m; apk --print-arch; od -An -tx1 -j18 -N1 /bin/busybox");

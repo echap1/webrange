@@ -145,8 +145,9 @@ a network card in Settings.
   `ENV`): the image's `ENTRYPOINT` + `CMD` as the box's service (output in
   the host's `/var/log/webrange-image.log`), terminals (the image's bash or
   sh), the range's `init` script and Nix packages (linked into the image's
-  `/usr/local/bin`). Networking, names and routes are the box's, as for any
-  box. An image built only for another machine (amd64, 386, arm/v7,
+  `/usr/local/bin`). `env:` adds variables (like `docker run -e`) and
+  `command:` replaces the image's `CMD` (a list, or a string run with
+  `sh -c`). Networking, names and routes are the box's, as for any box. An image built only for another machine (amd64, 386, arm/v7,
   riscv64), or `platform: amd64`, runs through qemu-user from the Nix store
   (pinned `qemu-user`, registered with binfmt_misc's `F` flag so it works
   inside the image's root): slower, but no download beyond the first.
@@ -177,6 +178,13 @@ a network card in Settings.
   VLANs or a second device.
 - The store is written from the page with `createWritable()`, which Safari
   lacks on the main thread; Safari falls back to the in-memory store.
+- Container images: public images only (no registry login yet), Docker
+  Hub's anonymous pull limit applies, and devices or fifos in layers are
+  skipped (the box's `/dev` is its own). amd64 images under qemu-user are
+  much slower than arm64 ones, and some don't work there: the old MariaDB
+  in `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
+  arm64 build, such as `mariadb:11`, which runs natively). Images whose
+  command expects to be PID 1 (s6, systemd) don't start their services.
 - Not yet: lazy download-on-first-use (Trynix has it), GUI windows
   (Wayland via unkernel's display), Wireshark.
 

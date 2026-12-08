@@ -86,6 +86,8 @@ export class Box {
 		if (u) args.push("-u", u);
 		if (c.WorkingDir) args.push("-w", c.WorkingDir);
 		for (const e of c.Env ?? []) args.push("-e", e);
+		// The range's own env comes last, so it wins (like docker run -e).
+		for (const [k, v] of Object.entries(this.spec.env ?? {})) args.push("-e", `${k}=${v}`);
 		return args;
 	}
 
@@ -277,7 +279,10 @@ export class Box {
 	 */
 	async startImage() {
 		const c = this.image.config ?? {};
-		const argv = [...(c.Entrypoint ?? []), ...(c.Cmd ?? [])];
+		// `command` replaces CMD and keeps ENTRYPOINT, like docker run IMAGE COMMAND; a string runs through sh -c.
+		const own = this.spec.command;
+		const cmdPart = own == null ? (c.Cmd ?? []) : Array.isArray(own) ? own.map(String) : ["/bin/sh", "-c", String(own)];
+		const argv = [...(c.Entrypoint ?? []), ...cmdPart];
 		if (!argv.length) return;
 		const cmd = [ENTER, ...this.enterArgs(), "--", ...argv].map(shq).join(" ");
 		const r = await this.sh(`setsid ${cmd} </dev/null >/var/log/webrange-image.log 2>&1 & echo $! > /run/webrange-image.pid; sleep 0.3`);
