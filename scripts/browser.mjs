@@ -40,6 +40,22 @@ const pages = {
 <form id="sub" method="post" action="/echo"><input name="via" value="submit()"></form>
 <button id="fsub" onclick="document.getElementById('sub').submit()">form.submit</button>
 <button id="top" onclick="try { document.title = 'parent ' + parent.document.title } catch (e) { document.title = 'blocked ' + e.name }">parent</button>`,
+	"/cookiejs.html": `<!doctype html><title>Cookies</title><p id="seen"></p><p id="sent"></p><script>
+document.getElementById("seen").textContent = "seen=" + document.cookie;
+document.cookie = "js=1; path=/";
+fetch("/cookie").then((r) => r.text()).then((t) => { document.getElementById("sent").textContent = t.trim(); });
+</script>`,
+	"/ws.html": `<!doctype html><title>WS</title><p id="ws">connecting</p><script>
+const out = [];
+const ws = new WebSocket("ws://" + location.host + "/ws");
+ws.binaryType = "arraybuffer";
+ws.onopen = () => { ws.send("hello"); ws.send(new Uint8Array([1, 2, 3])); ws.send("x".repeat(70000)); };
+ws.onmessage = (e) => {
+	out.push(typeof e.data === "string" ? (e.data.length > 100 ? "long" + e.data.length : e.data) : "bin" + new Uint8Array(e.data).join(","));
+	if (out.length === 3) ws.close(1000, "done");
+};
+ws.onclose = (e) => { document.getElementById("ws").textContent = out.join(" ") + " closed " + e.code + " " + e.wasClean; };
+</script>`,
 	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
 };
 const serverPy = `
@@ -61,6 +77,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/whoami": return self.send(200, "remote=" + self.client_address[0])
         if p == "/cookie": return self.send(200, "cookie=" + (self.headers.get("Cookie") or ""), extra=[("Set-Cookie", "visit=yes; Path=/")])
         if p == "/redir": return self.send(302, "", extra=[("Location", "/page2.html")])
+        if p == "/setcookies": return self.send(200, "set", extra=[("Set-Cookie", "visit=yes; Path=/"), ("Set-Cookie", "secret=s; Path=/; HttpOnly")])
+        if p == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket": return self.websocket()
         if p == "/csp": return self.send(200, "<!doctype html><title>CSP page</title><p id=csp>strict</p>", "text/html", extra=[("Content-Security-Policy", "default-src 'self'; script-src 'self'")])
         if p == "/gz": return self.send(200, gzip.compress(b"zipped hello"), extra=[("Content-Encoding", "gzip")])
         if p == "/chunked":
@@ -68,6 +86,24 @@ class H(http.server.BaseHTTPRequestHandler):
             for part in (b"one ", b"two ", b"three"): self.wfile.write(b"%x\\r\\n%s\\r\\n" % (len(part), part))
             self.wfile.write(b"0\\r\\n\\r\\n"); return
         self.send(404, "not found")
+    def websocket(self):
+        import base64, hashlib, struct
+        key = self.headers["Sec-WebSocket-Key"]
+        acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: " + acc + "\\r\\n\\r\\n").encode())
+        self.wfile.flush()
+        r = self.rfile
+        while True:
+            b1, b2 = r.read(2)
+            op, n = b1 & 15, b2 & 127
+            if n == 126: n = struct.unpack(">H", r.read(2))[0]
+            elif n == 127: n = struct.unpack(">Q", r.read(8))[0]
+            mask = r.read(4)
+            data = bytes(c ^ mask[i % 4] for i, c in enumerate(r.read(n)))
+            if op == 8:
+                self.wfile.write(bytes([0x88, len(data)]) + data); self.wfile.flush(); self.close_connection = True; return
+            hdr = bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n) if n < 65536 else bytes([127]) + struct.pack(">Q", n))
+            self.wfile.write(hdr + data); self.wfile.flush()
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         self.send(200, "method=POST body=" + self.rfile.read(n).decode())
@@ -178,6 +214,19 @@ check("gzip body decoded", await settle(async () => (await body()) === "zipped h
 await go("web/chunked");
 check("chunked body", await settle(async () => (await body()) === "one two three", "chunked"), await body());
 
+// document.cookie: the box's cookies, not HttpOnly ones; a script's cookie goes out with requests.
+await go("web/setcookies");
+await settle(async () => (await body()) === "set", "setcookies");
+await go("web/cookiejs.html");
+check("document.cookie shows the box's cookies, not HttpOnly", await settle(async () => (await text("#seen")) === "seen=visit=yes", "seen"), await text("#seen"));
+const sent = await settle(async () => { const t = await text("#sent"); return /cookie=/.test(t) && t; }, "sent");
+check("a cookie set by script goes out with requests (and HttpOnly ones too)", /js=1/.test(sent) && /secret=s/.test(sent) && /visit=yes/.test(sent), sent);
+
+// WebSockets from the box: text, binary, a 70 KB message, a clean close.
+await go("web/ws.html");
+const ws = await settle(async () => { const t = await text("#ws"); return /closed/.test(t) && t; }, "websocket");
+check("WebSocket echo through the box", ws === "hello bin1,2,3 long70000 closed 1000 true", ws);
+
 // Script navigations stay in the view (the runtime), and the page can't reach the WebRange tab.
 const nav = async (btn, want, label) => {
 	await go("web/nav.html");
@@ -238,6 +287,16 @@ await go("web/");
 await settle(async () => (await text("#hello")) === "hello from web", "index");
 const viaFetch = await frame().evaluate(async () => (await (await fetch("/whoami")).text()).trim());
 check("page script fetch() goes through the box", viaFetch === "remote=10.1.0.10", viaFetch);
+
+// Cookies outlive a reload of the WebRange tab, like a browser profile's.
+await page.reload();
+await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 300_000 });
+await page.evaluate(async () => window.webrange.boxes.get("web").vm.exec("sh", ["-c", "for i in $(seq 100); do netstat -ltn | grep -q ':80 ' && break; sleep 0.2; done"], { user: "root" }));
+await page.click(".boxtab:has-text('client')");
+await page.click("#sidebar .actions button:has-text('Web browser')");
+await page.waitForSelector(".win.browser .addr");
+await go("web/cookie");
+check("cookies kept across a reload of WebRange", await settle(async () => /visit=yes/.test(await body()), "cookie after reload"), await body());
 
 await browser.close();
 console.log(ok ? "\nPASS" : "\nFAIL");

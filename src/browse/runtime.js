@@ -13,6 +13,12 @@
 //   the WebRange window, which can't read them: the frame is on its own
 //   origin.
 //
+// - document.cookie reads and writes the box's cookie jar (kept by the
+//   WebRange tab, which sends the cookies with the box's requests), apart
+//   from HttpOnly cookies, as in a browser.
+// - WebSocket is a stand-in that asks the WebRange window for a socket,
+//   which the tab opens from the box (src/browse/ws.js).
+//
 // It runs before the page's own scripts. ASCII only, and the same text on
 // every page, so sw.js can allow it by hash in a page's CSP. Its settings
 // come in its data-webrange attribute.
@@ -167,9 +173,124 @@
 		return null;
 	};
 
+	// --- document.cookie --------------------------------------------------
+	// The jar's cookies for this page's host (not HttpOnly), kept fresh by the window.
+	var jar = cfg.cookies || [];
+	var pathMatch = function (p, cp) { return p === cp || (p.indexOf(cp) === 0 && (cp.charAt(cp.length - 1) === "/" || p.charAt(cp.length) === "/")); };
+	try {
+		Object.defineProperty(document, "cookie", {
+			configurable: true,
+			get: function () {
+				var t = targetOf(location.href), now = Date.now();
+				if (!t) return "";
+				return jar.filter(function (c) { return (c.expires == null || c.expires > now) && pathMatch(t.pathname, c.path); })
+					.sort(function (a, b) { return b.path.length - a.path.length; })
+					.map(function (c) { return c.name + "=" + c.value; }).join("; ");
+			},
+			set: function (v) {
+				v = String(v);
+				var t = targetOf(location.href);
+				if (!t) return;
+				var parts = v.split(";"), eq = parts[0].indexOf("=");
+				if (eq < 0) return;
+				var c = { name: parts[0].slice(0, eq).trim(), value: parts[0].slice(eq + 1).trim(), path: "/", expires: null };
+				var dir = t.pathname.slice(0, t.pathname.lastIndexOf("/"));
+				c.path = dir || "/";
+				parts.slice(1).forEach(function (a) {
+					var i = a.indexOf("="), k = (i < 0 ? a : a.slice(0, i)).trim().toLowerCase(), val = i < 0 ? "" : a.slice(i + 1).trim();
+					if (k === "path" && val.charAt(0) === "/") c.path = val;
+					else if (k === "max-age" && /^-?\d+$/.test(val)) c.expires = Date.now() + Number(val) * 1000;
+					else if (k === "expires" && c.expires == null && !isNaN(Date.parse(val))) c.expires = Date.parse(val);
+				});
+				jar = jar.filter(function (o) { return !(o.name === c.name && o.path === c.path); });
+				if (c.expires == null || c.expires > Date.now()) jar.push(c);
+				send({ t: "cookie", value: v, url: t.href });
+			},
+		});
+	} catch (e) {}
+
+	// --- WebSocket -----------------------------------------------------------
+	var NativeEvent = window.Event;
+	function WebSocketShim(url, protocols) {
+		if (!(this instanceof WebSocketShim)) throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator");
+		var et = new EventTarget(), self = this;
+		["addEventListener", "removeEventListener", "dispatchEvent"].forEach(function (k) { self[k] = et[k].bind(et); });
+		var u;
+		try {
+			u = new URL(String(url), document.baseURI);
+		} catch (e) {
+			throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", "SyntaxError");
+		}
+		// Addresses on the view's own origin (ws://" + location.host + "/...) mean the page's host.
+		var t = targetOf(location.href);
+		if (u.host === location.host && t) u = new URL((t.protocol === "https:" ? "wss://" : "ws://") + t.host + u.pathname + u.search);
+		else if (u.href.indexOf(PREFIX) === 0) {
+			var inner = targetOf(u.href);
+			if (inner) u = new URL(inner.href.replace(/^http/, "ws"));
+		}
+		if (u.protocol === "http:") u.protocol = "ws:";
+		if (u.protocol === "https:") u.protocol = "wss:";
+		if (u.protocol !== "ws:" && u.protocol !== "wss:") throw new DOMException("Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'.", "SyntaxError");
+		protocols = protocols == null ? [] : typeof protocols === "string" ? [protocols] : Array.prototype.slice.call(protocols);
+		this.url = u.href;
+		this.readyState = 0;
+		this.protocol = "";
+		this.extensions = "";
+		this.bufferedAmount = 0;
+		this.binaryType = "blob";
+		this.onopen = this.onmessage = this.onerror = this.onclose = null;
+		var ch = new MessageChannel(), port = (this._port = ch.port1);
+		var fire = function (ev, prop) {
+			et.dispatchEvent(ev);
+			if (typeof self[prop] === "function") self[prop].call(self, ev);
+		};
+		var queue = Promise.resolve();
+		this._send = function (data) {
+			queue = queue.then(function () {
+				if (typeof Blob !== "undefined" && data instanceof Blob) return data.arrayBuffer();
+				return data;
+			}).then(function (d) {
+				if (self.readyState === 1) port.postMessage({ t: "send", data: d });
+			});
+		};
+		port.onmessage = function (e) {
+			var m = e.data;
+			if (m.t === "open") {
+				self.readyState = 1;
+				self.protocol = m.protocol || "";
+				fire(new NativeEvent("open"), "onopen");
+			} else if (m.t === "message") {
+				var d = m.data;
+				if (typeof d !== "string" && self.binaryType === "blob") d = new Blob([d]);
+				fire(new MessageEvent("message", { data: d, origin: u.origin }), "onmessage");
+			} else if (m.t === "error") fire(new NativeEvent("error"), "onerror");
+			else if (m.t === "close") {
+				self.readyState = 3;
+				port.close();
+				fire(new CloseEvent("close", { code: m.code, reason: m.reason, wasClean: m.wasClean }), "onclose");
+			}
+		};
+		top.postMessage({ webrange: 1, t: "ws", url: u.href, protocols: protocols, page: t ? t.href : null }, cfg.appOrigin, [ch.port2]);
+	}
+	WebSocketShim.prototype.send = function (data) {
+		if (this.readyState === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
+		if (this.readyState !== 1) return;
+		if (ArrayBuffer.isView(data)) data = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+		else if (!(data instanceof ArrayBuffer) && !(typeof Blob !== "undefined" && data instanceof Blob)) data = String(data);
+		this._send(data);
+	};
+	WebSocketShim.prototype.close = function (code, reason) {
+		if (this.readyState >= 2) return;
+		this.readyState = 2;
+		this._port.postMessage({ t: "close", code: code, reason: reason });
+	};
+	["CONNECTING", "OPEN", "CLOSING", "CLOSED"].forEach(function (k, i) { WebSocketShim[k] = WebSocketShim.prototype[k] = i; });
+	window.WebSocket = WebSocketShim;
+
 	// --- the window's requests -------------------------------------------
 	window.addEventListener("message", function (e) {
 		if (e.source !== top || e.origin !== cfg.appOrigin || !e.data || !e.data.webrange) return;
 		if (e.data.t === "reload") location.reload();
+		else if (e.data.t === "cookies" && Array.isArray(e.data.list)) jar = e.data.list;
 	});
 })();

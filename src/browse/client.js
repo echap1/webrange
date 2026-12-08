@@ -13,6 +13,9 @@
 // this origin (not isolated; the start page says so).
 
 import { request } from "./http.js";
+import { runWebSocket } from "./ws.js";
+
+const COOKIE_KEY = "webrange-cookies-v1";
 
 
 /** The site's base URL on the view origin, from the meta tag, or null for this origin. */
@@ -127,10 +130,55 @@ export class BrowseService {
 		return `${this.viewBase}${this.appId}/${win}/${encodeURIComponent(boxName)}/${u.protocol.slice(0, -1)}/${u.host}${u.pathname}${u.search}${u.hash}`;
 	}
 
+	/** A box's cookie jar, kept in localStorage so a reload keeps them (as a browser's profile would). */
 	jar(boxName) {
 		let j = this.jars.get(boxName);
-		if (!j) this.jars.set(boxName, (j = new CookieJar()));
+		if (j) return j;
+		let list = [];
+		try {
+			list = (JSON.parse(localStorage.getItem(COOKIE_KEY) ?? "{}")[boxName] ?? []).map((c) => ({ ...c, expires: c.expires ?? Infinity }));
+		} catch {}
+		j = new CookieJar(list, () => this.cookiesChanged(boxName));
+		this.jars.set(boxName, j);
 		return j;
+	}
+
+	/** A box's cookies changed: save them, and tell its pages (their document.cookie). */
+	cookiesChanged(boxName) {
+		clearTimeout(this.saveTimer);
+		this.saveTimer = setTimeout(() => {
+			try {
+				const all = JSON.parse(localStorage.getItem(COOKIE_KEY) ?? "{}");
+				for (const [name, jar] of this.jars) all[name] = jar.list.map((c) => ({ ...c, expires: c.expires === Infinity ? null : c.expires }));
+				localStorage.setItem(COOKIE_KEY, JSON.stringify(all));
+			} catch {}
+		}, 200);
+		for (const w of this.windows.values()) if (w.box.name === boxName) w.cookiesChanged();
+	}
+
+	/** document.cookie = value, from a page at `url` in a window of `boxName`. */
+	scriptCookie(boxName, url, value) {
+		this.jar(boxName).set(new URL(url), value, { script: true });
+	}
+
+	/**
+	 * A WebSocket the page at `page` opened (runtime.js): to `url` from the
+	 * box, carried over `port` (ws.js).
+	 */
+	async webSocket(boxName, url, protocols, page, port) {
+		try {
+			const box = this.app.boxes.get(boxName);
+			const u = new URL(url);
+			if (!box) throw new Error(`no box ${boxName}`);
+			const tls = u.protocol === "wss:";
+			const conn = await box.openTcp(u.hostname.replace(/^\[|\]$/g, ""), Number(u.port || (tls ? 443 : 80)), { tls, servername: u.hostname });
+			const cookie = this.jar(boxName).header(new URL(url.replace(/^ws/, "http")));
+			await runWebSocket(conn, port, { url: u, protocols, origin: page ? new URL(page).origin : null, cookie, userAgent: navigator.userAgent });
+		} catch {
+			port.postMessage({ t: "error" });
+			port.postMessage({ t: "close", code: 1006, reason: "", wasClean: false });
+			port.close();
+		}
 	}
 
 	/** One request from the worker: send it from the box, stream the answer back on `port`. */
@@ -159,7 +207,8 @@ export class BrowseService {
 			}
 			const res = await request(conn, { method: m.method, url, headers, body: m.body ? new Uint8Array(m.body) : null });
 			for (const [k, v] of res.headers) if (k.toLowerCase() === "set-cookie") jar.set(url, v);
-			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers });
+			// A page's runtime starts with the cookies its document.cookie shows.
+			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers, cookies: m.navigate ? jar.scriptList(url) : undefined });
 			// A page without the runtime (not HTML) can't say where its window is: say it here.
 			const type = res.headers.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
 			if (m.navigate && !(res.status >= 300 && res.status < 400) && !/^\s*(text\/html|application\/xhtml\+xml)/i.test(type))
@@ -182,16 +231,19 @@ export class BrowseService {
 
 /** RFC 6265 cookies, enough for a box's sites: domain and path matching, expiry, host-only cookies. */
 export class CookieJar {
-	constructor() {
-		this.list = [];
+	/** @param {() => void} [onChange] */
+	constructor(list = [], onChange = () => {}) {
+		this.list = list;
+		this.onChange = onChange;
 	}
 
-	set(url, header) {
+	/** A Set-Cookie header (or, with `script`, a document.cookie write, which can't make HttpOnly cookies). */
+	set(url, header, { script = false } = {}) {
 		const [pair, ...attrs] = header.split(";");
 		const eq = pair.indexOf("=");
 		if (eq < 0) return;
 		const c = { name: pair.slice(0, eq).trim(), value: pair.slice(eq + 1).trim(), domain: url.hostname, hostOnly: true,
-			path: defaultPath(url), expires: Infinity };
+			path: defaultPath(url), expires: Infinity, httpOnly: false };
 		if (!c.name) return;
 		for (const a of attrs) {
 			const i = a.indexOf("=");
@@ -202,14 +254,26 @@ export class CookieJar {
 				c.domain = d;
 				c.hostOnly = false;
 			} else if (k === "path" && v.startsWith("/")) c.path = v;
+			else if (k === "httponly" && !script) c.httpOnly = true;
 			else if (k === "max-age" && /^-?\d+$/.test(v)) c.expires = Date.now() + Number(v) * 1000;
 			else if (k === "expires" && c.expires === Infinity) {
 				const t = Date.parse(v);
 				if (!Number.isNaN(t)) c.expires = t;
 			}
 		}
-		this.list = this.list.filter((o) => !(o.name === c.name && o.domain === c.domain && o.path === c.path));
+		const old = this.list.find((o) => o.name === c.name && o.domain === c.domain && o.path === c.path);
+		if (script && old?.httpOnly) return; // scripts can't overwrite HttpOnly cookies
+		this.list = this.list.filter((o) => o !== old);
 		if (c.expires > Date.now()) this.list.push(c);
+		this.onChange();
+	}
+
+	/** The cookies a page at `url` sees in document.cookie: those for its host, not HttpOnly ({ name, value, path, expires }). */
+	scriptList(url) {
+		const now = Date.now();
+		return this.list
+			.filter((c) => !c.httpOnly && c.expires > now && (c.hostOnly ? c.domain === url.hostname : domainMatch(url.hostname, c.domain)))
+			.map((c) => ({ name: c.name, value: c.value, path: c.path, expires: c.expires === Infinity ? null : c.expires }));
 	}
 
 	/** The Cookie header for a request to `url`, or "". */
