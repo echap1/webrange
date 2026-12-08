@@ -122,6 +122,7 @@ export class Sidebar {
 			h("div", { className: "actions" },
 				h("button", { onclick: () => this.app.newWindow(box) }, "New window"),
 				h("button", { onclick: () => this.app.newTab(box) }, "New tab"),
+				h("button", { title: "A web browser window whose requests go out from this box", onclick: () => this.app.newBrowser(box) }, "Web browser"),
 				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
 			),
 			box.spec.image && h("h3", {}, "Container image"),

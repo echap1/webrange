@@ -22,6 +22,9 @@ What a range can have:
   straight from the registry by the page.
 - **GUI apps** such as Wireshark and xterm, opening as windows on the page,
   with **Vulkan** through the browser's WebGPU.
+- **Web browser windows** per box: a page loads as if a browser ran in
+  that box (its address, routes and names), drawn by your own browser,
+  so nothing heavy runs in the box.
 - Terminal windows per box (tabs, copy/paste, find, zoom), a status
   sidebar, and a Settings window with a form editor and a YAML editor.
 
@@ -67,6 +70,15 @@ Safari 27+. The default range boots in a few seconds. Change it with
   close tab, Ctrl+Shift+C / Ctrl+Shift+V copy and paste, Ctrl+Shift+F find,
   Ctrl+Shift+K clear, Ctrl +/-/0 text size. Closing a window closes its
   terminals; the sidebar reopens it.
+- **Web browser windows**: the sidebar's **Web browser** button (or New
+  Web Browser in a box's menu) opens one for that box. Type an address
+  as the box would (`10.10.0.20`, `target`, `target:8080/admin`) or pick
+  a box from the start page. Every request the page makes (the page, its
+  CSS, scripts and images, forms, `fetch`) goes out from that box over
+  its own network, so servers see the box's address and the box's routes
+  and `/etc/hosts` apply. Back, Forward, Reload; Ctrl+L focuses the
+  address. Each box keeps its own cookies while the page is open. Plain
+  HTTP only (no HTTPS yet).
 - **Settings** is a normal window on the desktop, not a modal: drag it,
   resize it, maximize it, and keep using the terminals while it's open.
   It edits a draft of the range, in four sections:
@@ -418,6 +430,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets and router overrides shows in the form; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
+| `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address. | `X86=1`: browse from an amd64 box (about 4 min). Downloads python3 for the test's web server. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
@@ -611,6 +624,27 @@ and the guest control channel to the console.
   redirects, and needs no trust: digests are checked in the page. Private
   images and Docker Hub's anonymous rate limit (100 manifests per 6 h per
   IP) are not handled yet.
+- **Web browser windows** (`src/browse/`, `src/ui/browser-window.js`,
+  `nix/tcpvsock`). The window is an iframe on a URL under a service
+  worker's scope (`src/browse/sw.js`):
+  `src/browse/view/<tab>/<box>/http/<host:port>/<path>`. The worker hands
+  every request from the frame (whatever its URL: absolute paths and
+  `http://<address>/...` map onto the same box) to the WebRange tab
+  (`src/browse/client.js`), which opens a TCP connection **from inside
+  the box** and speaks HTTP/1.1 over it (`src/browse/http.js`: chunked
+  bodies, gzip/deflate), then streams the answer back as the frame's
+  Response. On arm64 boxes the connection goes over vsock to
+  **tcpvsock** (`nix/tcpvsock`, a static aarch64 helper served at
+  `/opt/webrange`, started the first time a box browses), which resolves
+  the name with the box's resolver and connects from its network stack;
+  amd64 boxes do the same in wragent (`T` messages). Redirects are
+  rewritten into the view, `X-Frame-Options` and CSP `frame-ancestors`
+  are dropped so the page can be framed, and the frame gets COEP headers
+  to load in the isolated page. Set-Cookie can't reach a service worker's
+  frame, so the tab keeps a cookie jar per box and sends its cookies with
+  that box's requests. Links and forms that would leave the view are
+  rewritten as they're clicked. `node scripts/browser.mjs` checks it end
+  to end through a router (`X86=1`: from an amd64 box).
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limitations
@@ -646,6 +680,15 @@ and the guest control channel to the console.
 - **Downloads**: no lazy download-on-first-use yet (Trynix has it), so a
   package's whole closure downloads before it's linked. Wireshark's
   closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
+- **Web browser windows**: plain HTTP only; `https://` would need TLS in
+  the page. Server cookies are sent by the page, so the framed page's
+  own scripts can't read them (`document.cookie`). Navigations a script
+  makes to an absolute path (`location = "/x"`) leave the view; links
+  and forms are fine. WebSockets aren't relayed. The framed page runs on
+  WebRange's own origin, so a hostile page in a range could script the
+  WebRange tab (it can do nothing there you couldn't, but don't browse
+  ranges you don't trust with real data in the tab); a separate origin
+  for views would fix that where a deploy can give one.
 - **Packet captures on the switch**: kwnet uses checksum offload and TSO,
   so frames on the switch carry partial checksums and up to 64 KiB TCP
   segments. Guests accept them; a capture from the page's tap will need to

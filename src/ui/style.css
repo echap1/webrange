@@ -306,3 +306,25 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .configview .refex .doc { color: var(--dim); font-size: 12px; }
 .configview .refex button { font-size: 11px; padding: 1px 6px; margin-left: 6px; }
 .configview .reference > .doc { color: var(--dim); font-size: 12px; margin: 0 0 8px; }
+
+/* --- web browser windows (browser-window.js): a page as a box loads it */
+.detail .actions { flex-wrap: wrap; }
+.win.browser .urlbar { display: flex; align-items: center; gap: 4px; padding: 4px 6px; background: #2a2e32; border-bottom: 1px solid #1b1e20; flex: none; }
+.win.browser .urlbar .nav { background: none; border: none; color: #eff0f1; width: 26px; height: 24px; padding: 0; border-radius: 4px; font-size: 15px; line-height: 1; }
+.win.browser .urlbar .nav:hover:not(:disabled) { background: #fff2 !important; }
+.win.browser .urlbar .nav:disabled { opacity: .35; }
+.win.browser .urlbar .from { flex: none; font-size: 11px; color: #eff0f1; padding: 2px 7px; border-radius: 10px; margin-left: 2px;
+	background: color-mix(in srgb, var(--vm) 45%, #1d2023); white-space: nowrap; }
+.win.browser .urlbar .addr { flex: 1; min-width: 0; height: 24px; padding: 0 8px; border-radius: 12px; font: 12.5px ui-monospace, monospace; }
+.win.browser .bbody { position: relative; flex: 1; min-height: 0; background: #fff; }
+.win.browser iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+.win.browser .start { position: absolute; inset: 0; overflow: auto; padding: 22px 26px; background: #232629; color: #eff0f1; }
+.win.browser .start h2 { margin: 0 0 6px; font-size: 16px; }
+.win.browser .start .muted { color: var(--dim); font-size: 12.5px; max-width: 64ch; }
+.win.browser .start .err { color: var(--bad); margin: 0 0 12px; }
+.win.browser .start .hosts { list-style: none; padding: 0; margin: 12px 0; display: flex; flex-direction: column; gap: 4px; }
+.win.browser .start .hosts button { display: inline-flex; align-items: center; gap: 6px; color: #eff0f1; padding: 4px 8px; border-radius: 4px; }
+.win.browser .start .hosts button:hover { background: #fff1; }
+.win.browser .start .hosts .swatch { width: 8px; height: 16px; border-radius: 2px; background: var(--vm); }
+.win.browser .bstatus { position: absolute; left: 0; bottom: 0; max-width: 80%; padding: 3px 10px; font-size: 11.5px; color: #eff0f1;
+	background: #1d2023e6; border-top-right-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }

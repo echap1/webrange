@@ -296,6 +296,24 @@ function spawn({ id, file, args = [], options = {} }) {
 	ptys.set(id, agentId);
 }
 
+/** TCP connections out of the box (web browser windows): wragent's 'T'. Page id -> agent id. */
+const tcps = new Map();
+function tcpOpen({ id, host, port }) {
+	const agentId = agent.start("T", [host, port], {
+		onStart: () => post({ t: "tcp-opened", id }),
+		onFail: (msg) => {
+			tcps.delete(id);
+			post({ t: "tcp-opened", id, error: msg });
+		},
+		onOut: (b) => post({ t: "tcp-data", id, data: b.buffer }, [b.buffer]),
+		onErr() {},
+		onExit: () => {
+			if (tcps.delete(id)) post({ t: "tcp-end", id });
+		},
+	});
+	tcps.set(id, agentId);
+}
+
 // -------------------------------------------------------------- the store
 
 /** Copy a store path (and nothing it refers to) into QEMU's file system. */
@@ -514,6 +532,25 @@ self.onmessage = async ({ data: m }) => {
 		case "pty-close": {
 			const a = ptys.get(m.id);
 			if (a) agent.send("C", a);
+			break;
+		}
+		case "tcp-open":
+			if (!agent) post({ t: "tcp-opened", id: m.id, error: "the box is not running" });
+			else tcpOpen(m);
+			break;
+		case "tcp-send": {
+			const a = tcps.get(m.id);
+			if (a) agent.send("I", a, new Uint8Array(m.data));
+			break;
+		}
+		case "tcp-shut": {
+			const a = tcps.get(m.id);
+			if (a) agent.send("W", a);
+			break;
+		}
+		case "tcp-close": {
+			const a = tcps.get(m.id);
+			if (a) agent.send("C", a), tcps.delete(m.id);
 			break;
 		}
 	}

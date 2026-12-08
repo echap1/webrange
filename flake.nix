@@ -80,6 +80,14 @@
         zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tapvsock ${./nix/tapvsock/tapvsock.c}
       '';
 
+      # tcpvsock (nix/tcpvsock): TCP connections out of a box for the page's
+      # web browser windows (src/browse/). Static aarch64, like tapvsock.
+      tcpvsockFor = pkgs: pkgs.runCommand "webrange-tcpvsock" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tcpvsock ${./nix/tcpvsock/tcpvsock.c}
+      '';
+
       # enter (nix/enter): runs terminals, exec and the image's command
       # inside a container image box's root. Static aarch64, like tapvsock.
       # kwvk, unkernel's guest Vulkan ICD (GPL-2.0+), for x86_64 programs: the
@@ -163,6 +171,7 @@
           cp -r ${trynixFor pkgs} $out/trynix
           cp ${pinsFor pkgs} $out/pins.json
           cp -r ${tapvsockFor pkgs} $out/tapvsock
+          cp -r ${tcpvsockFor pkgs} $out/tcpvsock
           cp -r ${qemuFor pkgs} $out/qemu
           cp -r ${x86GuestFor pkgs} $out/x86
           cp -r ${enterFor pkgs} $out/enter
@@ -187,6 +196,7 @@
         vendor = vendorFor pkgs;
         deps = depsFor pkgs;
         tapvsock = tapvsockFor pkgs;
+        tcpvsock = tcpvsockFor pkgs;
         qemu = qemuFor pkgs;
         x86-guest = x86GuestFor pkgs;
         # The deployable static site: copy result/ to any static host.
