@@ -4,8 +4,8 @@
 //
 //   #c=<base64url(deflate-raw(YAML text))>
 //
-// or, when binary files make it shorter, #z= with their bytes carried raw
-// (encodeConfig).
+// or, when shorter, #x= (LZMA) or #z= (deflate), with binary files' bytes
+// carried raw beside the YAML (encodeConfig).
 //
 // Links from before the YAML config (#r=, JSON) still open: they become a
 // YAML file without comments.
@@ -16,7 +16,7 @@
 //   parseConfig(text)          -> { spec | null, problems: [{ message, severity, from, to, line }] }
 //   configFromSpec(spec, text) -> YAML for `spec`, keeping `text`'s comments and layout where they still apply
 
-import { parseDocument, isMap, isSeq, isScalar, isPair, Scalar } from "../vendor/deps/dist/deps.mjs";
+import { parseDocument, isMap, isSeq, isScalar, isPair, Scalar, lzmaCompress, lzmaDecompress } from "../vendor/deps/dist/deps.mjs";
 import { decodeRange, rangeProblems } from "./range.js";
 
 export const DEFAULT_CONFIG = `# WebRange range config. Everything a range is: its networks, boxes,
@@ -421,41 +421,51 @@ const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob
 
 /**
  * The link for a config text, to put after the # of the range link: the
- * shorter of
+ * shortest of
  *
- *   c=<base64url(deflate-raw(YAML))>
+ *   x=<base64url(lzma(container))>
  *   z=<base64url(deflate-raw(container))>
+ *   c=<base64url(deflate-raw(YAML))>
  *
- * where the container carries binary files' bytes raw instead of as
- * base64 in the YAML (base64 hides byte patterns from deflate: a typical
- * binary compresses about a quarter smaller raw). Either way the link
- * opens to exactly this text: a base64 block is taken out only when it can
- * be written back character for character (linkBlob).
+ * The container carries binary files' bytes raw instead of as base64 in
+ * the YAML (base64 hides byte patterns from a compressor). LZMA (lzma1, the
+ * .lzma format xz and 7-Zip read) wins on anything big, binaries above
+ * all; deflate's smaller header wins on short configs. Whichever it is, the
+ * link opens to exactly this text: a base64 block is taken out only when
+ * it can be written back character for character (linkBlobs).
  *
  * Container: version byte 1, then varint-length-prefixed parts: the YAML
  * (UTF-8) with each taken-out block replaced by U+E000, a JSON array of
  * how to write each block back, then each block's bytes.
  */
 export async function encodeConfig(text) {
-	const plain = "c=" + b64url.enc(await pipe(new TextEncoder().encode(text), new CompressionStream("deflate-raw")));
+	const links = ["c=" + b64url.enc(await pipe(new TextEncoder().encode(text), new CompressionStream("deflate-raw")))];
 	const blobs = linkBlobs(text);
-	if (!blobs.length) return plain;
 	let rest = "", at = 0;
 	for (const b of blobs) (rest += text.slice(at, b.from) + BLOB), (at = b.to);
 	rest += text.slice(at);
-	const parts = [new TextEncoder().encode(rest), new TextEncoder().encode(JSON.stringify(blobs.map((b) => b.how))), ...blobs.map((b) => b.bytes)];
-	const packed = "z=" + b64url.enc(await pipe(container(parts), new CompressionStream("deflate-raw")));
-	return packed.length < plain.length ? packed : plain;
+	const packed = container([new TextEncoder().encode(rest), new TextEncoder().encode(JSON.stringify(blobs.map((b) => b.how))), ...blobs.map((b) => b.bytes)]);
+	if (blobs.length) links.push("z=" + b64url.enc(await pipe(packed, new CompressionStream("deflate-raw"))));
+	links.push("x=" + b64url.enc(await lzmaCompress(packed, { level: 9, niceLen: 273, onProgressAsync: yieldNow })));
+	return links.reduce((a, b) => (b.length < a.length ? b : a));
 }
 
-/** The config text in a link fragment (#z=, #c=, or an older JSON #r= link converted), or null if it has none. */
+/** Link payloads decompress to at most this much (a hostile link can't eat the tab's memory). */
+const MAX_LINK_BYTES = 64 << 20;
+const yieldNow = () => new Promise((r) => setTimeout(r, 0));
+
+/** The config text in a link fragment (#x=, #z=, #c=, or an older JSON #r= link converted), or null if it has none. */
 export async function decodeConfig(fragment) {
-	const z = /(?:^#?|&)z=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
-	if (z) {
-		const [rest, how, ...bytes] = uncontainer(await pipe(b64url.dec(z[1]), new DecompressionStream("deflate-raw")));
+	const packed = /(?:^#?|&)([xz])=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
+	if (packed) {
+		const bytes = b64url.dec(packed[2]);
+		const raw = packed[1] === "x"
+			? await lzmaDecompress(bytes, { maxOutputLength: MAX_LINK_BYTES, memoryLimitKb: MAX_LINK_BYTES >> 10 })
+			: await pipe(bytes, new DecompressionStream("deflate-raw"));
+		const [rest, how, ...blobs] = uncontainer(raw);
 		const hows = JSON.parse(new TextDecoder().decode(how));
 		let i = 0;
-		return new TextDecoder().decode(rest).replace(new RegExp(BLOB, "g"), () => writeBlob(bytes[i], hows[i++]));
+		return new TextDecoder().decode(rest).replace(new RegExp(BLOB, "g"), () => writeBlob(blobs[i], hows[i++]));
 	}
 	const m = /(?:^#?|&)c=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
 	if (m) return new TextDecoder().decode(await pipe(b64url.dec(m[1]), new DecompressionStream("deflate-raw")));
@@ -463,7 +473,7 @@ export async function decodeConfig(fragment) {
 	return spec ? configFromSpec(spec) : null;
 }
 
-/** Stands for a taken-out base64 block in a z= link's YAML (a private-use character). */
+/** Stands for a taken-out base64 block in an x= or z= link's YAML (a private-use character). */
 const BLOB = "\uE000";
 
 /**

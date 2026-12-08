@@ -1,8 +1,9 @@
 // Headless check of range links (config.js encodeConfig/decodeConfig):
 // every config comes back from its link character for character, binary
-// files ride as raw bytes (#z=) when that is shorter, and old #c= links
-// still open. Prints link sizes for a real binary and big text files,
-// before (base64 in the deflated YAML) and after. No downloads.
+// files ride as raw bytes, big configs go LZMA (#x=) and short ones stay
+// deflate (#c=), and old #c= and #z= links still open. Prints link sizes
+// for a real binary and big text files: base64 in the deflated YAML (#c=),
+// raw bytes deflated (#z=), and what the page uses now. No downloads.
 //
 //   node scripts/link.mjs [site-root]      (inside `nix develop`)
 import { spawn } from "node:child_process";
@@ -29,8 +30,11 @@ const check = (label, cond, extra = "") => {
 };
 const roundTrip = (text) => page.evaluate(async (t) => {
 	const { encodeConfig, decodeConfig } = await import("/src/config.js");
+	const t0 = performance.now();
 	const link = await encodeConfig(t);
-	return { kind: link.slice(0, 2), length: link.length, same: (await decodeConfig("#" + link)) === t };
+	const t1 = performance.now();
+	const same = (await decodeConfig("#" + link)) === t;
+	return { kind: link.slice(0, 2), length: link.length, same, ms: [Math.round(t1 - t0), Math.round(performance.now() - t1)] };
 }, text);
 
 const ind = (s, n) => s.split("\n").map((l) => (l ? " ".repeat(n) + l : l)).join("\n");
@@ -59,12 +63,29 @@ for (const [name, text] of Object.entries(cases)) {
 	check(`round trip: ${name}`, r.same, `${r.kind} ${r.length} chars`);
 }
 check("plain configs keep their c= link", (await roundTrip(cases["no files"])).kind === "c=");
-check("binaries go as z=", (await roundTrip(cases["block |- at 76 (the form's)"])).kind === "z=" && (await roundTrip(cases["two binaries and a text file"])).kind === "z=");
+check("binaries go as x=", (await roundTrip(cases["block |- at 76 (the form's)"])).kind === "x=" && (await roundTrip(cases["two binaries and a text file"])).kind === "x=");
+const def = await page.evaluate(async () => { const { DEFAULT_CONFIG, encodeConfig } = await import("/src/config.js"); return (await encodeConfig(DEFAULT_CONFIG)).slice(0, 2); });
+check("the default config stays c= (deflate is shorter for short configs)", def === "c=", def);
 
-// Old c= links still open.
+// Old c= and z= links still open.
+const containerLink = (text) => {
+	// z= as PR 20 wrote it: the YAML with base64 blocks as U+E000, how to write them back, their bytes.
+	const re = /base64: \|-\n((?: {10}[A-Za-z0-9+/=]+\n?)+)/g;
+	const hows = [], blobs = [];
+	const rest = text.replace(re, (all, body) => {
+		const lines = body.replace(/\n$/, "").split("\n");
+		hows.push(["|-", 10, lines[0].length - 10, body.endsWith("\n") ? 1 : 0]);
+		blobs.push(Buffer.from(lines.join(""), "base64"));
+		return "base64: \uE000";
+	});
+	const parts = [Buffer.from(rest), Buffer.from(JSON.stringify(hows)), ...blobs];
+	const varint = (n) => { const o = []; for (; n >= 128; n = Math.floor(n / 128)) o.push((n & 127) | 128); o.push(n); return Buffer.from(o); };
+	return "#z=" + deflateRawSync(Buffer.concat([Buffer.of(1), ...parts.flatMap((p) => [varint(p.length), p])])).toString("base64url");
+};
 const old = cases["block |- at 76 (the form's)"];
 const oldLink = "#c=" + deflateRawSync(Buffer.from(old)).toString("base64url");
 check("old c= link with a binary still opens", (await page.evaluate(async (l) => (await import("/src/config.js")).decodeConfig(l), oldLink)) === old);
+check("old z= link still opens", (await page.evaluate(async (l) => (await import("/src/config.js")).decodeConfig(l), containerLink(old))) === old);
 
 // Sizes: before is what the link was (c=: base64 in the deflated YAML).
 const sizes = [
@@ -72,10 +93,12 @@ const sizes = [
 	["README.md as text content", box(`      - path: /README.md\n        content: |\n${ind(readme, 10)}\n`)],
 	["README.md uploaded as base64", box(`      - path: /README.md\n        base64: |-\n${ind(wrapped(Buffer.from(readme)), 10)}\n`)],
 ];
+const kib = (n) => `${(n / 1024).toFixed(1)} KiB`;
 for (const [name, text] of sizes) {
 	const before = "c=" + deflateRawSync(Buffer.from(text)).toString("base64url");
+	const z = containerLink(text).length - 1;
 	const r = await roundTrip(text);
-	console.log(`size ${name}: ${(before.length / 1024).toFixed(1)} KiB -> ${(r.length / 1024).toFixed(1)} KiB (${r.kind}, ${Math.round((1 - r.length / before.length) * 100)}% smaller)`);
+	console.log(`size ${name}: c= ${kib(before.length)}, z= ${kib(Math.min(z, before.length))}, now ${kib(r.length)} (${r.kind}, ${Math.round((1 - r.length / before.length) * 100)}% smaller than c=; encode ${r.ms[0]} ms, decode ${r.ms[1]} ms)`);
 	check(`size ${name}: not longer, round trips`, r.length <= before.length && r.same);
 }
 

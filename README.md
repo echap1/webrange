@@ -291,12 +291,17 @@ Then `ssh root@jump` from any box with `openssh` (password `webrange`).
 ### Links
 
 The config text, comments included, is the URL fragment:
-`#c=base64url(deflate-raw(YAML))`. When the range has binary files
-(`base64:`), the link is `#z=` instead if that is shorter: the same YAML
-with each base64 block's bytes carried raw beside it, deflated together,
-since deflate compresses raw bytes much better than their base64 (about
-15 to 35% shorter links). Either way the link opens to exactly the text
-you wrote. Older `#c=` and `#r=` (JSON) links still open.
+whichever is shortest of `#x=base64url(lzma(container))`,
+`#z=base64url(deflate-raw(container))` and `#c=base64url(deflate-raw(YAML))`.
+The container is the YAML with each binary file's base64 block taken out
+and its bytes carried raw beside it, since compressors do much better on
+raw bytes than on their base64. LZMA (the `.lzma` format `xz` and 7-Zip
+read, via lzma1, about 13 KB gzipped in the page) wins on anything big;
+deflate's smaller header wins on short configs, so the default range's
+link is still `#c=`. Measured by `scripts/link.mjs`: a 300 KB binary file
+goes from 182 KiB of link to 121 KiB, a 43 KB text file from 23 to 21 KiB.
+Whichever it is, the link opens to exactly the text you wrote. Older
+`#c=`, `#z=` and `#r=` (JSON) links still open.
 A missing or broken fragment opens the default range. Links get long with
 long scripts; they're still only a URL.
 
@@ -478,13 +483,13 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
 | `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides and files (text and base64, mode, owner) shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
-| `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries ride as `#z=`, old `#c=` links open; prints link sizes before and after for a binary and big text files. | No downloads. |
+| `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
 | `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address. | `X86=1`: browse from an amd64 box (about 4 min). Downloads python3 for the test's web server. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
-| `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#z=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
+| `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
 Run them one at a time: two test browsers at once can run out of memory.
@@ -532,8 +537,9 @@ and the guest control channel to the console.
   colours, memory, Nix packages and an init script per box, as one
   commented YAML file that maps 1:1 onto the range spec. The YAML text
   itself, comments included, is the fragment:
-  `#c=base64url(deflate-raw(YAML))`, or `#z=` with binary files' bytes
-  carried raw (`encodeConfig`); "Copy range link" shares it. Older
+  `#c=base64url(deflate-raw(YAML))`, or `#x=` (LZMA) / `#z=` (deflate)
+  with binary files' bytes carried raw, whichever is shortest
+  (`encodeConfig`); "Copy range link" shares it. Older
   `#r=` (JSON) links still open. New spec fields only need an entry in
   `SCHEMA` in `config.js` (unknown keys warn but never block).
 - **Nix packages** (`src/nix-store.js`, `src/store-fs.js`). A box's
@@ -758,7 +764,8 @@ and the guest control channel to the console.
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel GPL-2.0
 (so is the x86_64 kwvk we build from it); wterm is Apache-2.0; wland is
-MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
+MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT;
+lzma1 is MIT or Apache-2.0.
 qemu-wasm is QEMU (GPL-2.0), built by Trynix from its published sources and
 patches; SeaBIOS is LGPL-3.0; the x86 guest's Linux kernel is GPL-2.0 and
 Alpine's packages carry their own licences; coi-serviceworker is MIT.
