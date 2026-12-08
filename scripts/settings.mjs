@@ -30,9 +30,15 @@ const check = (label, cond, extra = "") => {
 };
 
 const CONFIG = `v: 1
+helper: ws://127.0.0.1:7999
+forwards:
+  - port: 2222
+    box: gw
+    to: 22
 networks:
   - name: lan
     subnet: 10.10.0.0/24
+    hostLan: [192.168.1.0/24]
   - name: dmz
     subnet: 10.0.1.0/24
 boxes:
@@ -46,6 +52,7 @@ boxes:
     arch: x86_64
     distro: alpine
     memoryMiB: 1536
+    hostLan: false
     nics:
       - net: lan
         ip: 10.10.0.10
@@ -117,6 +124,32 @@ check("binary file shown as base64 with mode and owner", (await fileRow(1).locat
 	&& (await fileRow(1).locator("input.owner").inputValue()) === "user:users"
 	&& /4 bytes/.test(await fileRow(1).textContent()));
 check("binary file can't switch to text", await fileRow(1).locator("option[value=text]").isDisabled());
+
+// Host LAN and forwards: YAML -> form -> draft
+await pick("web");
+check("box hostLan: false shown as Off", (await field("Host LAN").locator("select").inputValue()) === "off");
+await field("Host LAN").locator("select").selectOption("lan");
+check("box hostLan set to true from the form", (await draftBox("web")).hostLan === true);
+await field("Host LAN").locator("select").selectOption("inherit");
+check("box hostLan as its networks drops the key", (await draftBox("web")).hostLan === undefined);
+await page.click("dialog nav [data-section=networks]");
+const lanRow = page.locator("dialog table.nets:not(.fwds) tbody tr").first();
+check("network hostLan list shown", (await lanRow.locator(".lanctl select").inputValue()) === "list"
+	&& (await lanRow.locator(".lanctl input").inputValue()) === "192.168.1.0/24");
+await lanRow.locator(".lanctl input").fill("192.168.1.0/24, 10.0.0.5");
+await lanRow.locator(".lanctl input").blur();
+check("network hostLan list edited", JSON.stringify(await page.evaluate(() => window.webrange.settings.draft.networks[0].hostLan)) === JSON.stringify(["192.168.1.0/24", "10.0.0.5"]));
+const hostSec = page.locator("dialog .hostsec");
+check("helper address shown", (await hostSec.locator(".field:has(> span:text-is('Helper address')) input").inputValue()) === "ws://127.0.0.1:7999");
+const fwd = hostSec.locator("table.fwds tbody tr").first();
+check("forward shown", (await fwd.locator("input").first().inputValue()) === "2222" && (await fwd.locator("select").inputValue()) === "gw" && (await fwd.locator("input").nth(1).inputValue()) === "22");
+await hostSec.locator("button:has-text('Add forward')").click();
+await hostSec.locator("table.fwds tbody tr").nth(1).locator("input").nth(1).fill("10.0.1.20:80");
+await hostSec.locator("table.fwds tbody tr").nth(1).locator("input").nth(1).blur();
+const fw = await page.evaluate(() => structuredClone(window.webrange.settings.draft.forwards));
+check("forward added from the form", fw.length === 2 && fw[1].port === 2223 && fw[1].to === "10.0.1.20:80", JSON.stringify(fw));
+await page.screenshot({ path: `${shots}settings-host.png` });
+await pick("solo");
 
 // form -> YAML
 await page.locator("dialog .nicfoot .check input").click(); // it then goes: routing means nothing with one card
@@ -203,6 +236,7 @@ check("the YAML is exactly the form's draft", parsed.same);
 check("comment kept", out.includes("# a comment that must survive form edits"));
 check("YAML has the edited files", /path: \/etc\/motd\n\s+content: \|\n\s+welcome\n\s+to solo\n/.test(out) && /path: \/usr\/local\/bin\/tool\n\s+base64: \|-?\n\s+f0VMRg/.test(out) && !/blob\.bin/.test(out));
 check("YAML has the edited keys", /command:\n\s+- nginx\n\s+- -g\n\s+- daemon off;/.test(out) && /MY_VAR: "?hello world"?/.test(out) && /platform: linux\/arm\/v7/.test(out) && !/arch:/.test(out));
+check("YAML has the host LAN and forward edits", /hostLan: \[ ?192\.168\.1\.0\/24, 10\.0\.0\.5 ?\]/.test(out) && /to: 22\n/.test(out) && /to: "?10\.0\.1\.20:80"?/.test(out) && /port: 2223/.test(out), out.match(/forwards:[\s\S]*?networks:/)?.[0]);
 
 // Reference: every key, and its example boxes parse
 await page.click("dialog .configview button:has-text('Reference')");

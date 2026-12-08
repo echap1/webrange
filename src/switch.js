@@ -45,7 +45,16 @@ export class SwitchPort {
 	send(frame) {
 		this.stats.rx++;
 		for (const t of this.sw.taps) t(frame, this);
+		// Host LAN traffic (hostnet.js) leaves here instead of reaching the bridge.
+		if (this.sw.hostNet?.take(this.sw, this, frame)) return;
 		this.writer.write(frame).catch(() => {});
+	}
+	/** A frame to the guest from the page itself, as if from the bridge (hostnet.js). */
+	deliver(frame) {
+		for (const t of this.sw.taps) t(frame, null);
+		if (!this.kernel) return;
+		this.stats.tx++;
+		this.kernel.receiveFrame(frame);
 	}
 	/** Frames from the bridge to the guest. */
 	async pump() {
@@ -78,6 +87,8 @@ export class VirtualSwitch {
 		this.ports = new Set();
 		this.taps = new Set();
 		this.fixedLeases = [];
+		/** The range's host LAN gateway (hostnet.js), when the config maps one in. */
+		this.hostNet = null;
 	}
 
 	async start() {
@@ -105,6 +116,7 @@ export class VirtualSwitch {
 			ip: `${this.bridgeIp}/${this.prefix}`,
 		});
 		this.bridgeMac = this.bridge.mac.toLowerCase();
+		this.bridgeMacBytes = Uint8Array.from(this.bridgeMac.split(":"), (x) => parseInt(x, 16));
 		const usable = [((this.net + 1) >>> 0), (((this.net | ~this.mask) - 2) >>> 0)];
 		this.dhcp = await this.dhcpTransport.serve({
 			leaseRange: { start: ip4str(usable[0]), end: ip4str(usable[1]) },

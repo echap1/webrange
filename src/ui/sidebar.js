@@ -5,6 +5,7 @@
 
 import { fill, h, mb } from "./dom.js";
 import { isRouter } from "../range.js";
+import { hostWarnings } from "./settings.js";
 
 const BOX_STATE = {
 	booting: "booting",
@@ -35,7 +36,8 @@ export class Sidebar {
 		this.tabsEl = h("div", { className: "boxtabs", role: "tablist", "aria-label": "Boxes" });
 		this.detailEl = h("div", { className: "detail" });
 		this.storeEl = h("footer", { className: "storeline" });
-		root.replaceChildren(h("h2", {}, "Boxes"), this.tabsEl, this.detailEl, this.storeEl);
+		this.hostEl = h("footer", { className: "hostline", hidden: true });
+		root.replaceChildren(h("h2", {}, "Boxes"), this.tabsEl, this.detailEl, this.hostEl, this.storeEl);
 		this.unsubs = [];
 	}
 
@@ -152,6 +154,23 @@ export class Sidebar {
 					)))
 				: h("p", { className: "empty" }, "None. Add packages in Settings."),
 			pkgs.some(([, st]) => st.state === "failed") && h("p", { className: "hint" }, "Hover a failed package for the reason."),
+		);
+	}
+
+	/** The helper line, when the range uses host LAN or forwards (hostnet.js). */
+	renderHost() {
+		const hn = this.app.hostNet;
+		this.hostEl.hidden = !hn;
+		if (!hn) return void fill(this.hostEl);
+		const up = hn.link.up;
+		const fw = [...hn.forwards].filter(([, f]) => f.state === "listening").map(([p]) => p);
+		const warn = up && hostWarnings(hn).length;
+		fill(this.hostEl,
+			h("span", { className: `led ${up ? (warn ? "meh" : "ok") : "warn"}` }),
+			h("span", { title: up ? [`Host LAN: ${hn.lan.map((c) => c.text).join(", ")}`, ...hostWarnings(hn)].join("\n") : hn.link.error ?? "" },
+				up ? `Helper: connected${fw.length ? ` · forwarding ${fw.map((p) => `:${p}`).join(" ")}` : ""}${warn ? " · see Details" : ""}`
+					: "Helper: not running (host LAN and forwards wait for it)"),
+			h("button", { className: "link", onclick: () => this.app.openSettings(null, "networks") }, "Details"),
 		);
 	}
 

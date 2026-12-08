@@ -18,6 +18,7 @@ import { BrowserWindow } from "./ui/browser-window.js";
 import { BrowseService } from "./browse/client.js";
 import { Settings } from "./ui/settings.js";
 import { showMenu } from "./ui/menu.js";
+import { HostNet, usesHelper } from "./hostnet.js";
 
 const status = (msg, kind = "") => {
 	const el = $("#status");
@@ -111,6 +112,15 @@ class App {
 		for (const b of boxes) this.boxes.set(b.name, b);
 		for (const b of boxes) await b.connect();
 		for (const sw of this.switches.values()) await sw.ready();
+		// Host LAN and port forwards, through the local helper: only when the config asks.
+		if (usesHelper(spec)) {
+			this.hostNet = new HostNet(this, () => {
+				this.sidebar.renderHost();
+				this.settings.renderHostStatus();
+			});
+			for (const sw of this.switches.values()) sw.hostNet = this.hostNet;
+		}
+		this.sidebar.renderHost();
 		this.sidebar.setBoxes(boxes);
 		this.sidebar.renderStore();
 		this.renderTitle();
@@ -131,6 +141,8 @@ class App {
 		for (const w of [...this.windows]) w.close();
 		for (const w of [...this.browsers]) w.close();
 		for (const b of this.boxes.values()) b.stop();
+		this.hostNet?.stop();
+		this.hostNet = null;
 		this.windows.clear();
 		this.lastWindow.clear();
 		this.boxes.clear();
