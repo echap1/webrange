@@ -39,21 +39,23 @@
 
       # npm deps bundled into one browser module (nix/deps, pinned by its
       # package-lock.json): tcpip.js + @tcpip/dhcp (the bridge between
-      # boxes), fzstd and xzwasm (NAR decompression). xzwasm gets Trynix's
+      # boxes), fzstd and xzwasm (NAR decompression), wterm (terminals),
+      # yaml + CodeMirror (the range config editor). xzwasm gets Trynix's
       # fix for its reused output buffer.
       depsFor = pkgs: pkgs.buildNpmPackage {
         pname = "webrange-deps";
         version = "1";
         src = ./nix/deps;
-        npmDepsHash = "sha256-mXAQWdjKU9Oj2z09oHck4niUdCjY0IANxFvF1aqJvHY=";
+        npmDepsHash = "sha256-5qBWwoFYfN6sp/Z4B7zlkUtnlpfLB3672f+VjGoQZ/k=";
         nativeBuildInputs = [ pkgs.esbuild ];
         dontNpmBuild = true;
         installPhase = ''
           for p in ${trynix}/patches/xzwasm/*.patch; do patch -p1 -d node_modules/xzwasm/dist/package < "$p"; done
           mkdir -p $out/dist
           esbuild entry.js --bundle --format=esm --platform=browser \
-            --external:fs --external:stream --external:node:* --outfile=$out/dist/deps.mjs
+            --minify --external:fs --external:stream --external:node:* --outfile=$out/dist/deps.mjs
           cp node_modules/tcpip/tcpip.wasm $out/tcpip.wasm
+          cp node_modules/@wterm/dom/src/terminal.css $out/dist/wterm.css
         '';
       };
 
