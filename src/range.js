@@ -66,18 +66,73 @@ export async function decodeRange(fragment) {
 	return validateRange(JSON.parse(new TextDecoder().decode(json)));
 }
 
-export function validateRange(spec) {
-	if (!spec || spec.v !== 1 || !Array.isArray(spec.networks) || !Array.isArray(spec.boxes)) throw new Error("not a v1 range spec");
-	const nets = new Set(spec.networks.map((n) => n.name));
-	const names = new Set();
-	for (const b of spec.boxes) {
-		if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(b.name ?? "")) throw new Error(`bad box name ${JSON.stringify(b.name)}`);
-		if (names.has(b.name)) throw new Error(`duplicate box ${b.name}`);
-		names.add(b.name);
-		for (const n of b.nics ?? []) if (!nets.has(n.net)) throw new Error(`${b.name}: unknown network ${n.net}`);
+const ip4 = (s) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0);
+const ip4str = (n) => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+const IP_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+/** "10.10.0.0/24" -> { net, mask, prefix, first, last } (first/last usable; the bridge takes last+1), or null. */
+export function parseSubnet(cidr) {
+	const m = /^([\d.]+)\/(\d{1,2})$/.exec(cidr ?? "");
+	if (!m || !IP_RE.test(m[1])) return null;
+	const prefix = Number(m[2]);
+	if (prefix < 8 || prefix > 29) return null;
+	const mask = (0xffffffff << (32 - prefix)) >>> 0;
+	const net = (ip4(m[1]) & mask) >>> 0;
+	const bcast = (net | ~mask) >>> 0;
+	return { net, mask, prefix, first: net + 1, last: bcast - 2, bridge: ip4str(bcast - 1) };
+}
+
+/** Every problem with a spec, as human-readable strings (empty: valid). */
+export function rangeProblems(spec) {
+	const out = [];
+	if (!spec || spec.v !== 1 || !Array.isArray(spec.networks) || !Array.isArray(spec.boxes)) return ["not a v1 range spec"];
+	const nets = new Map();
+	for (const n of spec.networks) {
+		if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(n.name ?? "")) out.push(`network name ${JSON.stringify(n.name)}: use lowercase letters, digits and dashes`);
+		else if (nets.has(n.name)) out.push(`two networks are named ${n.name}`);
+		const sn = parseSubnet(n.subnet);
+		if (!sn) out.push(`network ${n.name}: subnet ${JSON.stringify(n.subnet)} is not a CIDR between /8 and /29`);
+		nets.set(n.name, sn);
 	}
+	const names = new Set(), ips = new Set();
+	for (const b of spec.boxes) {
+		if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(b.name ?? "")) out.push(`box name ${JSON.stringify(b.name)}: use lowercase letters, digits and dashes`);
+		else if (names.has(b.name)) out.push(`two boxes are named ${b.name}`);
+		names.add(b.name);
+		for (const nic of b.nics ?? []) {
+			if (!nets.has(nic.net)) { out.push(`${b.name}: unknown network ${nic.net}`); continue; }
+			const sn = nets.get(nic.net);
+			if (!IP_RE.test(nic.ip ?? "")) { out.push(`${b.name}: ${JSON.stringify(nic.ip)} is not an IPv4 address`); continue; }
+			const ip = ip4(nic.ip);
+			if (sn && (ip < sn.first || ip > sn.last)) out.push(`${b.name}: ${nic.ip} is outside ${nic.net}'s usable range ${ip4str(sn.first)}–${ip4str(sn.last)} (${sn.bridge} is the network's own)`);
+			const key = `${nic.net}/${nic.ip}`;
+			if (ips.has(key)) out.push(`${nic.ip} is used twice on ${nic.net}`);
+			ips.add(key);
+		}
+		if (b.memoryMiB != null && !(b.memoryMiB >= 64 && b.memoryMiB <= 4096)) out.push(`${b.name}: memory must be 64–4096 MiB`);
+	}
+	return out;
+}
+
+export function validateRange(spec) {
+	const problems = rangeProblems(spec);
+	if (problems.length) throw new Error(problems[0]);
 	return spec;
 }
+
+/** The lowest usable address of `net` no box in `spec` has. */
+export function nextFreeIp(spec, netName) {
+	const n = spec.networks.find((x) => x.name === netName);
+	const sn = n && parseSubnet(n.subnet);
+	if (!sn) return "";
+	const used = new Set(spec.boxes.flatMap((b) => (b.nics ?? []).filter((c) => c.net === netName).map((c) => c.ip)));
+	for (let ip = sn.first + 9; ip <= sn.last; ip++) if (!used.has(ip4str(ip))) return ip4str(ip);
+	for (let ip = sn.first; ip <= sn.last; ip++) if (!used.has(ip4str(ip))) return ip4str(ip);
+	return "";
+}
+
+/** Window/label colours for new boxes, in order. */
+export const PALETTE = ["#d9480f", "#1971c2", "#2f9e44", "#9c36b5", "#e8590c", "#0c8599", "#c2255c", "#5f3dc4", "#66a80f", "#868e96"];
 
 /** A stable, locally administered MAC for box `i` on NIC `j`. */
 export function boxMac(i, j = 0) {

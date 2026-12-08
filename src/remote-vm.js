@@ -102,6 +102,9 @@ export class RemoteVm {
 
 	terminate() {
 		this.worker.terminate();
+		for (const pty of [...this.ptys.values()]) pty.end({ type: "terminated" });
+		for (const p of this.pending.values()) p.reject(new Error(`${this.name} was stopped`));
+		this.pending.clear();
 	}
 }
 

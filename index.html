@@ -4,38 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WebRange</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='3' width='6' height='10' rx='1.5' fill='%23d9480f'/%3E%3Crect x='9' y='3' width='6' height='10' rx='1.5' fill='%231971c2'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="vendor/xterm/xterm.css">
-<style>
-	:root { color-scheme: dark; font: 14px system-ui, sans-serif; }
-	body { margin: 0; height: 100vh; background: #1b1f24; color: #dee2e6; overflow: hidden; }
-	#bar { display: flex; gap: 16px; align-items: center; padding: 8px 14px; background: #0d1014; border-bottom: 1px solid #2b3038; }
-	#bar h1 { font-size: 15px; margin: 0; }
-	#status { color: #adb5bd; flex: 1; }
-	#legend { display: flex; gap: 14px; list-style: none; margin: 0; padding: 0; font-size: 12px; }
-	#legend li::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--vm); margin-right: 6px; }
-	button { background: #2b3038; color: inherit; border: 1px solid #3a414b; border-radius: 4px; padding: 3px 10px; cursor: pointer; }
-	#desktop { position: relative; height: calc(100vh - 42px); }
-	/* A window is framed in its box's colour, like a Qubes domain label. */
-	.win { position: absolute; width: 500px; height: 340px; display: flex; flex-direction: column; resize: both; overflow: hidden;
-		border: 3px solid var(--vm); border-radius: 6px; background: #101418; box-shadow: 0 8px 24px #0008; }
-	.win header { display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: var(--vm); color: #fff; cursor: move; user-select: none; font-size: 13px; }
-	.win header .vm { text-transform: uppercase; letter-spacing: .04em; }
-	.win header .title { opacity: .85; }
-	.win header .spacer { flex: 1; }
-	.win header button { background: #0003; border-color: #fff4; padding: 0 8px; }
-	.win .dot { width: 9px; height: 9px; border-radius: 50%; background: #fff; }
-	.win .term { flex: 1; min-height: 0; padding: 4px; }
-</style>
+<link rel="stylesheet" href="src/ui/style.css">
 </head>
 <body>
-<div id="bar">
-	<h1>WebRange</h1>
-	<ul id="legend"></ul>
-	<span id="status">Loading…</span>
-	<button id="share" title="Copy a link that rebuilds this range">Copy range link</button>
+<header id="bar">
+	<div class="brand"><span class="logo" aria-hidden="true"><i></i><i></i></span>WebRange</div>
+	<div id="summary"></div>
+	<span id="status" role="status" aria-live="polite">Loading…</span>
+	<button id="share" title="Copy a link that rebuilds this whole range">Copy range link</button>
+	<button id="settings" class="primary" title="Boxes, networks, Nix packages, storage">Settings</button>
+</header>
+<div id="main">
+	<aside id="sidebar" aria-label="Range status"></aside>
+	<main id="desktop"></main>
 </div>
-<main id="desktop"></main>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>

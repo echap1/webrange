@@ -1,0 +1,185 @@
+// One box of a running range: its kernel (in a worker, remote-vm.js), its
+// switch port, its Nix packages and their install state. UI pieces
+// subscribe with box.listeners and read the fields below.
+
+import { RemoteVm } from "./remote-vm.js";
+import { boxMac } from "./range.js";
+
+const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
+export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+export class Box {
+	/**
+	 * @param {object} spec   the box's entry in the range spec (kept, and mutated for live package edits)
+	 * @param {number} index  position in the range (stable MAC)
+	 * @param {object} range  the running range (store, switches, boxes, spec, save())
+	 */
+	constructor(spec, index, range) {
+		this.spec = spec;
+		this.index = index;
+		this.range = range;
+		this.name = spec.name;
+		this.color = spec.color ?? "#868e96";
+		this.mac = boxMac(index, 0);
+		this.vm = null;
+		this.port = null;
+		this.sh = null;
+		this.ready = null;
+		/** booting | installing | running | failed | stopped */
+		this.state = "booting";
+		this.error = null;
+		/** Package spec -> { state: queued|resolving|downloading|linking|ready|failed, storePath?, error? } */
+		this.packages = new Map((spec.packages ?? []).map((p) => [p, { state: "queued" }]));
+		/** Download progress of the current install: { done, total, bytes, totalBytes } or null. */
+		this.progress = null;
+		this.bootedAt = null;
+		this.listeners = new Set();
+	}
+
+	get nic() {
+		return this.spec.nics?.[0] ?? null;
+	}
+
+	/** Tell the UI something changed. */
+	changed() {
+		for (const fn of this.listeners) fn(this);
+	}
+
+	setState(state, error = null) {
+		this.state = state;
+		this.error = error;
+		this.changed();
+	}
+
+	/** Plug the box's NIC into its network's switch (before the switch is bridged). */
+	async connect() {
+		if (!this.nic) return;
+		const sw = this.range.switches.get(this.nic.net);
+		this.port = await sw.addPort(this.name, this.mac, this.nic.ip);
+	}
+
+	start() {
+		this.ready = this.boot().catch((e) => {
+			this.setState("failed", e.message);
+			throw e;
+		});
+		return this.ready;
+	}
+
+	async boot() {
+		const distro = DISTROS[this.spec.distro ?? "alpine"];
+		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
+		// The kernel runs in its own Web Worker (box-worker.js), with the
+		// shared Nix store mounted at /nix/store.
+		this.vm = new RemoteVm({
+			name: this.name,
+			distro,
+			mac: this.port ? this.mac : undefined,
+			port: this.port,
+			memoryMiB: this.spec.memoryMiB ?? 256,
+			log: (m) => console.debug(`[${this.name}]`, m),
+		});
+		for (const [basename, p] of this.range.store.memory) this.vm.addStorePath({ basename, ...p });
+		await this.vm.booted;
+		this.vm.exited.then((e) => {
+			if (this.state !== "stopped") this.setState("stopped", e.reason ?? e.kind);
+		});
+		const sh = (this.sh = (cmd) => this.vm.exec("sh", ["-c", cmd], { user: "root" }));
+		// The guest's own boot ran udhcpc on eth0, which the switch answers;
+		// wait for that job, then name the box.
+		await sh("/usr/lib/kw/net wait");
+		await sh(`hostname ${this.name} && echo ${this.name} > /etc/hostname`);
+		// Every box of the range resolves by name.
+		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
+		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
+		this.bootedAt = Date.now();
+		this.setState("installing");
+		await this.installPackages([...this.packages.keys()]);
+		this.setState("running");
+		if (this.spec.init) {
+			// Detached into its own session so services it starts outlive the exec.
+			const r = await sh(`setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`);
+			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
+		}
+	}
+
+	/**
+	 * Fetch Nix packages into the shared store (once per browser when OPFS
+	 * keeps them) and put their programs on PATH in the box. Failures are
+	 * recorded per package; the box runs anyway.
+	 */
+	async installPackages(specs) {
+		if (!specs.length) return;
+		const store = this.range.store;
+		const set = (p, st) => {
+			if (!this.packages.has(p)) return; // removed meanwhile
+			this.packages.set(p, { ...this.packages.get(p), ...st });
+			this.changed();
+		};
+		const roots = [];
+		for (const p of specs) {
+			set(p, { state: "resolving", error: undefined });
+			try {
+				const storePath = await store.resolve(p);
+				set(p, { state: "downloading", storePath });
+				roots.push([p, storePath]);
+			} catch (e) {
+				set(p, { state: "failed", error: e.message });
+			}
+		}
+		if (!roots.length) return;
+		try {
+			await store.install(roots.map(([, r]) => r), (pr) => {
+				if (pr.phase !== "fetch") return;
+				this.progress = pr;
+				this.changed();
+			});
+		} catch (e) {
+			for (const [p] of roots) set(p, { state: "failed", error: e.message });
+			return;
+		} finally {
+			this.progress = null;
+			this.changed();
+		}
+		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
+		for (const [p] of roots) set(p, { state: "linking" });
+		// Programs go where every shell and exec() already look.
+		const links = roots.map(([, r]) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" /usr/local/bin/; done`).join("; ");
+		const r = await this.sh(`sleep 1.1; mkdir -p /usr/local/bin; ${links}; true`);
+		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
+		this.range.onStoreChanged?.();
+	}
+
+	/** Add a package to this box now, and to the range spec (and its link). */
+	async addPackage(p) {
+		p = p.trim();
+		if (!p || this.packages.has(p)) return;
+		this.spec.packages = [...(this.spec.packages ?? []), p];
+		this.packages.set(p, { state: "queued" });
+		this.changed();
+		await this.range.save();
+		await this.ready?.catch(() => {});
+		if (this.state === "failed" || this.state === "stopped") return;
+		await this.installPackages([p]);
+	}
+
+	/** Remove a package from this box's PATH and from the range spec (the shared store keeps it). */
+	async removePackage(p) {
+		const st = this.packages.get(p);
+		this.packages.delete(p);
+		this.spec.packages = (this.spec.packages ?? []).filter((x) => x !== p);
+		this.changed();
+		await this.range.save();
+		if (st?.storePath && this.sh) {
+			const r = st.storePath;
+			await this.sh(`for l in /usr/local/bin/*; do case "$(readlink "$l")" in ${r}/*) rm -f "$l";; esac; done; true`);
+		}
+	}
+
+	/** Stop the kernel and drop the worker. */
+	stop() {
+		this.state = "stopped";
+		this.vm?.terminate();
+		this.changed();
+	}
+}

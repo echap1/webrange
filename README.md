@@ -44,7 +44,7 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
 ## How it fits together
 
 ```
- index.html ── src/main.js ── Box ── RemoteVm ═══ Web Worker: box-worker.js ── createKernel({ net: port })
+ index.html ── src/main.js (App) ── Box (src/box.js) ── RemoteVm ═══ Web Worker: box-worker.js ── createKernel({ net: port })
                    │                    │   postMessage: frames, exec, pty I/O       (unkernel, one per box)
                    │                    │ kwnet frames
                    │                 SwitchPort ◄──► VirtualSwitch  (src/switch.js, page thread)
@@ -80,9 +80,17 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   the store. Where OPFS is unavailable (private windows, blocked site
   data) or fills up, paths are kept in memory and copied to each box for
   that page load instead; the status bar says which.
-- **Windows.** Each terminal is a login shell on its own pty (`vm.spawn()`),
-  in a window whose frame and title bar carry the box's colour and name,
-  Qubes-style. `+` opens another terminal on the same box.
+- **UI** (`src/ui/`). A status sidebar on the left with a tab per box
+  (colour, address, state) and, for the selected box, its details and the
+  live status of its Nix packages with download progress. One window per
+  box, framed in its colour, with terminal tabs: `+` opens a login shell
+  on a new pty, `×` closes it; closing the window closes its terminals and
+  the sidebar reopens it. **Settings** edits the range on a draft: boxes
+  (add/remove, name, colour, network, address, memory, Nix packages,
+  startup script), networks (add/remove, subnets) and storage (where the
+  store lives, asking to keep it, clearing it). Package-only changes apply
+  to the running boxes; anything else restarts the range in the page (the
+  Nix store stays). The link always holds the current range.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limits / next steps

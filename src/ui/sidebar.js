@@ -1,0 +1,139 @@
+// The status sidebar on the left: one tab per box (colour, name, address,
+// state), and for the selected box its details and the status of its Nix
+// packages, with download progress while they install. Editing lives in
+// Settings; this panel shows what is running.
+
+import { fill, h, mb } from "./dom.js";
+
+const BOX_STATE = {
+	booting: "booting",
+	installing: "installing",
+	running: "running",
+	failed: "failed",
+	stopped: "stopped",
+};
+const PKG_STATE = {
+	queued: "queued",
+	resolving: "resolving",
+	downloading: "downloading",
+	linking: "linking",
+	ready: "ready",
+	failed: "failed",
+};
+
+export class Sidebar {
+	/**
+	 * @param {HTMLElement} root
+	 * @param {object} app  { boxes, store, openWindow(box), openSettings(boxName?) }
+	 */
+	constructor(root, app) {
+		this.root = root;
+		this.app = app;
+		this.selected = null;
+		this.tabsEl = h("div", { className: "boxtabs", role: "tablist", "aria-label": "Boxes" });
+		this.detailEl = h("div", { className: "detail" });
+		this.storeEl = h("footer", { className: "storeline" });
+		root.replaceChildren(h("h2", {}, "Boxes"), this.tabsEl, this.detailEl, this.storeEl);
+		this.unsubs = [];
+	}
+
+	/** Show a (new) set of boxes. */
+	setBoxes(boxes) {
+		for (const u of this.unsubs) u();
+		this.unsubs = [];
+		this.tabs = new Map();
+		fill(this.tabsEl, );
+		for (const box of boxes) {
+			const tab = {
+				state: h("span", { className: "pill" }),
+				ip: h("small", {}, box.nic ? box.nic.ip : "offline"),
+			};
+			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => this.select(box), ondblclick: () => this.app.openWindow(box) },
+				h("span", { className: "swatch" }),
+				h("span", { className: "who" }, h("b", {}, box.name), tab.ip),
+				tab.state,
+			);
+			this.tabs.set(box, tab);
+			this.tabsEl.append(tab.el);
+			const fn = () => this.render(box);
+			box.listeners.add(fn);
+			this.unsubs.push(() => box.listeners.delete(fn));
+			this.render(box);
+		}
+		if (!boxes.length) this.tabsEl.append(h("p", { className: "empty" }, "No boxes. Add one in Settings."));
+		this.select(boxes.find((b) => b.name === this.selected?.name) ?? boxes[0] ?? null);
+	}
+
+	select(box) {
+		this.selected = box;
+		for (const [b, t] of this.tabs ?? []) {
+			t.el.classList.toggle("on", b === box);
+			t.el.setAttribute("aria-selected", b === box);
+		}
+		this.renderDetail();
+	}
+
+	render(box) {
+		const t = this.tabs.get(box);
+		if (!t) return;
+		const pending = [...box.packages.values()].filter((p) => !["ready", "failed"].includes(p.state)).length;
+		t.state.textContent = box.state === "installing" && box.progress?.total
+			? `${Math.round((100 * (box.progress.bytes || 0)) / (box.progress.totalBytes || 1))}%`
+			: BOX_STATE[box.state] ?? box.state;
+		t.state.dataset.state = box.state;
+		t.el.title = pending ? `${pending} package(s) still installing` : "";
+		if (box === this.selected) this.renderDetail();
+	}
+
+	renderDetail() {
+		const box = this.selected;
+		if (!box) return void fill(this.detailEl, );
+		const nic = box.nic;
+		const p = box.progress;
+		const pct = p ? (p.totalBytes ? (100 * p.bytes) / p.totalBytes : p.total ? (100 * p.done) / p.total : 100) : 0;
+		const pkgs = [...box.packages];
+		fill(this.detailEl, 
+			h("div", { className: "dhead", style: { "--vm": box.color } },
+				h("b", {}, box.name),
+				h("span", { className: "pill", dataset: { state: box.state } }, BOX_STATE[box.state] ?? box.state),
+			),
+			box.error && h("p", { className: "err" }, box.error),
+			h("dl", {},
+				h("dt", {}, "Network"), h("dd", {}, nic ? nic.net : "none"),
+				h("dt", {}, "Address"), h("dd", { className: "mono" }, nic ? nic.ip : "–"),
+				h("dt", {}, "MAC"), h("dd", { className: "mono" }, box.mac),
+				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
+			),
+			h("div", { className: "actions" },
+				h("button", { onclick: () => this.app.openWindow(box) }, "Open terminal"),
+				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
+			),
+			h("h3", {}, "Nix packages"),
+			p && h("div", { className: "progress" },
+				h("div", { className: "bar", style: { "--vm": box.color } }, h("i", { style: { width: `${pct.toFixed(1)}%` } })),
+				h("small", {}, p.total ? `${p.done}/${p.total} store paths · ${mb(p.bytes)} of ${mb(p.totalBytes)}` : "already in the store"),
+			),
+			pkgs.length
+				? h("ul", { className: "pkgs" }, pkgs.map(([name, st]) =>
+					h("li", { title: st.error ?? st.storePath ?? "" },
+						h("span", { className: "dotstate", dataset: { state: st.state } }),
+						h("span", { className: "name" }, name),
+						h("span", { className: "pstate", dataset: { state: st.state } }, PKG_STATE[st.state] ?? st.state),
+					)))
+				: h("p", { className: "empty" }, "None. Add packages in Settings."),
+			pkgs.some(([, st]) => st.state === "failed") && h("p", { className: "hint" }, "Hover a failed package for the reason."),
+		);
+	}
+
+	/** The store line at the bottom: where packages live. */
+	async renderStore() {
+		const info = await this.app.store.info();
+		fill(this.storeEl, 
+			h("span", { className: `led ${info.mode === "opfs" ? (info.persisted ? "ok" : "meh") : "warn"}` }),
+			h("span", {}, info.mode === "opfs"
+				? `Nix store: ${info.paths} paths in OPFS${info.persisted ? "" : " (best-effort)"}`
+				: "Nix store: memory only (no OPFS)"),
+			h("button", { className: "link", onclick: () => this.app.openSettings(null, "storage") }, "Details"),
+		);
+	}
+}

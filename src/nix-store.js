@@ -106,14 +106,16 @@ export class NixStore {
 		const infos = [...closure.values()];
 		const missing = [];
 		for (const info of infos) if (!(await this.has(basenameOf(info.storePath)))) missing.push(info);
-		let done = 0;
+		let done = 0, bytes = 0;
 		const total = missing.length;
-		onProgress({ phase: "fetch", done, total });
+		const totalBytes = missing.reduce((n, i) => n + (i.fileSize || 0), 0);
+		onProgress({ phase: "fetch", done, total, bytes, totalBytes });
 		const queue = [...missing];
 		await Promise.all(Array.from({ length: Math.min(NAR_CONCURRENCY, queue.length) }, async () => {
 			for (let info; (info = queue.shift());) {
 				await this.installOne(info);
-				onProgress({ phase: "fetch", done: ++done, total, name: info.storePath });
+				bytes += info.fileSize || 0;
+				onProgress({ phase: "fetch", done: ++done, total, bytes, totalBytes, name: info.storePath });
 			}
 		}));
 		return infos.map((i) => i.storePath);
@@ -165,9 +167,30 @@ export class NixStore {
 		await w.close();
 	}
 
-	/** Bytes used and quota, for the status line. */
-	async usage() {
-		return (await navigator.storage.estimate?.().catch(() => null)) ?? null;
+	/** What the store holds, for the UI: { mode, persisted, paths, usage, quota }. */
+	async info() {
+		let paths = this.memory.size;
+		if (this.dir) for await (const [, h] of this.dir.entries()) if (h.kind === "directory") paths++;
+		const est = (await navigator.storage.estimate?.().catch(() => null)) ?? {};
+		return { mode: this.mode, persisted: this.persisted, paths, usage: est.usage ?? null, quota: est.quota ?? null };
+	}
+
+	/** Ask again for persistent storage (Firefox asks the user, so call it from a click). */
+	async requestPersist() {
+		this.persisted = (await navigator.storage.persist?.().catch(() => false)) ?? false;
+		return this.persisted;
+	}
+
+	/** Delete every store path kept in OPFS (boxes keep what they have mounted until reload). */
+	async clear() {
+		if (!this.dir) return;
+		for await (const [name] of this.dir.entries()) await this.dir.removeEntry(name, { recursive: true }).catch(() => {});
+	}
+
+	/** Package names the site pins (vendor/pins.json), for suggestions. */
+	async pinnedNames() {
+		this.pins ??= fetch(new URL("../vendor/pins.json", import.meta.url)).then((r) => (r.ok ? r.json() : { packages: {} })).catch(() => ({ packages: {} }));
+		return Object.keys((await this.pins).packages);
 	}
 }
 
