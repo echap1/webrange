@@ -25,6 +25,7 @@ nix build                           # result/ is the deployable static site
 nix develop                         # dev shell: links vendor/ into the tree, sets CHROME
 node scripts/serve.mjs              #   serve the working tree
 node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
+node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
@@ -91,6 +92,13 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   store lives, asking to keep it, clearing it). Package-only changes apply
   to the running boxes; anything else restarts the range in the page (the
   Nix store stays). The link always holds the current range.
+  Packages are picked with a search-as-you-type picker
+  (`src/ui/package-search.js`) over the same index trynix.dev searches,
+  nixpkgs-multiverse, read live from nixmultiverse.com through Trynix's
+  `multiverse.js`: matches as you type (the site's pinned names first),
+  arrow keys and Enter to add, and a version list per package with
+  aarch64-linux closure sizes, versions with no aarch64 build struck out.
+  If the index can't be reached, pinned names still come up.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limits / next steps
