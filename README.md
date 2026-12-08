@@ -13,26 +13,37 @@ on one switched LAN. They ping each other, resolve each other by name, and
 
 ## Run it
 
+Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
+the unkernel SDK and kernel, xterm.js and the Alpine image, plus Node and
+Chromium for development. There is no npm install step.
+
 ```sh
-npm install
-npm run vendor   # copies unkernel, xterm.js and the Alpine image into vendor/
-npm run serve    # http://localhost:8080/
+nix run github:echap1/webrange      # or `nix run` in a checkout: serves http://localhost:8080/
+nix build                           # result/ is the deployable static site
+nix develop                         # dev shell: links vendor/ into the tree, sets CHROME
+node scripts/serve.mjs              #   serve the working tree
+node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
 ```
 
-Any static host works (it must answer HTTP range requests, which every
-common one does). Needs a browser with JSPI: Chrome/Edge 137+, Firefox
-153+ or Safari 27+.
+Deploy by copying `result/` to any static host (it must answer HTTP range
+requests, which every common one does). Needs a browser with JSPI:
+Chrome/Edge 137+, Firefox 153+ or Safari 27+. Single-CPU boxes need no
+cross-origin isolation headers, so GitHub Pages works.
 
-`npm test` runs a headless smoke test (needs `npm run serve` and a local
-Chrome; set `CHROME=` to its path): boots the range, pings both ways,
-fetches the web page, and types into the terminal windows.
+To bump a pinned file, change its version in `flake.nix`, set its `hash`
+to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
+
+The smoke test boots the range in headless Chromium, pings both ways,
+resolves names, fetches `target`'s web page, and types into both terminal
+windows.
 
 ## How it fits together
 
 ```
- index.html ── src/main.js ── Box ── createKernel({ distro, net: port })  (unkernel, inline)
-                   │                         │ kwnet frames
-                   │                 SwitchPort ◄──► VirtualSwitch  (src/switch.js)
+ index.html ── src/main.js ── Box ── RemoteVm ═══ Web Worker: box-worker.js ── createKernel({ net: port })
+                   │                    │   postMessage: frames, exec, pty I/O       (unkernel, one per box)
+                   │                    │ kwnet frames
+                   │                 SwitchPort ◄──► VirtualSwitch  (src/switch.js, page thread)
                    │                                  ├─ MAC learning, flood/forward
                    │                                  ├─ DHCP: fixed lease per box MAC
                    │                                  └─ tap(fn): every frame (pcap later)
@@ -57,9 +68,11 @@ fetches the web page, and types into the terminal windows.
 - kwnet uses checksum offload and TSO, so frames on the switch carry
   partial checksums and up to 64 KiB TCP segments. Guests accept them; a
   packet capture will need the tap to segment and fix checksums.
-- Kernels run inline on the page's main thread and take turns. Worker mode
-  would run them in parallel but only accepts network *specs*, so the
-  switch would need a frame relay over MessagePorts.
+- Each box's kernel runs in its own Web Worker (unkernel inline inside our
+  worker, because unkernel's built-in worker mode only takes network specs
+  that wrap its NAT). Frames, exec and pty traffic cross via postMessage
+  with transferred buffers. SMP boxes (`cpus > 1`) would additionally need
+  cross-origin isolation headers.
 - One NIC per box (kwnet is a single `eth0`); multi-homed routers need
   VLANs or a second device.
 - Not yet: Nix packages (Trynix-style), GUI windows (Wayland via unkernel's
@@ -68,4 +81,4 @@ fetches the web page, and types into the terminal windows.
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; xterm.js is MIT. `vendor/` is not committed.
+GPL-2.0; xterm.js is MIT. `vendor/` is built by Nix, not committed.

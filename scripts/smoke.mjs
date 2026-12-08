@@ -1,10 +1,19 @@
-// Headless check: open the page, wait for both boxes, then ping and fetch
-// across the virtual switch through the SDK (window.webrange).
-// Needs a local Chrome (CHROME=/path/to/chrome) and `npm run serve` running.
-import { chromium } from "playwright-core";
+// Headless check: serve the site, open it, wait for both boxes, then ping
+// and fetch across the virtual switch (window.webrange) and type into the
+// terminal windows. Run inside `nix develop` (it sets CHROME and
+// PLAYWRIGHT_CORE): `node scripts/smoke.mjs [site-root]`.
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const url = process.env.URL ?? "http://localhost:8080/";
-const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", headless: true });
+const { chromium } = await import(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
+const port = 18000 + Math.floor(Math.random() * 1000);
+const server = spawn(process.execPath, [fileURLToPath(new URL("serve.mjs", import.meta.url)), ...process.argv.slice(2)],
+	{ env: { ...process.env, PORT: String(port) }, stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((r) => server.stdout.once("data", r));
+process.on("exit", () => server.kill());
+
+const url = `http://localhost:${port}/`;
+const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "chromium", headless: true });
 const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 page.on("console", (m) => m.type() === "error" && console.log("[page]", m.text()));
 page.on("pageerror", (e) => console.log("[pageerror]", e.message));

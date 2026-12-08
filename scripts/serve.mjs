@@ -1,12 +1,13 @@
 // A tiny static file server with Range support (the distro image is read
 // lazily with range requests). Any static host works the same way; this is
-// only for local use: `npm run serve` then open http://localhost:8080/.
+// only for local use: `node scripts/serve.mjs [root]` (default: this repo,
+// whose vendor/ the Nix dev shell links), then open http://localhost:8080/.
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = fileURLToPath(new URL("..", import.meta.url));
+const root = process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
 	".wasm": "application/wasm", ".json": "application/json", ".svg": "image/svg+xml" };
