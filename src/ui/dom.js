@@ -8,7 +8,7 @@ export function h(tag, props = {}, ...kids) {
 		if (k === "dataset") Object.assign(el.dataset, v);
 		else if (k === "style" && typeof v === "object") for (const [sk, sv] of Object.entries(v)) el.style.setProperty(sk.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), sv);
 		else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
-		else if (k in el && k !== "list") el[k] = v;
+		else if ((k in el && k !== "list") || typeof v === "function") el[k] = v;
 		else el.setAttribute(k, v === true ? "" : v);
 	}
 	for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid);

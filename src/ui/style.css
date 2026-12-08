@@ -94,31 +94,83 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 .led.ok { background: var(--ok); } .led.meh { background: var(--warn); } .led.warn { background: var(--bad); }
 .ok { color: var(--ok); } .warn { color: var(--warn); }
 
-/* --- desktop and box windows ----------------------------------------- */
+/* --- desktop and terminal windows (Konsole-like, Breeze dark) ------- */
 #desktop { position: relative; flex: 1; overflow: hidden;
 	background: radial-gradient(circle at 70% 20%, #1a2230 0, transparent 55%), var(--bg); }
-.win { position: absolute; width: 640px; height: 400px; min-width: 320px; min-height: 180px; display: flex; flex-direction: column;
-	resize: both; overflow: hidden; border: 2px solid var(--vm); border-radius: 9px; background: #0e1116;
-	box-shadow: 0 14px 40px #000a, 0 0 0 1px #0006; }
-.win > header { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 6px 0 10px; background: var(--vm); color: #fff; cursor: move; user-select: none; }
-.win .dot { width: 8px; height: 8px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 2px #fff4; }
-.win .vm { text-transform: uppercase; letter-spacing: .06em; font-size: 12px; }
-.win .title { opacity: .85; font: 12px ui-monospace, monospace; }
-.win .spacer { flex: 1; }
-.win .ctl { background: #0002; border: none; color: #fff; width: 24px; height: 22px; padding: 0; border-radius: 5px; font-size: 16px; line-height: 1; }
-.win .ctl:hover { background: #0004 !important; }
-.win > nav { display: flex; align-items: flex-end; gap: 2px; padding: 4px 6px 0; background: #151a20; border-bottom: 1px solid var(--line); }
-.win .tabs { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.win .tab { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 10px; border-radius: 6px 6px 0 0; color: var(--dim); cursor: pointer; white-space: nowrap; font-size: 12px; border: 1px solid transparent; border-bottom: none; }
-.win .tab:hover { color: var(--text); background: #1c222a; }
-.win .tab.on { background: #0e1116; color: var(--text); border-color: var(--line); box-shadow: inset 0 2px 0 var(--vm); }
-.win .tab .ended { text-decoration: line-through; opacity: .6; }
-.win .tab .x { background: none; border: none; padding: 0 5px; color: inherit; opacity: .6; font-size: 14px; line-height: 1; }
-.win .tab .x:hover { opacity: 1; background: #ffffff14; }
-.win .newtab { background: none; border: none; color: var(--dim); font-size: 16px; padding: 0 9px 3px; }
-.win .newtab:hover { color: var(--text); background: none; }
-.win .panes { flex: 1; min-height: 0; position: relative; }
-.win .term { position: absolute; inset: 0; padding: 6px 4px 4px 8px; }
+.win { position: absolute; min-width: 340px; min-height: 200px; display: flex; flex-direction: column;
+	resize: both; overflow: hidden; border: 1px solid color-mix(in srgb, var(--vm) 70%, #000); border-radius: 8px; background: #232629;
+	box-shadow: 0 16px 44px #000b, 0 0 0 1px #0007; }
+.win.focused { box-shadow: 0 18px 50px #000d, 0 0 0 1px var(--vm); }
+.win.max { inset: 0 !important; width: auto !important; height: auto !important; border-radius: 0; resize: none; }
+.win .titlebar { position: relative; display: flex; align-items: center; height: 30px; padding: 0 4px 0 8px; flex: none;
+	background: color-mix(in srgb, var(--vm) 42%, #1d2023); color: #eff0f1; cursor: default; user-select: none; }
+.win.focused .titlebar { background: color-mix(in srgb, var(--vm) 70%, #1d2023); }
+.win .titlebar .label { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px 1px 6px; border-radius: 4px; background: #0003;
+	font-size: 11px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; z-index: 1; }
+.win .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--vm); box-shadow: 0 0 0 1.5px #fff; }
+.win .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; pointer-events: none; padding: 0 90px;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+.win .ctls { margin-left: auto; display: flex; gap: 4px; z-index: 1; }
+.win .ctl { width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%; background: transparent; display: grid; place-items: center; }
+.win .ctl:hover { background: #fff3 !important; }
+.win .ctl.close:hover { background: #da4453 !important; }
+.ico { display: inline-block; width: 10px; height: 10px; position: relative; flex: none; }
+.ico.max { border: 1.5px solid currentColor; border-radius: 1px; width: 9px; height: 9px; }
+.ico.close::before, .ico.close::after { content: ""; position: absolute; left: 4px; top: -1px; width: 1.5px; height: 12px; background: currentColor; transform: rotate(45deg); }
+.ico.close::after { transform: rotate(-45deg); }
+.ico.prompt { width: 14px; height: 12px; border-radius: 2px; background: #31363b; border: 1px solid #4d5357; }
+.ico.prompt::before { content: ">_"; position: absolute; inset: -2px 0 0 2px; font: 700 7px/12px ui-monospace, monospace; color: var(--vm); filter: brightness(1.5); }
+.menubar { display: flex; gap: 0; padding: 1px 4px; background: #2a2e32; border-bottom: 1px solid #1b1e20; flex: none; }
+.menubar .mbtn { background: none; border: none; border-radius: 3px; padding: 3px 8px; font-size: 12.5px; color: #eff0f1; }
+.menubar .mbtn:hover, .menubar .mbtn.on { background: #3daee933 !important; }
+.win .tabbar { display: flex; align-items: stretch; gap: 0; background: #2a2e32; border-bottom: 1px solid #1b1e20; flex: none; height: 30px; }
+.win .tabs { display: flex; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.win .tab { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 240px; flex: 0 1 200px; padding: 0 4px 0 10px;
+	color: #bdc3c7; cursor: default; white-space: nowrap; font-size: 12.5px; border-right: 1px solid #1b1e20; position: relative; }
+.win .tab:hover { background: #31363b; color: #eff0f1; }
+.win .tab.on { background: #232629; color: #eff0f1; }
+.win .tab.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--vm); filter: brightness(1.3); }
+.win .tab .tlabel { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.win .tab .tlabel.ended { text-decoration: line-through; opacity: .6; }
+.win .tab.busy .tlabel { font-weight: 600; }
+.win .tab .x { background: none; border: none; width: 18px; height: 18px; padding: 0; border-radius: 50%; color: inherit; opacity: 0; font-size: 14px; line-height: 1; }
+.win .tab:hover .x, .win .tab.on .x { opacity: .7; }
+.win .tab .x:hover { opacity: 1; background: #da4453; color: #fff; }
+.win .tab .trename { flex: 1; min-width: 60px; padding: 1px 4px; font-size: 12px; }
+.win .newtab { background: none; border: none; border-radius: 0; color: #bdc3c7; font-size: 18px; width: 32px; padding: 0 0 2px; }
+.win .newtab:hover { color: #fff; background: #31363b !important; }
+.win .panes { flex: 1; min-height: 0; position: relative; background: #1b1e20; }
+.win .term { position: absolute; inset: 0; }
+.win .term.hidden { visibility: hidden; }
+.win .wterm {
+	width: 100%; height: 100%; padding: 4px 2px 2px 6px; border-radius: 0; box-shadow: none;
+	scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: #4d5357 transparent; overscroll-behavior: contain;
+	--term-font-family: "Hack", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	--term-fg: #fcfcfc; --term-bg: #1b1e20; --term-cursor: #fcfcfc; --term-selection-bg: rgb(61 174 233 / 35%);
+	--term-color-0: #232627; --term-color-1: #ed1515; --term-color-2: #11d116; --term-color-3: #f67400;
+	--term-color-4: #1d99f3; --term-color-5: #9b59b6; --term-color-6: #1abc9c; --term-color-7: #fcfcfc;
+	--term-color-8: #7f8c8d; --term-color-9: #c0392b; --term-color-10: #1cdc9a; --term-color-11: #fdbc4b;
+	--term-color-12: #3daee9; --term-color-13: #8e44ad; --term-color-14: #16a085; --term-color-15: #ffffff;
+}
+.findbar { display: flex; gap: 4px; align-items: center; padding: 4px 6px; background: #2a2e32; border-top: 1px solid #1b1e20; flex: none; }
+.findbar[hidden] { display: none; }
+.findbar input { flex: 1; padding: 3px 8px; }
+.findbar button { padding: 2px 8px; }
+
+/* --- menus (right-click and menu bars) ------------------------------- */
+.menu { position: fixed; z-index: 100000; list-style: none; margin: 0; padding: 4px; min-width: 210px; background: #2a2e32;
+	border: 1px solid #4d5357; border-radius: 6px; box-shadow: 0 10px 30px #000c; font-size: 12.5px; }
+.menu li { position: relative; }
+.menu .sep { height: 1px; background: #4d5357; margin: 4px 6px; }
+.menu button { width: 100%; display: flex; align-items: center; gap: 8px; text-align: left; background: none; border: none; border-radius: 4px;
+	padding: 5px 8px; color: #eff0f1; white-space: nowrap; }
+.menu button:hover:not(:disabled), .menu button:focus-visible { background: #3daee944 !important; outline: none; }
+.menu button.danger:hover:not(:disabled) { background: #da445355 !important; }
+.menu .check { width: 14px; text-align: center; color: #3daee9; }
+.menu .check i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; }
+.menu .label { flex: 1; }
+.menu .key { color: #9a9fa3; font-size: 11.5px; padding-left: 18px; }
+.menu li > .menu { position: fixed; }
 
 /* --- settings dialog ------------------------------------------------- */
 dialog.settings { width: min(920px, 94vw); height: min(640px, 90vh); padding: 0; border: 1px solid var(--line); border-radius: 12px;
@@ -172,3 +224,4 @@ table.nets input { width: 100%; }
 dl.facts { display: grid; grid-template-columns: 110px 1fr; gap: 8px 14px; margin: 0 0 14px; }
 dl.facts dt { color: var(--dim); }
 dl.facts dd { margin: 0; }
+.detail .actions button { white-space: nowrap; padding: 4px 8px; }

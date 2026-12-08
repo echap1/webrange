@@ -16,7 +16,7 @@ switched LAN.
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
 the unkernel SDK and kernel, the npm deps (tcpip.js, fzstd, xzwasm,
 bundled with esbuild from `nix/deps/package-lock.json`), Trynix's Nix
-client modules, xterm.js and the Alpine image, plus Node and
+client modules, wterm and the Alpine image, plus Node and
 Chromium for development. There is no npm install step.
 
 ```sh
@@ -51,7 +51,7 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
                    │                   (tcpip.js tap)   ├─ tcpip.js bridge (lwIP in wasm): MAC learning, forwarding
                    │                                    ├─ @tcpip/dhcp on the bridge: fixed lease per box MAC
                    │                                    └─ tap(fn): every frame (pcap later)
-                   └── TermWindow ── vm.spawn() pty ◄──► xterm.js   (window framed in the box's colour)
+                   └── TermWindow ── vm.spawn() pty ◄──► wterm   (Konsole-style windows/tabs in the box's colour)
 ```
 
 - **Networking.** unkernel's guest NIC (kwnet) hands raw Ethernet frames
@@ -113,4 +113,4 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; xterm.js, tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0; wterm is Apache-2.0; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.

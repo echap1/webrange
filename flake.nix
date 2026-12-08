@@ -22,14 +22,6 @@
           url = "https://registry.npmjs.org/unkernel/-/unkernel-${unkernelVersion}.tgz";
           hash = "sha256-gG7j4dkqldokGTveuwl7aWU8Sr18VbtaiSZKmotiOSA=";
         };
-        xterm = pkgs.fetchurl {
-          url = "https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz";
-          hash = "sha256-kI5m4Er2yNxrAN07VN4Iji6B5e2GYoT9bC+zwtHHo/Y=";
-        };
-        xtermFit = pkgs.fetchurl {
-          url = "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz";
-          hash = "sha256-JgA7RRehMrZOT/Io/Yil/aP/9eYGx2CT9tz/dy6ezsA=";
-        };
         # Distro images ship as unkernel GitHub release assets, same version as the SDK.
         alpine = pkgs.fetchurl {
           url = "https://github.com/pithings/unkernel/releases/download/v${unkernelVersion}/alpine.erofs";
@@ -85,13 +77,11 @@
       vendorFor = pkgs:
         let s = sources pkgs; in
         pkgs.runCommand "webrange-vendor-${unkernelVersion}" { } ''
-          mkdir -p $out/unkernel $out/xterm $out/distros work
+          mkdir -p $out/unkernel $out/distros work
           tar -xzf ${s.unkernel} -C work && mv work/package work/unkernel
           cp -r work/unkernel/dist/. $out/unkernel/
           rm -f $out/unkernel/*.d.mts $out/unkernel/_chunks/*.d.mts \
                 $out/unkernel/node.mjs $out/unkernel/cli.mjs $out/unkernel/_chunks/cli-imports.mjs
-          tar -xzf ${s.xterm} -C work && cp work/package/lib/xterm.mjs work/package/css/xterm.css $out/xterm/ && rm -rf work/package
-          tar -xzf ${s.xtermFit} -C work && cp work/package/lib/addon-fit.mjs $out/xterm/
           cp ${s.alpine} $out/distros/alpine.erofs
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix

@@ -1,7 +1,8 @@
 // WebRange: boot every box of a range spec as an unkernel guest in this page,
 // join them with virtual switches, and lay out the UI around them: the
-// status sidebar (a tab per box), one window per box with terminal tabs,
-// and the Settings dialog that edits the range.
+// status sidebar (a tab per box), terminal windows (any number per box,
+// each with tabs), right-click menus everywhere, and the Settings dialog
+// that edits the range.
 
 import { checkSupport } from "../vendor/unkernel/web.mjs";
 import { NixStore } from "./nix-store.js";
@@ -10,8 +11,9 @@ import { Box } from "./box.js";
 import { DEFAULT_RANGE, decodeRange, encodeRange, validateRange } from "./range.js";
 import { $, fill, h } from "./ui/dom.js";
 import { Sidebar } from "./ui/sidebar.js";
-import { BoxWindow } from "./ui/box-window.js";
+import { TermWindow } from "./ui/term-window.js";
 import { Settings } from "./ui/settings.js";
+import { showMenu } from "./ui/menu.js";
 
 const status = (msg, kind = "") => {
 	const el = $("#status");
@@ -26,7 +28,10 @@ class App {
 		this.store = null;
 		this.switches = new Map();
 		this.boxes = new Map();
-		this.windows = new Map();
+		/** Open terminal windows, and each box's last focused one. */
+		this.windows = new Set();
+		this.lastWindow = new Map();
+		this.desktop = $("#desktop");
 		this.generation = 0;
 		this.ready = false;
 	}
@@ -56,6 +61,18 @@ class App {
 				() => prompt("Copy this range link:", location.href),
 			);
 		};
+		// Right-click: the nearest element with menu items (el.contextItems(e) -> items or null) gets its menu;
+		// text fields keep the browser's own.
+		document.addEventListener("contextmenu", (e) => {
+			if (e.target.closest("input, textarea, select, [contenteditable=true], .cm-editor")) return;
+			e.preventDefault();
+			for (let el = e.target; el; el = el.parentElement) {
+				const items = typeof el.contextItems === "function" ? el.contextItems(e) : null;
+				if (items) return void showMenu(items, e.clientX, e.clientY);
+			}
+		});
+		this.desktop.contextItems = () => this.desktopMenu();
+		$("#bar").contextItems = () => this.desktopMenu();
 		window.addEventListener("hashchange", async () => {
 			const next = await decodeRange(location.hash).catch(() => null);
 			if (next && JSON.stringify(next) !== JSON.stringify(this.spec)) this.restart(next);
@@ -79,10 +96,8 @@ class App {
 		this.renderTitle();
 		for (const b of boxes) b.listeners.add(() => this.renderTitle());
 		status(boxes.length ? `Booting ${boxes.length} box${boxes.length > 1 ? "es" : ""}…` : "No boxes: add some in Settings.");
-		for (const b of boxes) {
-			b.start().catch(() => {});
-			this.openWindow(b);
-		}
+		for (const b of boxes) b.start().catch(() => {});
+		boxes.forEach((b, i) => this.newWindow(b, { geo: this.tileGeo(i) }));
 		await Promise.allSettled(boxes.map((b) => b.ready));
 		if (gen !== this.generation) return;
 		const failed = boxes.filter((b) => b.state === "failed");
@@ -93,12 +108,13 @@ class App {
 	/** Stop everything and boot `spec` instead (in this page; the Nix store stays). */
 	async restart(spec) {
 		this.generation++;
-		for (const w of [...this.windows.values()]) w.close();
+		for (const w of [...this.windows]) w.close();
 		for (const b of this.boxes.values()) b.stop();
 		this.windows.clear();
+		this.lastWindow.clear();
 		this.boxes.clear();
 		this.switches.clear();
-		fill($("#desktop"), );
+		fill(this.desktop);
 		await this.start(spec);
 	}
 
@@ -121,16 +137,94 @@ class App {
 		if (location.hash !== frag) history.replaceState(null, "", frag);
 	}
 
-	/** Show (or create) a box's window; with no terminal open, open one. */
-	openWindow(box) {
-		let w = this.windows.get(box);
-		if (!w) {
-			w = new BoxWindow(box, $("#desktop"), { onClose: () => this.windows.delete(box) });
-			this.windows.set(box, w);
+	/** Where the i-th of the range's first windows goes: two columns, later rows cascade. */
+	tileGeo(i) {
+		const W = this.desktop.clientWidth || 1200, H = this.desktop.clientHeight || 700;
+		const w = Math.max(380, Math.min(720, Math.floor((W - 48) / 2)));
+		const hgt = Math.max(260, Math.min(460, Math.floor((H - 48) / 2)));
+		const col = i % 2, row = Math.floor(i / 2), extra = row > 1 ? (row - 1) * 30 : 0;
+		return { x: 16 + col * (w + 16) + extra, y: 16 + Math.min(row, 1) * (hgt + 16) + extra, w, h: hgt };
+	}
+
+	/** A new terminal window for a box, with a new shell (or `adopt`: a tab moved from another window). */
+	newWindow(box, { adopt = null, geo = null } = {}) {
+		if (!geo) {
+			// Cascade from the box's current window, else from the top left.
+			const from = this.lastWindow.get(box) ?? [...this.windows].at(-1);
+			const r = from?.el;
+			const W = this.desktop.clientWidth || 1200, H = this.desktop.clientHeight || 700;
+			const w = r ? r.offsetWidth : Math.min(720, W - 32), hh = r ? r.offsetHeight : Math.min(460, H - 32);
+			let x = r ? r.offsetLeft + 28 : 16, y = r ? r.offsetTop + 28 : 16;
+			if (x + w > W) x = 16;
+			if (y + hh > H) y = 16;
+			geo = { x, y, w, h: hh };
 		}
-		w.raise();
-		if (!w.tabs.length) w.addTab();
+		if (adopt) adopt.win?.detach(adopt);
+		const win = new TermWindow(box, this, geo);
+		this.windows.add(win);
+		win.addTab(adopt);
+		win.focus();
+		return win;
+	}
+
+	/** A new terminal for a box: a tab in its current window, else a new window. */
+	newTab(box) {
+		const w = this.lastWindow.get(box);
+		if (!w) return this.newWindow(box);
+		w.addTab();
+		w.focus();
 		return w;
+	}
+
+	focusWindow(win) {
+		this.lastWindow.set(win.box, win);
+		for (const w of this.windows) w.el.classList.toggle("focused", w === win);
+	}
+
+	windowClosed(win) {
+		this.windows.delete(win);
+		if (this.lastWindow.get(win.box) === win) {
+			const other = [...this.windows].reverse().find((w) => w.box === win.box);
+			if (other) this.lastWindow.set(win.box, other);
+			else this.lastWindow.delete(win.box);
+		}
+	}
+
+	/** Lay every window out again in the starting grid. */
+	tileWindows() {
+		[...this.windows].forEach((w, i) => {
+			const g = this.tileGeo(i);
+			w.el.classList.remove("max");
+			Object.assign(w.el.style, { left: `${g.x}px`, top: `${g.y}px`, width: `${g.w}px`, height: `${g.h}px` });
+		});
+	}
+
+	/** A box's menu: in the sidebar, a window's Box menu and the desktop's. */
+	boxMenu(box, win = null) {
+		const copy = (t) => navigator.clipboard.writeText(t).catch(() => {});
+		return [
+			{ label: "New Window", action: () => this.newWindow(box) },
+			{ label: win ? "New Tab" : "New Tab in Current Window", disabled: !win && !this.lastWindow.get(box), action: () => (win ? win.addTab() : this.newTab(box)) },
+			"-",
+			...box.nics.map((n, i) => ({ label: `Copy ${n.ip} (eth${i}, ${n.net})`, action: () => copy(n.ip) })),
+			!box.nics.length && { label: "No network", disabled: true },
+			"-",
+			{ label: "Show Status", action: () => this.sidebar.select(box) },
+			{ label: "Configure Box…", action: () => this.openSettings(box.name) },
+		];
+	}
+
+	desktopMenu() {
+		const boxes = [...this.boxes.values()];
+		return [
+			{ label: "New Window", disabled: !boxes.length, items: boxes.map((b) => ({ label: b.name, color: b.color, action: () => this.newWindow(b) })) },
+			"-",
+			{ label: "Tile Windows", disabled: !this.windows.size, action: () => this.tileWindows() },
+			{ label: "Close All Windows", disabled: !this.windows.size, action: () => [...this.windows].forEach((w) => w.close()) },
+			"-",
+			{ label: "Copy Range Link", action: () => $("#share").click() },
+			{ label: "Settings…", action: () => this.openSettings() },
+		];
 	}
 
 	openSettings(boxName = null, section = "boxes") {

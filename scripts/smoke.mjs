@@ -1,7 +1,8 @@
 // Headless check of the whole range through its UI. Serves the site, opens
 // it in Chromium, and checks: networking between boxes (ping, names, HTTP,
 // 8 MiB of TCP), Nix packages from the shared store (nmap against target),
-// the status sidebar, terminal tabs (open, type, close), Settings (add a
+// the status sidebar, terminal windows and tabs (titles following the
+// command, right-click menus, moving a tab, exit), Settings (add a
 // package live; add a box and restart; reject a bad address), and that a
 // reload rebuilds the range from the link with zero NAR downloads (OPFS).
 //
@@ -68,22 +69,51 @@ const detail = await page.textContent("#sidebar .detail");
 check("sidebar shows attacker's packages ready", /nmap\s*ready/.test(detail) && /tcpdump\s*ready/.test(detail));
 check("sidebar shows the store", /Nix store:/.test(await page.textContent(".storeline")), await page.textContent(".storeline"));
 
-// Terminal tabs: open a second, type in it, close it; close and reopen the window
-const win = page.locator(".win[data-box=attacker]");
+// Terminal windows: tabs (open, type, title follows the command, close),
+// a second window for the same box, right-click menus, moving a tab.
+const win = page.locator(".win[data-box=attacker]").first();
+const paneText = (w) => w.locator(".term:not(.hidden)").textContent();
 await win.locator(".newtab").click();
-await page.waitForTimeout(800);
+await page.waitForTimeout(1200);
 check("second terminal tab", (await win.locator(".tab").count()) === 2);
 await page.keyboard.type("echo tab-two-$((6*7))\n");
-await page.waitForTimeout(800);
-check("typing in tab 2", (await win.locator(".term:not([hidden])").textContent()).includes("tab-two-42"));
+await page.waitForFunction(() => document.querySelector(".win[data-box=attacker] .term:not(.hidden)")?.textContent.includes("tab-two-42"), null, { timeout: 10_000 }).catch(() => {});
+check("typing in tab 2", (await paneText(win)).includes("tab-two-42"));
+await page.keyboard.type("cd /etc; sleep 30\n");
+await page.waitForFunction(() => /etc : sleep/.test(document.querySelector(".win[data-box=attacker] .tab.on")?.textContent), null, { timeout: 10_000 }).catch(() => {});
+check("tab title follows the command", /etc : sleep/.test(await win.locator(".tab.on").textContent()), await win.locator(".tab.on").textContent());
+check("window title follows the tab", /etc : sleep — attacker/.test(await win.locator(".titlebar .title").textContent()));
+await page.keyboard.press("Control+c");
+await page.waitForFunction(() => /etc : (sh|ash)/.test(document.querySelector(".win[data-box=attacker] .tab.on")?.textContent), null, { timeout: 10_000 }).catch(() => {});
+check("title back to the shell after ^C", /etc : (sh|ash)/.test(await win.locator(".tab.on").textContent()), await win.locator(".tab.on").textContent());
 await shot("2-two-tabs");
-await win.locator(".tab.on .x").click();
-check("closing a tab", (await win.locator(".tab").count()) === 1);
-await win.locator("header .close").click();
-check("closing the window", (await page.locator(".win[data-box=attacker]").count()) === 0);
-await page.click("#sidebar .detail button:has-text('Open terminal')");
+// Right-click in the terminal: our menu, not the browser's
+await win.locator(".term:not(.hidden)").click({ button: "right" });
+check("right-click menu in a terminal", await page.locator(".menu").isVisible() && /Copy[\s\S]*Paste[\s\S]*New Tab/.test(await page.locator(".menu").textContent()));
+await shot("2b-context-menu");
+await page.locator(".menu button:has-text('Move Tab to New Window')").click();
+await page.waitForTimeout(500);
+check("move tab to a new window", (await page.locator(".win[data-box=attacker]").count()) === 2 && (await win.locator(".tab").count()) === 1);
+const second = page.locator(".win[data-box=attacker]").nth(1);
+check("moved tab keeps its shell", (await paneText(second)).includes("tab-two-42"));
+await second.locator(".tab.on .x").click();
+check("closing a window's last tab closes it", (await page.locator(".win[data-box=attacker]").count()) === 1);
+// Exiting the shell closes its tab, and the window with it
+await win.locator(".term:not(.hidden)").click();
+await page.keyboard.type("exit\n");
+await page.waitForTimeout(1500);
+check("exit closes the window", (await page.locator(".win[data-box=attacker]").count()) === 0);
+// Desktop right-click: New Window ▸ attacker
+await page.locator("#desktop").click({ button: "right", position: { x: 5, y: 5 } });
+await page.locator(".menu button:has-text('New Window')").hover();
+await page.locator(".menu .menu button:has-text('attacker')").click();
 await page.waitForTimeout(800);
-check("reopening from the sidebar", (await page.locator(".win[data-box=attacker] .tab").count()) === 1);
+check("desktop menu opens a window", (await page.locator(".win[data-box=attacker] .tab").count()) === 1);
+await page.click("#sidebar .detail button:has-text('New window')");
+await page.waitForTimeout(800);
+check("sidebar opens a second window", (await page.locator(".win[data-box=attacker]").count()) === 2);
+await page.keyboard.press("Control+Shift+Q");
+check("Ctrl+Shift+Q closes it", (await page.locator(".win[data-box=attacker]").count()) === 1);
 
 // Settings: add a package to target live
 await page.click("#settings");

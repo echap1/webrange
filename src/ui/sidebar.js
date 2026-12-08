@@ -24,7 +24,7 @@ const PKG_STATE = {
 export class Sidebar {
 	/**
 	 * @param {HTMLElement} root
-	 * @param {object} app  { boxes, store, openWindow(box), openSettings(boxName?) }
+	 * @param {object} app  { boxes, store, newWindow(box), newTab(box), boxMenu(box), openSettings(boxName?) }
 	 */
 	constructor(root, app) {
 		this.root = root;
@@ -48,11 +48,12 @@ export class Sidebar {
 				state: h("span", { className: "pill" }),
 				ip: h("small", {}, box.nic ? box.nic.ip : "offline"),
 			};
-			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => this.select(box), ondblclick: () => this.app.openWindow(box) },
+			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => this.select(box), ondblclick: () => this.app.newWindow(box) },
 				h("span", { className: "swatch" }),
 				h("span", { className: "who" }, h("b", {}, box.name), tab.ip),
 				tab.state,
 			);
+			tab.el.contextItems = () => this.app.boxMenu(box);
 			this.tabs.set(box, tab);
 			this.tabsEl.append(tab.el);
 			const fn = () => this.render(box);
@@ -105,7 +106,8 @@ export class Sidebar {
 				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
 			),
 			h("div", { className: "actions" },
-				h("button", { onclick: () => this.app.openWindow(box) }, "Open terminal"),
+				h("button", { onclick: () => this.app.newWindow(box) }, "New window"),
+				h("button", { onclick: () => this.app.newTab(box) }, "New tab"),
 				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
 			),
 			h("h3", {}, "Nix packages"),
@@ -115,7 +117,12 @@ export class Sidebar {
 			),
 			pkgs.length
 				? h("ul", { className: "pkgs" }, pkgs.map(([name, st]) =>
-					h("li", { title: st.error ?? st.storePath ?? "" },
+					h("li", { title: st.error ?? st.storePath ?? "", contextItems: () => [
+						{ label: `Copy ${st.storePath ? "Store Path" : "Name"}`, action: () => navigator.clipboard.writeText(st.storePath ?? name).catch(() => {}) },
+						st.error && { label: "Copy Error", action: () => navigator.clipboard.writeText(st.error).catch(() => {}) },
+						"-",
+						{ label: `Remove ${name} from ${box.name}`, danger: true, action: () => box.removePackage(name) },
+					] },
 						h("span", { className: "dotstate", dataset: { state: st.state } }),
 						h("span", { className: "name" }, name),
 						h("span", { className: "pstate", dataset: { state: st.state } }, PKG_STATE[st.state] ?? st.state),
