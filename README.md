@@ -186,8 +186,9 @@ a network card in Settings.
   before. `node scripts/gui.mjs` checks Wireshark (window, live capture,
   keys, its dialogs), xterm through Xwayland, and vulkaninfo and vkcube
   for aarch64 and x86_64; `NO_WEBGPU=1` runs it with WebGPU off. GUI apps
-  and Vulkan need unkernel's vsock, so they run on arm64 boxes (and image
-  boxes); amd64 (QEMU) boxes have no display device yet.
+  and Vulkan need unkernel's vsock, so they run on arm64 boxes, image
+  boxes included (amd64 images there run through qemu-user); boxes with
+  `arch: amd64` run on QEMU, which has no display device yet.
 - **amd64 boxes** (`src/arch.js`, `src/qemu-worker.js`, `nix/x86-guest`).
   `arch.js` holds everything that differs per architecture (worker, Nix
   system, how extra NICs are made); `RemoteVm` picks the worker, and both
@@ -236,6 +237,13 @@ a network card in Settings.
   riscv64), or `platform: amd64`, runs through qemu-user from the Nix store
   (pinned `qemu-user`, registered with binfmt_misc's `F` flag so it works
   inside the image's root): slower, but no download beyond the first.
+  An image box with `arch: amd64` instead runs its amd64 image on the
+  x86 QEMU engine, a whole x86 machine: the page hands the merged image to
+  the QEMU worker as a file list, the guest copies it into a tmpfs root
+  (QEMU-wasm's 9p share can't be an overlay's lower layer) and puts its
+  owners back, and the x86 build of `enter` does the rest as on arm64.
+  It boots like any amd64 box (minutes, not seconds), but every program
+  is x86 from the kernel up.
   Registries send no CORS headers, so the page pulls through a
   pass-through proxy named by `<meta name="webrange-registry-proxy">` in
   `index.html`: `scripts/serve.mjs` (and `nix run`) serves one at

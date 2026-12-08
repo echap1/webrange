@@ -7,6 +7,10 @@
 // open in the image; Nix packages land on the image's PATH; the sidebar
 // shows the image; and a reload pulls nothing (layers and tags from OPFS).
 //
+// X86_IMAGES=1 adds an `arch: amd64` image box on the QEMU engine (about
+// 3 minutes more). IMAGE_PREFIX=mirror.gcr.io/library/ pulls the Docker
+// Hub images through Google's mirror instead (Docker Hub rate-limits
+// anonymous pulls per IP, which shared CI and cloud hosts often hit).
 // Needs the internet (Docker Hub, cache.nixos.org). Behind an HTTPS proxy,
 // run it with NODE_USE_ENV_PROXY=1 so the registry proxy uses it.
 //   node scripts/images.mjs [site-root]
@@ -24,13 +28,15 @@ process.on("exit", () => server.kill());
 const shots = process.env.SHOT ?? "/tmp/webrange-shots/";
 mkdirSync(shots, { recursive: true });
 
+const P = process.env.IMAGE_PREFIX ?? "";
+const X86 = !!process.env.X86_IMAGES;
 const CONFIG = `v: 1
 networks:
   - name: lan
     subnet: 10.30.0.0/24
 boxes:
   - name: web
-    image: nginx:alpine
+    image: ${P}nginx:alpine
     color: "#2f9e44"
     nics:
       - net: lan
@@ -39,21 +45,28 @@ boxes:
       - hello
     init: echo '<h1>from webrange init</h1>' > /usr/share/nginx/html/init.html
   - name: x86
-    image: alpine:3.21
+    image: ${P}alpine:3.21
     platform: amd64
     color: "#9c36b5"
     nics:
       - net: lan
         ip: 10.30.0.30
   - name: bb
-    image: busybox
+    image: ${P}busybox
     command: httpd -f -p 8080 -h /etc
     env:
       GREETING: hello from env
     nics:
       - net: lan
         ip: 10.30.0.40
-  - name: client
+${X86 ? `  - name: qx86
+    arch: amd64
+    image: ${P}nginx:alpine
+    memoryMiB: 512
+    nics:
+      - net: lan
+        ip: 10.30.0.50
+` : ""}  - name: client
     color: "#d9480f"
     nics:
       - net: lan
@@ -75,7 +88,10 @@ const check = (label, cond, extra = "") => {
 	console.log(`${cond ? "ok  " : "FAIL"} ${label}${extra ? `: ${extra}` : ""}`);
 	ok &&= !!cond;
 };
-const ready = () => page.waitForFunction(() => window.webrange?.ready, null, { timeout: 600_000 });
+const ready = () => page.waitForFunction(() => window.webrange?.ready, null, { timeout: 600_000 }).catch(async (e) => {
+	console.log("not ready:", await page.evaluate(() => JSON.stringify([...window.webrange.boxes.values()].map((b) => [b.name, b.state, b.error]))));
+	throw e;
+});
 /** A command in a box's Alpine host. */
 const run = (box, cmd) => page.evaluate(async ([b, c]) => {
 	const r = await window.webrange.boxes.get(b).vm.exec("sh", ["-c", c], { user: "root" });
@@ -105,7 +121,7 @@ await page.waitForTimeout(1500);
 await shot("img-1-pulling");
 await ready();
 check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, true, `${pulls.blobs} blobs, ${pulls.manifests} manifests`);
-for (const b of ["web", "x86", "bb", "client"]) check(`${b} running`, (await state(b)).state === "running", JSON.stringify(await state(b)));
+for (const b of ["web", "x86", "bb", "client", ...(X86 ? ["qx86"] : [])]) check(`${b} running`, (await state(b)).state === "running", JSON.stringify(await state(b)));
 
 // arm64 image: its own command is the box's service
 const info = await page.evaluate(() => { const i = window.webrange.boxes.get("web").image; return { arch: i.platform.architecture, digest: i.digest, layers: i.layers.length }; });
@@ -129,6 +145,13 @@ check("env reaches the image", (await inImage("bb", "echo $GREETING")).out === "
 const x = await inImage("x86", "uname -m; apk --print-arch; od -An -tx1 -j18 -N1 /bin/busybox");
 check("amd64 image runs through qemu-user", /x86_64[\s\S]*x86_64[\s\S]*3e/.test(x.out), x.out.replace(/\n/g, " | "));
 check("emulated box reaches nginx", /Welcome to nginx/.test((await retry(() => inImage("x86", "wget -qO- -T 3 http://web/"))).out));
+
+// amd64 image on the QEMU engine: the whole box is x86
+if (X86) {
+	check("client reaches nginx on the x86 box", /Welcome to nginx/.test((await retry(() => run("client", "wget -qO- -T 3 http://qx86/"), 40)).out));
+	const q = await inImage("qx86", "uname -m; ps -o user,args | grep 'worker process' | grep -v grep");
+	check("amd64 image box runs on the x86 engine, nginx as its user", /^x86_64/.test(q.out) && /^nginx /m.test(q.out), q.out.replace(/\n/g, " | "));
+}
 
 // Terminals open in the image
 const win = page.locator(".win[data-box=web]").first();

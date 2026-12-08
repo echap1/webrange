@@ -128,7 +128,7 @@ export class Sidebar {
 			box.spec.image && h("dl", { className: "image" },
 				h("dt", {}, "Image"), h("dd", { className: "mono", title: img?.digest ?? "" }, box.spec.image),
 				img && h("dt", {}, "Platform"),
-				img && h("dd", {}, plat, arch && arch !== "arm64" ? h("small", {}, " · emulated (qemu-user)") : ""),
+				img && h("dd", {}, plat, arch && arch !== box.arch ? h("small", {}, " · emulated (qemu-user)") : ""),
 				img && h("dt", {}, "Size"), img && h("dd", {}, `${mb(img.size)} in ${img.layers.length} layer${img.layers.length === 1 ? "" : "s"}`),
 				img && h("dt", {}, "Command"),
 				img && h("dd", { className: "mono", title: "ENTRYPOINT + CMD; output in /var/log/webrange-image.log (host side)" },

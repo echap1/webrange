@@ -4,6 +4,7 @@
 
 import { RemoteVm } from "./remote-vm.js";
 import { ARCHES, normalizeArch } from "./arch.js";
+import { OciFs } from "./oci-fs.js";
 import { GUI_PORT, NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
 
@@ -96,11 +97,10 @@ export class Box {
 		this.mac = boxMac(index, 0);
 		/**
 		 * The engine's machine, "arm64" or "amd64" (arch.js); unknown names are
-		 * config errors, so default here. Container image boxes run on the arm64
-		 * engine for now, whatever their arch (amd64 images through qemu-user);
-		 * their arch picks the image's platform (wantPlatform).
+		 * config errors, so default here. An image box runs on its arch's engine
+		 * too; on arm64, images for other machines run through qemu-user.
 		 */
-		this.arch = spec.image ? "arm64" : normalizeArch(spec.arch) ?? "arm64";
+		this.arch = normalizeArch(spec.arch) ?? "arm64";
 		this.vm = null;
 		/** Switch port per NIC (eth0, eth1, ...). */
 		this.ports = [];
@@ -127,6 +127,7 @@ export class Box {
 	 * Vulkan device and draw on the CPU, as everywhere before Vulkan.
 	 */
 	get guiEnv() {
+		if (this.archInfo.engine !== "unkernel") return {}; // no display on QEMU boxes yet
 		if (this.vm?.vk) return GUI_ENV;
 		const { VK_DRIVER_FILES, VK_ICD_FILENAMES, QEMU_SET_ENV, ...cpu } = GUI_ENV;
 		return cpu;
@@ -239,6 +240,15 @@ export class Box {
 			}
 			this.setState("booting");
 			image = { layers: this.image.layers, memory: this.image.memory, created: Date.parse(this.image.config?.created ?? "") || undefined };
+			const imgArch = normalizeArch(this.image.platform?.architecture);
+			if (this.arch !== "arm64" && imgArch !== this.arch)
+				throw new Error(`${this.spec.image} has no ${this.arch} image (got ${this.image.platform?.architecture}); use an arm64 box for it`);
+			if (this.archInfo.engine === "qemu") {
+				// QEMU's 9p serves only its in-memory file system: hand over the merged image as entries.
+				const { entries, owners } = await (await OciFs.open(image)).entries();
+				this.imageOwners = owners;
+				image = { entries };
+			}
 		}
 		this.vm = new RemoteVm({
 			name: this.name,
@@ -299,9 +309,17 @@ export class Box {
 		const script = [
 			"set -e",
 			`mkdir -p /webrange/rw ${R}`,
-			"mount -t tmpfs -o mode=0755 webrange-rw /webrange/rw",
-			"mkdir -p /webrange/rw/upper /webrange/rw/work",
-			`mount -t overlay webrange-image -o lowerdir=/webrange/image,upperdir=/webrange/rw/upper,workdir=/webrange/rw/work ${R}`,
+			...(this.archInfo.engine === "qemu" ? [
+				// QEMU-wasm's 9p share can't be an overlay's lower layer (copy-up fails on it), and the
+				// image is in memory on that side already: copy it into a tmpfs root instead.
+				`mount -t tmpfs -o mode=0755 webrange-image ${R}`,
+				`cp -a /webrange/image/. ${R}/`,
+				`chmod 755 ${R}`,
+			] : [
+				"mount -t tmpfs -o mode=0755 webrange-rw /webrange/rw",
+				"mkdir -p /webrange/rw/upper /webrange/rw/work",
+				`mount -t overlay webrange-image -o lowerdir=/webrange/image,upperdir=/webrange/rw/upper,workdir=/webrange/rw/work ${R}`,
+			]),
 			`for d in proc sys dev etc nix/store; do [ -d ${R}/$d ] || mkdir -p ${R}/$d; done`,
 			`[ -d ${R}/tmp ] || { mkdir -p ${R}/tmp; chmod 1777 ${R}/tmp; }`,
 			`mount -t proc proc ${R}/proc`,
@@ -317,8 +335,16 @@ export class Box {
 		const r = await this.sh(script);
 		if (r.exitCode) throw new Error(`laying out the image: ${r.stderr.trim() || `exit ${r.exitCode}`}`);
 		this.imageHasSh = /has-sh/.test(r.stdout);
+		// Owners the engine couldn't carry (amd64): set them on the copy, a chunk at a time.
+		for (let i = 0; i < (this.imageOwners?.length ?? 0); i += 200) {
+			const lines = this.imageOwners.slice(i, i + 200).map((l) => {
+				const sp = l.indexOf(" ");
+				return `chown -h ${l.slice(0, sp)} ${shq(`${R}/${l.slice(sp + 1)}`)} 2>/dev/null`;
+			});
+			await this.sh(lines.join("\n") + "\n:");
+		}
 		const arch = this.image.platform?.architecture;
-		if (arch && arch !== "arm64") await this.emulate(arch);
+		if (arch && normalizeArch(arch) !== this.arch) await this.emulate(arch);
 	}
 
 	/** Run another machine's binaries through qemu-user from the Nix store. */
