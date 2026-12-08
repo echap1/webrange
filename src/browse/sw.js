@@ -168,15 +168,15 @@ async function proxy(e, view) {
 	const html = /^\s*(text\/html|application\/xhtml\+xml)/i.test(headers.get("content-type") ?? "");
 	const rt = html && out && request.mode === "navigate" ? await getRuntime() : null;
 	if (rt) {
-		out = out.pipeThrough(injector(scriptTag(rt, view, appOrigin)));
+		out = out.pipeThrough(injector(scriptTag(rt, view, appOrigin, a.head.cookies)));
 		headers.delete("content-length");
 	}
 	for (const [k, v] of csp) headers.append(k, rt ? allowRuntime(v, rt.hash) : v);
 	return new Response(out, { status: ok ? status : 502, statusText: ok ? statusText : `upstream status ${status}`, headers });
 }
 
-function scriptTag(rt, view, appOrigin) {
-	const cfg = JSON.stringify({ prefix: view.prefix, appOrigin })
+function scriptTag(rt, view, appOrigin, cookies = []) {
+	const cfg = JSON.stringify({ prefix: view.prefix, appOrigin, cookies })
 		.replace(/[\u0080-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)
 		.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 	return `<script data-webrange="${cfg}">${rt.text}</script>`;

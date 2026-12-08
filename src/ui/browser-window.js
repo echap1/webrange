@@ -172,11 +172,31 @@ export class BrowserWindow {
 		if (m.t === "loc" && typeof m.href === "string") {
 			this.runtime = true;
 			this.located(m.href, String(m.title ?? ""));
+		} else if (m.t === "cookie" && typeof m.value === "string" && this.sameOrigin(m.url)) {
+			this.browse.scriptCookie(this.box.name, m.url, m.value);
+		} else if (m.t === "ws" && e.ports[0] && typeof m.url === "string") {
+			void this.browse.webSocket(this.box.name, m.url, Array.isArray(m.protocols) ? m.protocols.map(String) : [], this.sameOrigin(m.page) ? m.page : null, e.ports[0]);
 		} else if (m.t === "open" && typeof m.url === "string") {
 			// A link or window.open() for a new window: this window, for now.
 			const t = this.targetOf(m.url);
 			if (t) this.navigate(t, true);
 		}
+	}
+
+	/** Whether `url` is on the origin this window shows (what a page may speak for). */
+	sameOrigin(url) {
+		try {
+			return !!this.current && new URL(url).origin === new URL(this.current).origin;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The box's cookies changed: the page's document.cookie follows. */
+	cookiesChanged() {
+		if (!this.current || !this.runtime) return;
+		const list = this.browse.jar(this.box.name).scriptList(new URL(this.current));
+		this.frame.contentWindow?.postMessage({ webrange: 1, t: "cookies", list }, this.browse.viewOrigin);
 	}
 
 	/** A view URL's target URL, if it is this window's. */

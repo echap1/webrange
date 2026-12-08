@@ -536,8 +536,9 @@ export class Box {
 	 * the page's web browser windows. arm64 boxes connect through tcpvsock,
 	 * which starts the first time it's needed (an idle box runs nothing).
 	 */
-	async openTcp(host, port) {
+	async openTcp(host, port, { tls = false } = {}) {
 		if (this.state !== "running" && this.state !== "installing") throw new Error(`${this.name} is not running`);
+		if (tls) throw new Error("TLS (https:, wss:) isn't supported yet");
 		try {
 			return await this.vm.openTcp(host, port);
 		} catch (e) {
