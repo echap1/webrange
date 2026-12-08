@@ -292,3 +292,17 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .win.gui.csd .titlebar { display: none; }
 .win.gui.fs { border: none; border-radius: 0; }
 .win.gui.fs .titlebar { display: none; }
+.imageopts { display: flex; flex-direction: column; gap: 10px; margin-left: 12px; padding-left: 12px; border-left: 1px dashed var(--line); }
+.imageopts .inline select { flex: none; }
+.envs { display: flex; flex-direction: column; gap: 6px; }
+.envrow { display: grid; grid-template-columns: minmax(100px, 1fr) auto minmax(140px, 2fr) auto; gap: 6px; align-items: center; }
+.envrow .eq { color: var(--dim); }
+.envrow .x { background: none; border-color: transparent; color: var(--dim); padding: 2px 8px; }
+.envrow .x:hover { color: var(--bad); }
+.field .inline select { flex: 1; }
+.field .inline select + input[type=number] { flex: none; width: 90px; }
+.configview .refex { margin: 6px 0 12px; }
+.configview .refex pre { margin: 4px 0 0; padding: 6px 8px; background: var(--raised); border-radius: 4px; font: 11px/1.4 ui-monospace, monospace; white-space: pre; overflow-x: auto; }
+.configview .refex .doc { color: var(--dim); font-size: 12px; }
+.configview .refex button { font-size: 11px; padding: 1px 6px; margin-left: 6px; }
+.configview .reference > .doc { color: var(--dim); font-size: 12px; margin: 0 0 8px; }

@@ -32,6 +32,7 @@ boxes:
     distro: alpine
     arch: arm64         # or amd64: an x86-64 PC under QEMU (slower to boot and run)
     color: "#d9480f"    # quote colours: a bare # starts a comment
+    # memoryMiB: 512    # guest RAM, 64-4096 MiB (default 256; Wireshark needs 1536)
     # Network interfaces (eth0, eth1, ...): up to 4, one per network.
     nics:
       - net: lan
@@ -77,24 +78,60 @@ export const SCHEMA = {
 		} } },
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
-			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
+			distro: { ...str, enum: ["alpine"], doc: "Base system (default alpine, the only one). Image boxes run their image on top of it." },
 			image: { ...str, doc: "A container image to run as the box, e.g. nginx:alpine or ghcr.io/owner/name:tag (Docker Hub by default). Its command runs as the box's service; terminals open in it." },
-			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64", "x86"], doc: "CPU: arm64 (default: unkernel, boots in seconds) or amd64 (x86-64 under QEMU: slower, runs x86 binaries)." },
-			env: { type: "map", any: true, doc: "Environment for an image box's command, terminals and init (like docker run -e), e.g. MARIADB_ROOT_PASSWORD: secret." },
-			command: { type: "args", doc: "An image box's command instead of the image's CMD (its ENTRYPOINT stays): a list of arguments, or a string run with sh -c." },
-			platform: { ...str, pattern: /^(linux\/)?[a-z0-9]+(\/v[0-9]+)?$/, hint: "a platform like amd64, arm64 or linux/arm/v7", doc: "Which image of a multi-platform image to run (default: the box's arch; others run emulated through qemu-user)." },
+			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64", "x86"], doc: "CPU: arm64 (default; also aarch64: unkernel, boots in seconds) or amd64 (also x86_64, x86: an x86-64 PC under QEMU, slower, runs x86 binaries). GUI apps need arm64." },
+			env: { type: "map", any: true, doc: "Image boxes: environment for the image's command, terminals and init (like docker run -e), one NAME: value per line, e.g. MARIADB_ROOT_PASSWORD: secret. Wins over the image's own." },
+			command: { type: "args", doc: "Image boxes: the command instead of the image's CMD (its ENTRYPOINT stays): a list of arguments, e.g. [nginx, -g, daemon off;], or a string run with sh -c." },
+			platform: { ...str, pattern: /^(linux\/)?[a-z0-9]+(\/v[0-9]+)?$/, hint: "a platform like amd64, arm64 or linux/arm/v7", doc: "Image boxes: which image of a multi-platform image to run, e.g. amd64, arm64 or linux/arm/v7 (default: the box's arch). One the box's CPU can't run natively runs through qemu-user." },
 			color: { ...str, pattern: /^#[0-9a-fA-F]{6}$/, hint: 'a quoted #rrggbb colour, like "#1971c2"', doc: "Window and label colour." },
-			memoryMiB: { ...int(64, 4096), doc: "Guest RAM (default 256)." },
+			memoryMiB: { ...int(64, 4096), doc: "Guest RAM in MiB, 64–4096 (default 256). GUI apps such as Wireshark need 1536." },
 			nics: { type: "list", of: { type: "map", required: ["net", "ip"], map: {
 				net: { ...str, doc: "Network name." },
 				ip: { ...str, doc: "Fixed IPv4 address on that network." },
 			} }, doc: "Network interfaces (eth0, eth1, …), one per network." },
 			router: { type: "boolean", doc: "Forward between its networks (default: true with 2+ nics)." },
-			packages: { type: "list", of: str, doc: "Nix packages: name, name@version or /nix/store/<hash>-name." },
-			init: { ...str, doc: "Shell script run as root once the network is up." },
+			packages: { type: "list", of: str, doc: "Nix packages for the box's arch: name, name@version or /nix/store/<hash>-name. GUI programs among them (arm64 boxes) open as windows on the page, with Vulkan where the browser has WebGPU; X11 programs also need xwayland-satellite." },
+			init: { ...str, doc: "Shell script run as root once the network is up, after packages are linked (inside the image, for image boxes). Use | for several lines." },
 		} } },
 	},
 };
+
+/**
+ * Ready-made boxes for the config reference, one per feature. Each is a
+ * `boxes:` list item (indented to paste under boxes:).
+ */
+export const EXAMPLES = [
+	{ title: "Container image", doc: "Runs a Docker/OCI image as the box, with its own command and environment.", yaml: `  - name: db
+    image: mariadb:11
+    env:
+      MARIADB_ROOT_PASSWORD: secret
+    memoryMiB: 512
+    nics:
+      - net: lan
+        ip: 10.10.0.30` },
+	{ title: "Image command", doc: "Replaces the image's CMD: a list of arguments, or one string for sh -c.", yaml: `  - name: web
+    image: nginx:alpine
+    command: [nginx, -g, daemon off;]
+    # command: "nginx -g 'daemon off;'"   # same, through sh -c` },
+	{ title: "x86-64 box", doc: "An emulated PC (QEMU) for x86-only programs. platform: picks an image's x86 build on an arm64 box instead.", yaml: `  - name: legacy
+    arch: amd64
+    packages:
+      - nmap` },
+	{ title: "GUI apps", doc: "Run wireshark (or sudo -i, then wireshark, for live capture) in the box's terminal; it opens as a window.", yaml: `  - name: analyst
+    memoryMiB: 1536          # Wireshark needs it
+    packages:
+      - wireshark
+      - xterm
+      - xwayland-satellite   # only for X11 apps such as xterm` },
+	{ title: "Router", doc: "A box on two networks forwards between them; router: false makes it a plain jump host.", yaml: `  - name: gw
+    nics:
+      - net: dmz
+        ip: 10.0.1.1
+      - net: internal
+        ip: 10.0.2.1
+    # router: false` },
+];
 
 // --- Parse and check -----------------------------------------------------
 
