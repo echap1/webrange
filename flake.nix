@@ -17,6 +17,7 @@
       # Pinned runtime files the page loads. Bump a version: change it here,
       # set the hash to "", run `nix build .#vendor`, paste the hash it prints.
       unkernelVersion = "0.3.0-261207-8a09fc1";
+      wlandVersion = "0.1.0-261208-e72f4c9";
       sources = pkgs: {
         unkernel = pkgs.fetchurl {
           url = "https://registry.npmjs.org/unkernel/-/unkernel-${unkernelVersion}.tgz";
@@ -26,6 +27,12 @@
         alpine = pkgs.fetchurl {
           url = "https://github.com/pithings/unkernel/releases/download/v${unkernelVersion}/alpine.erofs";
           hash = "sha256-jtOrINDiEk9ed9UwxyaIxNK90OCS4f66wG4zed/1zCM=";
+        };
+        # wland (MPL-2.0 AND MIT): a Wayland compositor in wasm for the page,
+        # and wlandr, its relay, which runs in each box (GUI apps).
+        wland = pkgs.fetchurl {
+          url = "https://registry.npmjs.org/wland/-/wland-${wlandVersion}.tgz";
+          hash = "sha256-FBJbE0qHcqhYVl3NjdXeW1McLlOlcMxsK/+aAMDr4Ms=";
         };
       };
 
@@ -73,25 +80,31 @@
       # Package names a range can use without any index lookup: each name's
       # aarch64-linux store path in the pinned nixpkgs (unkernel boxes run
       # aarch64). Other names resolve through the nixpkgs-multiverse index.
-      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" ];
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" ];
       pinsFor = pkgs:
         let a = nixpkgs.legacyPackages.aarch64-linux; in
         pkgs.writeText "pins.json" (builtins.toJSON {
           system = "aarch64-linux";
           nixpkgs = nixpkgs.rev or "unknown";
           packages = nixpkgs.lib.genAttrs pinnedPackages (n:
-            let p = if n == "tshark" then a.wireshark-cli else a.${n}; in "${builtins.unsafeDiscardStringContext p.outPath}");
+            let p = if n == "tshark" then a.wireshark-cli else if n == "dejavu_fonts" then a.dejavu_fonts.minimal else a.${n}; in "${builtins.unsafeDiscardStringContext p.outPath}");
         });
 
       vendorFor = pkgs:
         let s = sources pkgs; in
-        pkgs.runCommand "webrange-vendor-${unkernelVersion}" { } ''
-          mkdir -p $out/unkernel $out/distros work
+        pkgs.runCommand "webrange-vendor-${unkernelVersion}" { nativeBuildInputs = [ pkgs.brotli ]; } ''
+          mkdir -p $out/unkernel $out/distros $out/wland work
           tar -xzf ${s.unkernel} -C work && mv work/package work/unkernel
           cp -r work/unkernel/dist/. $out/unkernel/
           rm -f $out/unkernel/*.d.mts $out/unkernel/_chunks/*.d.mts \
                 $out/unkernel/node.mjs $out/unkernel/cli.mjs $out/unkernel/_chunks/cli-imports.mjs
           cp ${s.alpine} $out/distros/alpine.erofs
+          # The browser side of wland (ES modules + wland.wasm, served as is), and
+          # the aarch64 relay the boxes run (served at /opt/webrange).
+          tar -xzf ${s.wland} -C work && mv work/package work/wland
+          for f in work/wland/dist/*.mjs work/wland/dist/wland.wasm work/wland/LICENSE; do cp "$f" $out/wland/; done
+          rm -f $out/wland/cli.mjs $out/wland/index.mjs
+          brotli -d -c work/wland/dist/wlandr-linux-arm64.br > $out/wland/wlandr-arm64
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix
           cp ${pinsFor pkgs} $out/pins.json

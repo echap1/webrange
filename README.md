@@ -26,6 +26,7 @@ nix develop                         # dev shell: links vendor/ into the tree, se
 node scripts/serve.mjs              #   serve the working tree
 node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
 node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
+node scripts/gui.mjs [root]         #   GUI apps: Wireshark and xterm in windows (downloads ~480 MB once)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
@@ -124,6 +125,28 @@ a network card in Settings.
   arrow keys and Enter to add, and a version list per package with
   aarch64-linux closure sizes, versions with no aarch64 build struck out.
   If the index can't be reached, pinned names still come up.
+- **GUI apps** (`src/gui.js`). Wayland apps in a box open as windows on
+  the page, framed in the box's colour next to its terminals: add
+  `wireshark` to a box's packages and run `wireshark` in its terminal.
+  Each box runs [wland](https://github.com/pithings/wland)'s relay
+  (`wlandr`, a static aarch64 binary from its npm package, served at
+  `/opt/webrange`) on `$XDG_RUNTIME_DIR/wayland-0`; it dials vsock only
+  when the first app connects, so an idle box pays nothing. The worker
+  hands that connection to the page, where wland's compositor (wasm, one
+  per box) paints each surface into a canvas inside a `.win.gui` frame.
+  Apps that let the compositor decorate them (Qt, SDL) get our title bar;
+  GTK apps keep their own. Their move/resize requests and Alt+drag move
+  our frame, dialogs open centred over the window they came from, and the
+  title bar's × asks the app to close. Every login shell gets the session
+  variables (`/etc/profile.d/webrange-gui.sh`: `WAYLAND_DISPLAY`,
+  `QT_QPA_PLATFORM=wayland;xcb`, `DISPLAY=:0`, ...), and every box gets
+  DejaVu fonts from Nix with a fontconfig file that also finds the fonts
+  of any package it installs. **X11 apps** work once the box has
+  `xwayland-satellite` (which brings Xwayland): the relay starts it on :0
+  for the first X client. Apps render at scale 1 in software, since every
+  pixel is drawn by the emulated CPU; Wireshark wants `memoryMiB: 1536`.
+  `node scripts/gui.mjs` checks Wireshark (window, live capture, keys,
+  its dialogs) and xterm through Xwayland.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limits / next steps
@@ -141,10 +164,15 @@ a network card in Settings.
   VLANs or a second device.
 - The store is written from the page with `createWritable()`, which Safari
   lacks on the main thread; Safari falls back to the in-memory store.
-- Not yet: lazy download-on-first-use (Trynix has it), GUI windows
-  (Wayland via unkernel's display), Wireshark.
+- Not yet: lazy download-on-first-use (Trynix has it). Wireshark's
+  closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
+- GUI pixels travel as the relay's compressed damage rectangles
+  (`--buffers copy`), compressed by the emulated CPU. `--buffers kwshm`
+  (the page reading app buffers straight from guest memory) needs the
+  compositor to read the worker's memory, one round trip per commit; GL
+  apps render in software (no `gl`/`gpu` on the boxes yet).
 
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; wterm is Apache-2.0; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0; wterm is Apache-2.0; wland is MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.

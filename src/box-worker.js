@@ -15,16 +15,23 @@
 // vsock port NIC_PORT_BASE + n here and carries frames framed by a 4-byte
 // big-endian length. Frames for NIC n cross to the page tagged with n.
 //
+// GUI apps: the guest's wland relay (wlandr, at /opt/webrange) dials vsock
+// GUI_PORT when the first Wayland app starts; each connection crosses to
+// the page as a byte stream (gui-*), where the box's wland compositor
+// draws its windows (src/gui.js).
+//
 // Messages in:  {t:"boot", opts} {t:"frame", nic, buf} {t:"exec", id, file, args, options}
 //               {t:"store-add", path} {t:"store-refresh"}
 //               {t:"spawn", id, file, args, options} {t:"pty-in", id, data}
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
+//               {t:"gui-send", id, data} {t:"gui-close", id}
 // Messages out: {t:"booted"} {t:"boot-error", message} {t:"frame", nic, buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
+//               {t:"gui-open", id} {t:"gui-data", id, data} {t:"gui-end", id}
 
 import { StoreFs } from "./store-fs.js";
-import { NIC_PORT_BASE } from "./range.js";
+import { GUI_PORT, NIC_PORT_BASE } from "./range.js";
 import { segmentTcp } from "./segment.js";
 
 let vm = null;
@@ -96,6 +103,28 @@ function concat(a, b) {
 	return out;
 }
 
+/** The wland relay's connections (one at a time in practice; it redials after a drop). */
+const guiConns = new Map();
+let guiNext = 1;
+
+async function acceptGui(conn) {
+	const id = guiNext++;
+	const writer = conn.writable.getWriter();
+	guiConns.set(id, { conn, writer });
+	post({ t: "gui-open", id });
+	const reader = conn.readable.getReader();
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			const buf = value.slice().buffer;
+			post({ t: "gui-data", id, data: buf }, [buf]);
+		}
+	} catch {}
+	if (guiConns.delete(id)) post({ t: "gui-end", id });
+	try { conn.close(); } catch {}
+}
+
 /** NIC n's device: kwnet's port for 0, a VsockNic after. */
 const nics = [port];
 
@@ -125,6 +154,7 @@ async function boot(opts) {
 		log: (msg) => post({ t: "log", msg }),
 	});
 	for (const nic of nics.slice(1)) nic.listen(vm);
+	vm.vsock.listen(GUI_PORT, (conn) => void acceptGui(conn));
 	vm.exited.then((exit) => post({ t: "exited", exit: { code: exit.code, reason: exit.reason, kind: exit.kind } }));
 }
 
@@ -192,5 +222,13 @@ self.onmessage = async ({ data: m }) => {
 		case "pty-close":
 			ptys.get(m.id)?.close();
 			break;
+		case "gui-send":
+			guiConns.get(m.id)?.writer.write(new Uint8Array(m.data)).catch(() => {});
+			break;
+		case "gui-close": {
+			const c = guiConns.get(m.id);
+			if (c && guiConns.delete(m.id)) try { c.conn.close(); } catch {}
+			break;
+		}
 	}
 };

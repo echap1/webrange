@@ -50,6 +50,8 @@ export const DEFAULT_RANGE = {
 export const MAX_NICS = 4;
 /** vsock port the guest's tapvsock for NIC n (n >= 1) connects to (box-worker.js). */
 export const NIC_PORT_BASE = 7700;
+/** vsock port the box's wland relay (wlandr, GUI apps) dials on the page side (box-worker.js). */
+export const GUI_PORT = 7690;
 
 /** Whether a box forwards packets between its networks. */
 export const isRouter = (b) => b.router ?? (b.nics?.length ?? 0) > 1;

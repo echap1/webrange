@@ -16,12 +16,11 @@
 // Ctrl+Shift+Left/Right move tab, Ctrl++/Ctrl+-/Ctrl+0 text size.
 
 import { WTerm } from "../../vendor/deps/dist/deps.mjs";
-import { $, dragBy, h } from "./dom.js";
+import { $, dragBy, h, raise } from "./dom.js";
 import { menuBar } from "./menu.js";
 
 const FONT_PX = 13;
 const SGR = { dim: "\x1b[2m", red: "\x1b[31m", off: "\x1b[0m" };
-let zTop = 10;
 
 /** wterm takes the row height from --term-row-height, not from the font: set both. */
 function setFont(el, px) {
@@ -216,7 +215,7 @@ export class TermWindow {
 	/** Bring to front, and remember as the box's (and the page's) current window. */
 	focus(andTerminal = true) {
 		if (this.closed) return;
-		if (this.el.style.zIndex != zTop) this.el.style.zIndex = ++zTop;
+		raise(this.el);
 		this.app.focusWindow(this);
 		if (andTerminal) this.active?.focus();
 	}

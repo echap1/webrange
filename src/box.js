@@ -3,12 +3,47 @@
 // subscribe with box.listeners and read the fields below.
 
 import { RemoteVm } from "./remote-vm.js";
-import { NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { GUI_PORT, NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { BoxGui } from "./gui.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
-const TOOLS = { tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href };
+const TOOLS = {
+	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
+	wlandr: new URL("../vendor/wland/wlandr-arm64", import.meta.url).href,
+};
+/** Packages every box gets, not listed in the range: a font, so GUI apps have text. */
+const SYSTEM_PACKAGES = ["dejavu_fonts"];
+/**
+ * GUI apps (gui.js): the session environment every login shell gets, and
+ * the fontconfig file that finds fonts linked from the Nix store.
+ */
+const GUI_ENV = {
+	XDG_RUNTIME_DIR: "/run/wland",
+	WAYLAND_DISPLAY: "wayland-0",
+	DISPLAY: ":0",
+	XDG_SESSION_TYPE: "wayland",
+	QT_QPA_PLATFORM: "wayland;xcb",
+	GDK_BACKEND: "wayland,x11",
+	SDL_VIDEODRIVER: "wayland",
+	MOZ_ENABLE_WAYLAND: "1",
+	FONTCONFIG_FILE: "/etc/webrange/fonts.conf",
+};
+const FONTS_CONF = `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <cachedir>/var/cache/fontconfig</cachedir>
+  <include ignore_missing="yes">/etc/fonts/conf.d</include>
+</fontconfig>
+`;
+export const guiEnv = () => ({ ...GUI_ENV });
 export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Link a store path's programs onto PATH, and its fonts where fontconfig looks (FONTS_CONF). */
+const linkCmd = (r) =>
+	`for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" /usr/local/bin/; done; ` +
+	`[ -d ${r}/share/fonts ] && ln -sfn ${r}/share/fonts /usr/share/fonts/${r.split("/").pop()}`;
 
 export class Box {
 	/**
@@ -37,6 +72,8 @@ export class Box {
 		this.progress = null;
 		this.bootedAt = null;
 		this.listeners = new Set();
+		/** GUI app windows (gui.js), made when the box's first app connects. */
+		this.gui = new BoxGui(this, range);
 	}
 
 	get nic() {
@@ -94,6 +131,7 @@ export class Box {
 			segment: isRouter(this.spec),
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			log: (m) => console.debug(`[${this.name}]`, m),
+			onGui: (stream) => this.gui.connect(stream),
 		});
 		for (const [basename, p] of this.range.store.memory) this.vm.addStorePath({ basename, ...p });
 		await this.vm.booted;
@@ -109,9 +147,10 @@ export class Box {
 		// Every box of the range resolves by name.
 		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
+		await this.startGui();
 		this.bootedAt = Date.now();
 		this.setState("installing");
-		await this.installPackages([...this.packages.keys()]);
+		await Promise.all([this.installSystem(), this.installPackages([...this.packages.keys()])]);
 		this.setState("running");
 		if (this.spec.init) {
 			// Detached into its own session so services it starts outlive the exec.
@@ -143,6 +182,40 @@ export class Box {
 		if (!lines.length) return;
 		const r = await this.sh(lines.join("\n"));
 		if (r.exitCode) console.warn(`[${this.name}] network setup exited ${r.exitCode}:`, r.stderr);
+	}
+
+	/**
+	 * The box's side of GUI apps: the session environment in every login
+	 * shell, and wland's relay, which binds $XDG_RUNTIME_DIR/wayland-0 now
+	 * and dials the page only when the first app connects. X11 apps go
+	 * through xwayland-satellite on :0 when it is installed (with Xwayland).
+	 */
+	async startGui() {
+		const env = Object.entries(GUI_ENV).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
+		const r = await this.sh([
+			`mkdir -p -m 700 ${GUI_ENV.XDG_RUNTIME_DIR} /etc/webrange /usr/share/fonts /var/cache/fontconfig /etc/profile.d`,
+			`printf '%s\\n' ${shq(env)} > /etc/profile.d/webrange-gui.sh`,
+			`printf '%s' ${shq(FONTS_CONF)} > /etc/webrange/fonts.conf`,
+			// The relay wants its X11 helper executable at startup; the package may come later.
+			`printf '#!/bin/sh\\nexec /usr/local/bin/xwayland-satellite "$@"\\n' > /etc/webrange/xwayland-satellite`,
+			`chmod +x /etc/webrange/xwayland-satellite`,
+			`XDG_RUNTIME_DIR=${GUI_ENV.XDG_RUNTIME_DIR} PATH=/usr/local/bin:$PATH setsid /opt/webrange/wlandr --link vsock:2:${GUI_PORT} --link-on-demand ` +
+				`--display ${GUI_ENV.WAYLAND_DISPLAY} --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >/var/log/wland.log 2>&1 &`,
+		].join("\n"));
+		if (r.exitCode) console.warn(`[${this.name}] GUI setup exited ${r.exitCode}:`, r.stderr);
+	}
+
+	/** SYSTEM_PACKAGES: fetched and linked like the range's own, quietly. */
+	async installSystem() {
+		const store = this.range.store;
+		try {
+			const roots = await Promise.all(SYSTEM_PACKAGES.map((p) => store.resolve(p)));
+			await store.install(roots, () => {});
+			for (const b of this.range.boxes.values()) b.vm?.refreshStore();
+			await this.sh(`sleep 1.1; ${roots.map(linkCmd).join("; ")}; true`);
+		} catch (e) {
+			console.warn(`[${this.name}] system packages:`, e.message);
+		}
 	}
 
 	/**
@@ -186,7 +259,7 @@ export class Box {
 		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
 		for (const [p] of roots) set(p, { state: "linking" });
 		// Programs go where every shell and exec() already look.
-		const links = roots.map(([, r]) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" /usr/local/bin/; done`).join("; ");
+		const links = roots.map(([, r]) => linkCmd(r)).join("; ");
 		const r = await this.sh(`sleep 1.1; mkdir -p /usr/local/bin; ${links}; true`);
 		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
 		this.range.onStoreChanged?.();
@@ -221,6 +294,7 @@ export class Box {
 	/** Stop the kernel and drop the worker. */
 	stop() {
 		this.state = "stopped";
+		this.gui.dispose();
 		this.vm?.terminate();
 		this.changed();
 	}

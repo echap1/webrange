@@ -16,6 +16,8 @@ export class RemoteVm {
 	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
 	 * @param {(msg: string) => void} [opts.log]
+	 * @param {(stream: {readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>, close(): void}) => void} [opts.onGui]
+	 *        the guest's wland relay connected: a byte stream for the page's compositor (gui.js)
 	 */
 	static async boot(opts) {
 		const vm = new RemoteVm(opts);
@@ -23,13 +25,15 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, distro, memoryMiB, mac, ports = [], tools, segment, log }) {
+	constructor({ name, distro, memoryMiB, mac, ports = [], tools, segment, log, onGui }) {
 		this.name = name;
 		this.worker = new Worker(WORKER_URL, { type: "module", name: `box:${name}` });
 		this.nextId = 1;
 		this.pending = new Map(); // id -> {resolve, reject}
 		this.ptys = new Map(); // id -> RemotePty
 		this.log = log ?? (() => {});
+		this.onGui = onGui ?? null;
+		this.guis = new Map(); // id -> ReadableStream controller
 		let resolveExit;
 		this.exited = new Promise((r) => (resolveExit = r));
 		this.booted = new Promise((resolve, reject) => {
@@ -44,6 +48,14 @@ export class RemoteVm {
 					case "spawned": return this.settle(m.id, m.error, m.pid);
 					case "pty-out": return this.ptys.get(m.id)?.push(new Uint8Array(m.data));
 					case "pty-end": return this.ptys.get(m.id)?.end(m.end);
+					case "gui-open": return this.openGui(m.id);
+					case "gui-data": return this.guis.get(m.id)?.enqueue(new Uint8Array(m.data));
+					case "gui-end": {
+						const c = this.guis.get(m.id);
+						this.guis.delete(m.id);
+						try { c?.close(); } catch {}
+						return;
+					}
 				}
 			};
 			this.worker.onerror = (e) => reject(new Error(e.message || `worker for ${name} failed`));
@@ -54,6 +66,28 @@ export class RemoteVm {
 			this.worker.postMessage({ t: "frame", nic, buf }, [buf]);
 		} }));
 		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment } });
+	}
+
+	/** The relay connected: hand the page's compositor a byte stream over the worker's vsock connection. */
+	openGui(id) {
+		if (!this.onGui) return void this.worker.postMessage({ t: "gui-close", id });
+		let ctl;
+		const readable = new ReadableStream({ start: (c) => (ctl = c) });
+		this.guis.set(id, ctl);
+		const close = () => {
+			if (!this.guis.delete(id)) return;
+			try { ctl.close(); } catch {}
+			this.worker.postMessage({ t: "gui-close", id });
+		};
+		const writable = new WritableStream({
+			write: (chunk) => {
+				const bytes = chunk.slice();
+				this.worker.postMessage({ t: "gui-send", id, data: bytes.buffer }, [bytes.buffer]);
+			},
+			close,
+			abort: close,
+		});
+		this.onGui({ readable, writable, close });
 	}
 
 	call(msg) {

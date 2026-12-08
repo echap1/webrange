@@ -19,8 +19,8 @@ export const $ = (sel, el = document) => el.querySelector(sel);
 
 export const mb = (n) => (n == null ? "?" : n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`);
 
-/** Drag `el` by `handle` (buttons inside the handle still click). */
-export function dragBy(handle, el) {
+/** Drag `el` by `handle` (buttons inside the handle still click); `onEnd` after each drag. */
+export function dragBy(handle, el, onEnd) {
 	handle.addEventListener("pointerdown", (e) => {
 		if (e.target.closest("button, input")) return;
 		const x0 = e.clientX - el.offsetLeft, y0 = e.clientY - el.offsetTop;
@@ -30,8 +30,18 @@ export function dragBy(handle, el) {
 		};
 		handle.setPointerCapture(e.pointerId);
 		handle.addEventListener("pointermove", move);
-		handle.addEventListener("pointerup", () => handle.removeEventListener("pointermove", move), { once: true });
+		handle.addEventListener("pointerup", () => {
+			handle.removeEventListener("pointermove", move);
+			onEnd?.();
+		}, { once: true });
 	});
+}
+
+let zTop = 10;
+
+/** Bring a desktop window (terminal or Settings) to the front: they share one stacking order. */
+export function raise(el) {
+	if (el.style.zIndex != zTop) el.style.zIndex = ++zTop;
 }
 
 /** el.replaceChildren(...kids), skipping null/false/undefined (for `cond && h(...)`). */
