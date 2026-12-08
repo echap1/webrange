@@ -14,7 +14,10 @@
 //               image?: "nginx:alpine",       // run a container image as the box (oci.js, box.js)
 //               env?: { KEY: "value" },        // for the image's command, terminals and init
 //               command?: ["arg", ...] | "sh -c string",   // instead of the image's CMD
-//               platform?: "amd64" }],        // which of its platforms (default: the box's arch, else emulated)
+//               platform?: "amd64",           // which of its platforms (default: the box's arch, else emulated)
+//               files?: [{ path: "/abs/path",  // written at boot, before init (box.js writeFiles)
+//                          content?: "text" | base64?: "bytes as base64",
+//                          mode?: "644", owner?: "user[:group]" }] }],
 //   }
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
@@ -178,9 +181,43 @@ export function rangeProblems(spec) {
 		if (b.memoryMiB != null && !(b.memoryMiB >= 64 && b.memoryMiB <= 4096)) out.push(`${b.name}: memory must be 64–4096 MiB`);
 		if (!normalizeArch(b.arch)) out.push(`${b.name}: arch ${JSON.stringify(b.arch)} is not arm64 or amd64`);
 		if (b.image != null && !/^[^\s]+$/.test(b.image)) out.push(`${b.name}: image ${JSON.stringify(b.image)} is not an image reference`);
+		const paths = new Set();
+		for (const f of b.files ?? []) {
+			const where = `${b.name}: file ${JSON.stringify(f.path ?? "")}`;
+			if (!FILE_PATH_RE.test(f.path ?? "")) out.push(`${where}: path must be absolute, like /etc/motd (no trailing /)`);
+			else if (paths.has(f.path)) out.push(`${where}: files lists it twice`);
+			paths.add(f.path);
+			if (f.content != null && f.base64 != null) out.push(`${where}: give content or base64, not both`);
+			if (f.base64 != null && !isBase64(f.base64)) out.push(`${where}: base64 is not valid base64`);
+			if (f.mode != null && !/^[0-7]{3,4}$/.test(String(f.mode))) out.push(`${where}: mode ${JSON.stringify(f.mode)} is not an octal mode like 644 or 0755`);
+			if (f.owner != null && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/.test(f.owner)) out.push(`${where}: owner ${JSON.stringify(f.owner)} is not user or user:group`);
+		}
 		for (const k of Object.keys(b.env ?? {})) if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) out.push(`${b.name}: env name ${JSON.stringify(k)} isn't a variable name`);
 	}
 	return out;
+}
+
+const FILE_PATH_RE = /^\/[^\0]*[^/\0]$/;
+const isBase64 = (s) => {
+	const t = String(s).replace(/\s+/g, "");
+	return t.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(t);
+};
+
+/** A `files:` entry's bytes: its base64 decoded, or its content as UTF-8. */
+export function fileBytes(f) {
+	if (f.base64 != null) return Uint8Array.from(atob(String(f.base64).replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+	return new TextEncoder().encode(f.content ?? "");
+}
+
+/** A `files:` entry's mode for chmod (default 644). */
+export const fileMode = (f) => String(f.mode ?? "644");
+
+/** Bytes as base64 (wrapped every `wrap` characters when given, as in the config). */
+export function bytesToBase64(bytes, wrap = 0) {
+	let s = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	const b = btoa(s);
+	return wrap ? b.replace(new RegExp(`.{1,${wrap}}`, "g"), "$&\n").trimEnd() : b;
 }
 
 export function validateRange(spec) {

@@ -1,7 +1,7 @@
 // Headless check that the Settings forms and the config file cover the
 // same settings: a config using every box key (image, command, env,
 // platform, arch alias, distro, memory outside the presets, router on and
-// off) shows in the Boxes form; form edits of each land in the YAML; the
+// off, files as text and base64 with mode and owner, uploads) shows in the Boxes form; form edits of each land in the YAML; the
 // Reference lists every key and its example boxes all parse. Nothing is
 // applied, so no image is pulled.
 //
@@ -57,6 +57,14 @@ boxes:
       - net: dmz
         ip: 10.0.1.1
   - name: solo
+    files:
+      - path: /etc/motd
+        content: |
+          hello
+      - path: /opt/blob.bin
+        base64: AAEC/w==
+        mode: "755"
+        owner: user:users
     memoryMiB: 700
     router: true
     nics:
@@ -98,6 +106,17 @@ await pick("solo");
 check("router: true on one card still shown, checked", await page.locator("dialog .nicfoot .check input").isChecked());
 check("memory outside the presets shown as itself", (await field("Memory").locator("select").inputValue()) === "700");
 check("image options hidden for a plain box", (await page.locator("dialog .imageopts").count()) === 0);
+const fileRow = (i) => field("Files").locator(".filerow").nth(i);
+check("files shown", (await field("Files").locator(".filerow").count()) === 2
+	&& (await fileRow(0).locator("input.path").inputValue()) === "/etc/motd"
+	&& (await fileRow(0).locator("textarea").inputValue()) === "hello\n"
+	&& (await fileRow(0).locator("select").inputValue()) === "text");
+check("binary file shown as base64 with mode and owner", (await fileRow(1).locator("select").inputValue()) === "base64"
+	&& (await fileRow(1).locator("textarea").inputValue()) === "AAEC/w=="
+	&& (await fileRow(1).locator("input.mode").inputValue()) === "755"
+	&& (await fileRow(1).locator("input.owner").inputValue()) === "user:users"
+	&& /4 bytes/.test(await fileRow(1).textContent()));
+check("binary file can't switch to text", await fileRow(1).locator("option[value=text]").isDisabled());
 
 // form -> YAML
 await page.locator("dialog .nicfoot .check input").click(); // it then goes: routing means nothing with one card
@@ -108,6 +127,37 @@ await field("Memory").locator("input").blur();
 check("custom memory", (await draftBox("solo")).memoryMiB === 900);
 await field("Memory").locator("select").selectOption("");
 check("default memory drops memoryMiB:", (await draftBox("solo")).memoryMiB == null);
+
+// files: edit text, switch forms, upload text and binary, remove
+await fileRow(0).locator("textarea").fill("welcome\nto solo\n");
+await fileRow(0).locator("textarea").blur();
+check("file text edited", (await draftBox("solo")).files[0].content === "welcome\nto solo\n");
+await fileRow(0).locator("select").selectOption("base64");
+check("text switched to base64", (await draftBox("solo")).files[0].base64 === btoa("welcome\nto solo\n") && (await draftBox("solo")).files[0].content == null);
+await fileRow(0).locator("select").selectOption("text");
+check("base64 switched back to text", (await draftBox("solo")).files[0].content === "welcome\nto solo\n" && (await draftBox("solo")).files[0].base64 == null);
+await fileRow(1).locator("input.mode").fill("");
+await fileRow(1).locator("input.mode").blur();
+await fileRow(1).locator("input.owner").fill("user");
+await fileRow(1).locator("input.owner").blur();
+check("mode cleared, owner edited", (await draftBox("solo")).files[1].mode == null && (await draftBox("solo")).files[1].owner === "user");
+await field("Files").locator("button:has-text('Add file')").click();
+check("file added", (await draftBox("solo")).files[2]?.path === "/root/file3");
+await fileRow(2).locator("input[type=file]").setInputFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("uploaded text\n") });
+await page.waitForTimeout(200);
+let up = (await draftBox("solo")).files[2];
+check("text upload becomes content, path from its name", up.content === "uploaded text\n" && up.base64 == null && up.path === "/root/notes.txt", JSON.stringify(up));
+await fileRow(2).locator("input.path").fill("/usr/local/bin/tool");
+await fileRow(2).locator("input.path").blur();
+const bin = Buffer.alloc(300, 0); bin.write("\x7fELF", 0, "latin1"); bin[299] = 0xff;
+await fileRow(2).locator("input[type=file]").setInputFiles({ name: "tool", mimeType: "application/octet-stream", buffer: bin });
+await page.waitForTimeout(200);
+up = (await draftBox("solo")).files[2];
+check("binary upload becomes base64, path kept", up.content == null && up.base64?.replace(/\s/g, "") === bin.toString("base64") && up.path === "/usr/local/bin/tool", JSON.stringify(up).slice(0, 120));
+await fileRow(1).locator("button.x").click();
+check("file removed", JSON.stringify((await draftBox("solo")).files.map((f) => f.path)) === JSON.stringify(["/etc/motd", "/usr/local/bin/tool"]));
+await field("Files").scrollIntoViewIfNeeded();
+await field("Files").screenshot({ path: `${shots}settings-files.png` });
 
 await pick("gw");
 await page.locator("dialog .nicfoot .check input").check();
@@ -151,6 +201,7 @@ const parsed = await page.evaluate(async (t) => {
 check("the YAML parses with no problems", parsed.ok && !parsed.problems.length, parsed.problems.join("; "));
 check("the YAML is exactly the form's draft", parsed.same);
 check("comment kept", out.includes("# a comment that must survive form edits"));
+check("YAML has the edited files", /path: \/etc\/motd\n\s+content: \|\n\s+welcome\n\s+to solo\n/.test(out) && /path: \/usr\/local\/bin\/tool\n\s+base64: \|-?\n\s+f0VMRg/.test(out) && !/blob\.bin/.test(out));
 check("YAML has the edited keys", /command:\n\s+- nginx\n\s+- -g\n\s+- daemon off;/.test(out) && /MY_VAR: "?hello world"?/.test(out) && /platform: linux\/arm\/v7/.test(out) && !/arch:/.test(out));
 
 // Reference: every key, and its example boxes parse

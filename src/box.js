@@ -5,7 +5,7 @@
 import { RemoteVm } from "./remote-vm.js";
 import { ARCHES, normalizeArch } from "./arch.js";
 import { OciFs } from "./oci-fs.js";
-import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fileMode, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
@@ -104,6 +104,9 @@ packages in Settings (or the range's YAML), and they appear on PATH
 EOF`,
 	"true",
 ].join("\n");
+
+/** Base64 characters per exec when writing a box's files (well under any argument limit). */
+const CHUNK = 48 * 1024;
 
 /** Where a container image box's root is, in its Alpine host (an overlay over /webrange/image). */
 const IMAGE_ROOT = "/webrange/c";
@@ -332,6 +335,8 @@ export class Box {
 		this.bootedAt = Date.now();
 		this.setState("installing");
 		await Promise.all([gui && this.installSystem(), this.installPackages([...this.packages.keys()])]);
+		// The range's files: after packages (a file wins over a package's link), before the image's command and init.
+		await this.writeFiles();
 		if (this.spec.image) await this.startImage();
 		this.setState("running");
 		if (this.spec.init) {
@@ -424,6 +429,54 @@ export class Box {
 		].join("\n"));
 		if (r.exitCode) throw new Error(`setting up qemu-${qarch}: ${r.stderr.trim() || `exit ${r.exitCode}`}`);
 	}
+
+	/**
+	 * The box's `files:` (range.js fileBytes): each written whole, in the
+	 * box's root (the image's, for image boxes), with parent directories
+	 * made, then its mode and owner set. The bytes go over base64 in
+	 * chunks, small enough for any exec. Owner names are looked up in the
+	 * root's own passwd and group files (an image's users, not the host's).
+	 */
+	async writeFiles() {
+		const R = this.root, tmp = "/tmp/.webrange-file.b64";
+		for (const f of this.spec.files ?? []) {
+			const b64 = bytesToBase64(fileBytes(f));
+			const chunks = [];
+			for (let i = 0; i < b64.length; i += CHUNK) chunks.push(`printf '%s' ${shq(b64.slice(i, i + CHUNK))} >> ${tmp}`);
+			const write = [
+				"set -e",
+				// The parent directory, with symlinks resolved inside the root (an image's /var/run -> /run is its own /run).
+				`R=${shq(R)} rest=${shq(f.path.replace(/^\/+/, ""))} cur= n=0`,
+				"while [ -n \"$rest\" ]; do",
+				"  c=${rest%%/*}; case $rest in */*) rest=${rest#*/};; *) rest=;; esac",
+				"  [ -n \"$rest\" ] || { name=$c; break; }",
+				"  case $c in ''|.) continue;; ..) cur=${cur%/*}; continue;; esac",
+				"  if [ -L \"$R$cur/$c\" ]; then",
+				"    n=$((n+1)); [ $n -lt 40 ] || { echo 'too many symlinks' >&2; exit 1; }",
+				"    t=$(readlink \"$R$cur/$c\"); case $t in /*) cur=;; esac; rest=$t/$rest",
+				"  else cur=$cur/$c; mkdir -p \"$R$cur\"; fi",
+				"done",
+				// The file itself is replaced, never written through (a symlink there is removed).
+				`p=$R$cur/$name; rm -f "$p"`,
+				`base64 -d ${tmp} > "$p"`,
+				`rm -f ${tmp}`,
+				`chmod ${fileMode(f)} "$p"`,
+			];
+			if (f.owner) write.push(
+				`o=${shq(f.owner)}; u=\${o%%:*}; g=; case $o in *:*) g=\${o#*:};; esac`,
+				`uid=$(awk -F: -v n="$u" '$1==n{print $3; exit}' $R/etc/passwd 2>/dev/null); pg=$(awk -F: -v n="$u" '$1==n{print $4; exit}' $R/etc/passwd 2>/dev/null)`,
+				`[ -n "$uid" ] || case $u in *[!0-9]*) echo "no user $u" >&2; exit 1;; *) uid=$u;; esac`,
+				`if [ -n "$g" ]; then gid=$(awk -F: -v n="$g" '$1==n{print $3; exit}' $R/etc/group 2>/dev/null); [ -n "$gid" ] || case $g in *[!0-9]*) echo "no group $g" >&2; exit 1;; *) gid=$g;; esac; else gid=\${pg:-$uid}; fi`,
+				`chown "$uid:$gid" "$p"`,
+			);
+			// Small files go in one exec; big ones send their chunks first.
+			let r = await this.sh([`: > ${tmp}`, ...(chunks.length <= 1 ? chunks : [])].join("\n"));
+			if (chunks.length > 1) for (const c of chunks) if (!r.exitCode) r = await this.sh(c);
+			if (!r.exitCode) r = await this.sh(write.join("\n"));
+			if (r.exitCode) console.warn(`[${this.name}] writing ${f.path} exited ${r.exitCode}:`, r.stderr);
+		}
+	}
+
 
 	/**
 	 * The image's own command (ENTRYPOINT + CMD), detached, as its user, in
