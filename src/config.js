@@ -4,6 +4,9 @@
 //
 //   #c=<base64url(deflate-raw(YAML text))>
 //
+// or, when binary files make it shorter, #z= with their bytes carried raw
+// (encodeConfig).
+//
 // Links from before the YAML config (#r=, JSON) still open: they become a
 // YAML file without comments.
 //
@@ -416,17 +419,142 @@ const b64url = {
 };
 const pipe = async (bytes, stream) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
 
-/** "c=<…>" for a config text, to put after the # of the range link. */
+/**
+ * The link for a config text, to put after the # of the range link: the
+ * shorter of
+ *
+ *   c=<base64url(deflate-raw(YAML))>
+ *   z=<base64url(deflate-raw(container))>
+ *
+ * where the container carries binary files' bytes raw instead of as
+ * base64 in the YAML (base64 hides byte patterns from deflate: a typical
+ * binary compresses about a quarter smaller raw). Either way the link
+ * opens to exactly this text: a base64 block is taken out only when it can
+ * be written back character for character (linkBlob).
+ *
+ * Container: version byte 1, then varint-length-prefixed parts: the YAML
+ * (UTF-8) with each taken-out block replaced by U+E000, a JSON array of
+ * how to write each block back, then each block's bytes.
+ */
 export async function encodeConfig(text) {
-	return "c=" + b64url.enc(await pipe(new TextEncoder().encode(text), new CompressionStream("deflate-raw")));
+	const plain = "c=" + b64url.enc(await pipe(new TextEncoder().encode(text), new CompressionStream("deflate-raw")));
+	const blobs = linkBlobs(text);
+	if (!blobs.length) return plain;
+	let rest = "", at = 0;
+	for (const b of blobs) (rest += text.slice(at, b.from) + BLOB), (at = b.to);
+	rest += text.slice(at);
+	const parts = [new TextEncoder().encode(rest), new TextEncoder().encode(JSON.stringify(blobs.map((b) => b.how))), ...blobs.map((b) => b.bytes)];
+	const packed = "z=" + b64url.enc(await pipe(container(parts), new CompressionStream("deflate-raw")));
+	return packed.length < plain.length ? packed : plain;
 }
 
-/** The config text in a link fragment (YAML #c=, or an older JSON #r= link converted), or null if it has none. */
+/** The config text in a link fragment (#z=, #c=, or an older JSON #r= link converted), or null if it has none. */
 export async function decodeConfig(fragment) {
+	const z = /(?:^#?|&)z=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
+	if (z) {
+		const [rest, how, ...bytes] = uncontainer(await pipe(b64url.dec(z[1]), new DecompressionStream("deflate-raw")));
+		const hows = JSON.parse(new TextDecoder().decode(how));
+		let i = 0;
+		return new TextDecoder().decode(rest).replace(new RegExp(BLOB, "g"), () => writeBlob(bytes[i], hows[i++]));
+	}
 	const m = /(?:^#?|&)c=([A-Za-z0-9_-]+)/.exec(fragment ?? "");
 	if (m) return new TextDecoder().decode(await pipe(b64url.dec(m[1]), new DecompressionStream("deflate-raw")));
 	const spec = await decodeRange(fragment);
 	return spec ? configFromSpec(spec) : null;
+}
+
+/** Stands for a taken-out base64 block in a z= link's YAML (a private-use character). */
+const BLOB = "\uE000";
+
+/**
+ * The files' base64 values in `text` that can be carried as raw bytes:
+ * [{ from, to, bytes, how }] in text order, where writeBlob(bytes, how) is
+ * exactly text.slice(from, to). None when the text already has BLOB in it.
+ */
+function linkBlobs(text) {
+	if (text.includes(BLOB)) return [];
+	const doc = parseDocument(text);
+	if (doc.errors.length) return [];
+	const out = [];
+	const boxes = doc.get("boxes", true);
+	for (const box of isSeq(boxes) ? boxes.items : []) {
+		const files = isMap(box) ? box.get("files", true) : null;
+		for (const f of isSeq(files) ? files.items : []) {
+			const node = isMap(f) ? f.get("base64", true) : null;
+			if (!isScalar(node) || typeof node.value !== "string" || !node.range) continue;
+			const [from, to] = node.range;
+			const src = text.slice(from, to);
+			let bytes;
+			try {
+				bytes = Uint8Array.from(atob(node.value.replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+			} catch {
+				continue;
+			}
+			const how = blobHow(src);
+			if (how && writeBlob(bytes, how) === src) out.push({ from, to, bytes, how });
+		}
+	}
+	return out.sort((a, b) => a.from - b.from);
+}
+
+/**
+ * How a base64 value is laid out in the YAML: one plain line ([0]), or a
+ * block scalar ([header, indent, width, nl]: its "|" or "|-" line, the
+ * lines' indent and length, and whether a newline ends it).
+ */
+function blobHow(src) {
+	if (!src.includes("\n")) return /^[A-Za-z0-9+/=]+$/.test(src) ? [0] : null;
+	// A block scalar's range takes in the newline after it, except at the end of the file.
+	const nl = src.endsWith("\n") ? 1 : 0;
+	const [header, ...lines] = src.slice(0, src.length - nl).split("\n");
+	if (!/^\|[-+]?$/.test(header) || !lines.length) return null;
+	const indent = /^ */.exec(lines[0])[0].length;
+	return [header, indent, lines[0].length - indent, nl];
+}
+
+function writeBlob(bytes, how) {
+	let s = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	const b64 = btoa(s);
+	if (how[0] === 0) return b64;
+	const [header, indent, width, nl] = how;
+	const pad = " ".repeat(indent);
+	const lines = [];
+	for (let i = 0; i < b64.length; i += width) lines.push(pad + b64.slice(i, i + width));
+	return [header, ...lines].join("\n") + (nl ? "\n" : "");
+}
+
+/** Parts as one byte string: a version byte (1), then each part with a varint length before it. */
+function container(parts) {
+	const chunks = [Uint8Array.of(1)];
+	for (const p of parts) {
+		const len = [];
+		let n = p.length;
+		for (; n >= 128; n = Math.floor(n / 128)) len.push((n & 127) | 128);
+		len.push(n);
+		chunks.push(Uint8Array.from(len), p);
+	}
+	const buf = new Uint8Array(chunks.reduce((a, c) => a + c.length, 0));
+	let o = 0;
+	for (const c of chunks) (buf.set(c, o), (o += c.length));
+	return buf;
+}
+
+function uncontainer(buf) {
+	if (buf[0] !== 1) throw new Error("unknown range link format");
+	const parts = [];
+	for (let o = 1; o < buf.length; ) {
+		let n = 0, shift = 1;
+		for (;;) {
+			const b = buf[o++];
+			n += (b & 127) * shift;
+			if (b < 128) break;
+			shift *= 128;
+		}
+		parts.push(buf.subarray(o, o + n));
+		o += n;
+	}
+	return parts;
 }
 
 // --- Helpers -------------------------------------------------------------
