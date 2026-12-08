@@ -1,6 +1,7 @@
 // WebRange: boot every box of a range spec as an unkernel guest in this page,
 // join them with virtual switches, and give each a labelled terminal window.
-import { createKernel, checkSupport } from "../vendor/unkernel/web.mjs";
+import { checkSupport } from "../vendor/unkernel/web.mjs";
+import { RemoteVm } from "./remote-vm.js";
 import { Terminal } from "../vendor/xterm/xterm.mjs";
 import { FitAddon } from "../vendor/xterm/addon-fit.mjs";
 import { VirtualSwitch, macStr } from "./switch.js";
@@ -36,9 +37,12 @@ class Box {
 		}
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`${this.name}: unknown distro ${this.spec.distro}`);
-		this.vm = await createKernel({
+		// Each box's kernel runs in its own Web Worker (box-worker.js).
+		this.vm = await RemoteVm.boot({
+			name: this.name,
 			distro,
-			net,
+			mac: net ? boxMac(this.index, 0) : undefined,
+			port: net,
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			log: (m) => console.debug(`[${this.name}]`, m),
 		});
