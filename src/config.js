@@ -30,12 +30,13 @@ networks:
 boxes:
   - name: attacker
     distro: alpine
+    arch: arm64         # or amd64: an x86-64 PC under QEMU (slower to boot and run)
     color: "#d9480f"    # quote colours: a bare # starts a comment
     # Network interfaces (eth0, eth1, ...): up to 4, one per network.
     nics:
       - net: lan
         ip: 10.10.0.10
-    # Nix packages (aarch64-linux): name, name@version or /nix/store/<hash>-name
+    # Nix packages, built for the box's arch: name, name@version or /nix/store/<hash>-name
     packages:
       - nmap
       - tcpdump
@@ -78,7 +79,7 @@ export const SCHEMA = {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
 			image: { ...str, doc: "A container image to run as the box, e.g. nginx:alpine or ghcr.io/owner/name:tag (Docker Hub by default). Its command runs as the box's service; terminals open in it." },
-			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64"], doc: "The box's machine: arm64 (default, fast) or amd64." },
+			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64", "x86"], doc: "CPU: arm64 (default: unkernel, boots in seconds) or amd64 (x86-64 under QEMU: slower, runs x86 binaries)." },
 			env: { type: "map", any: true, doc: "Environment for an image box's command, terminals and init (like docker run -e), e.g. MARIADB_ROOT_PASSWORD: secret." },
 			command: { type: "args", doc: "An image box's command instead of the image's CMD (its ENTRYPOINT stays): a list of arguments, or a string run with sh -c." },
 			platform: { ...str, pattern: /^(linux\/)?[a-z0-9]+(\/v[0-9]+)?$/, hint: "a platform like amd64, arm64 or linux/arm/v7", doc: "Which image of a multi-platform image to run (default: the box's arch; others run emulated through qemu-user)." },

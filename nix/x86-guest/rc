@@ -1,0 +1,53 @@
+#!/bin/sh
+# x86 box boot (busybox init's sysinit): pseudo-filesystems, the drivers
+# the machine needs (src/qemu-worker.js describes it), the Nix store
+# share, then eth0 by DHCP from the switch, as unkernel's arm64 boxes do.
+mount -t proc proc /proc
+# webrange.debug on the command line (the page's debug mode): trace to the console.
+case " $(cat /proc/cmdline) " in *" webrange.debug "*) exec >/dev/console 2>&1; set -x ;; esac
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /run /tmp /var/log /nix
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=755 tmpfs /run
+chmod 1777 /tmp
+ln -sf /proc/self/fd /dev/fd
+ln -sf /proc/mounts /etc/mtab
+case " $(cat /proc/cmdline) " in *" webrange.debug "*) ;; *) dmesg -n 1 ;; esac
+
+for m in virtio_pci virtio_net virtio_console virtio-rng 9pnet_virtio 9p af_packet tun; do
+	modprobe -q "$m" || echo "webrange: no module $m" >&2
+done
+
+# Name and the page's options, from the kernel command line.
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	webrange.hostname=*) h="${arg#*=}"; hostname "$h"; echo "$h" > /etc/hostname ;;
+	esac
+done
+ip link set lo up
+
+# The shared store: the page's in-memory store, read-only over 9p. The
+# mount point must be /nix, the path the page keeps it under, because the
+# share resolves symlinks to absolute paths on the page's side.
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro nix /nix 2>/dev/null ||
+	echo "webrange: no store share" >&2
+
+# A root file system the page gave this box (a Docker image, say), if any.
+if cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\0' '\n' | grep -qx image; then
+	mkdir -p /webrange/image
+	mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro image /webrange/image
+fi
+
+chown -R user:user /home/user 2>/dev/null
+mkdir -p /usr/local/bin
+
+# eth0 by DHCP in the background; /usr/lib/kw/net wait waits for the lease.
+if [ -e /sys/class/net/eth0 ]; then
+	ip link set eth0 up
+	( udhcpc -i eth0 -q -t 20 -T 1 -A 1 -s /usr/share/udhcpc/default.script >/var/log/udhcpc.log 2>&1; echo $? > /run/webrange-dhcp ) &
+else
+	echo 1 > /run/webrange-dhcp
+fi
+exit 0

@@ -92,3 +92,52 @@ export function segmentTcp(frame, mtu = 1500) {
 	}
 	return out;
 }
+
+/**
+ * `frame` with a TCP or UDP checksum the sender left partial (checksum
+ * offload: the field holds only the pseudo-header sum) finished in place,
+ * as tapvsock's finish_partial does for eth1+. kwnet senders leave them,
+ * and a card that doesn't offload checksums (QEMU's virtio-net on a socket
+ * netdev, amd64 boxes) would drop them. Valid checksums, and ones that are
+ * neither valid nor partial, are left alone.
+ * @param {Uint8Array} f
+ * @returns {Uint8Array} the same frame
+ */
+export function finishPartial(f) {
+	if (f.length < ETH + 20) return f;
+	const type = (f[12] << 8) | f[13];
+	let l4, l4len, proto, ps;
+	if (type === 0x0800) {
+		const ihl = (f[ETH] & 15) * 4;
+		const tot = (f[ETH + 2] << 8) | f[ETH + 3];
+		if (ihl < 20 || tot < ihl || ETH + tot > f.length) return f;
+		if ((f[ETH + 6] & 0x3f) || f[ETH + 7]) return f; // a fragment
+		proto = f[ETH + 9];
+		l4 = ETH + ihl;
+		l4len = tot - ihl;
+		ps = sum16(f, ETH + 12, 8);
+	} else if (type === 0x86dd) {
+		const plen = (f[ETH + 4] << 8) | f[ETH + 5];
+		if (ETH + 40 + plen > f.length) return f;
+		proto = f[ETH + 6];
+		l4 = ETH + 40;
+		l4len = plen;
+		ps = sum16(f, ETH + 8, 32);
+	} else return f;
+	let off;
+	if (proto === 6 && l4len >= 20) off = 16;
+	else if (proto === 17 && l4len >= 8) off = 6;
+	else return f;
+	const c = l4 + off;
+	if (proto === 17 && !f[c] && !f[c + 1]) return f; // UDP without a checksum
+	ps += proto + l4len;
+	if (fold(sum16(f, l4, l4len, ps)) === 0xffff) return f; // already valid
+	const field = (f[c] << 8) | f[c + 1], partial = fold(ps);
+	if (field !== partial && !(field === 0 && partial === 0xffff) && !(field === 0xffff && partial === 0)) return f;
+	f[c] = f[c + 1] = 0;
+	let full = ~fold(sum16(f, l4, l4len, ps)) & 0xffff;
+	if (proto === 17 && !full) full = 0xffff;
+	f[c] = full >> 8;
+	f[c + 1] = full & 255;
+	return f;
+}

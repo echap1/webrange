@@ -4,7 +4,7 @@
 // (nixmultiverse.com, CORS open), read through Trynix's own multiverse.js
 // (vendor/trynix): names.json (every attribute nixpkgs ever had, with how
 // many versions it shipped) for the search, and the per-prefix shards for
-// one attribute's versions with their aarch64-linux store paths and
+// one attribute's versions with their store paths for the box's system and
 // closure sizes. Nothing is bundled and nothing is built: the browser
 // fetches names.json on the first search and keeps it for the page's life.
 //
@@ -24,7 +24,9 @@
 // so the query and open results survive adding a package.
 
 import { h, fill, mb } from "./dom.js";
-import { bootable, searchAttrs, versionRowsOf, versionsOf, attrNames, multiverseUrl } from "../../vendor/trynix/multiverse.js";
+import { bootable, searchAttrs, attrNames, multiverseUrl } from "../../vendor/trynix/multiverse.js";
+import { versionRowsFor, versionsFor } from "../nix-store.js";
+import { ARCHES, normalizeArch } from "../arch.js";
 
 const DEBOUNCE_MS = 120;
 const LIMIT = 12;
@@ -67,6 +69,11 @@ export class PackageSearch {
 			this.close();
 		}
 		return this.el;
+	}
+
+	/** The Nix system of the box being edited (arch.js): its packages are built for it. */
+	get system() {
+		return ARCHES[normalizeArch(this.box?.arch) ?? "arm64"].nixSystem;
 	}
 
 	has(spec) {
@@ -117,7 +124,7 @@ export class PackageSearch {
 		this.loading = true;
 		this.draw();
 
-		const pins = (this.pinsNow = await this.pins());
+		const pins = (this.pinsNow = await this.pins(this.system));
 		const ql = q.toLowerCase();
 		const rank = (n) => (n === ql ? 0 : n.startsWith(ql) ? 1 : 2);
 		const pinned = Object.keys(pins).filter((n) => n.toLowerCase().includes(ql))
@@ -171,7 +178,7 @@ export class PackageSearch {
 		this.expanded = { attr, versions: null };
 		this.draw();
 		try {
-			const versions = await versionRowsOf(attr);
+			const versions = await versionRowsFor(attr, this.system);
 			if (this.expanded?.attr === attr) this.expanded.versions = versions;
 		} catch (err) {
 			if (this.expanded?.attr === attr) this.expanded.error = err;
@@ -220,7 +227,7 @@ export class PackageSearch {
 		const head = h("div", { className: "vhead" },
 			h("button", { onmousedown: (e) => e.preventDefault(), onclick: () => this.collapse() }, "‹ Back"),
 			h("a", { href: multiverseUrl({ attr }), target: "_blank", rel: "noopener", className: "name" }, attr),
-			versions && h("span", { className: "muted" }, summary(versions)));
+			versions && h("span", { className: "muted" }, summary(versions, this.system)));
 		if (error) return [head, h("p", { className: "muted warn" }, `The package index could not be read (${error.message}).`)];
 		if (!versions) return [head, h("p", { className: "muted" }, `Loading ${attr}…`)];
 		const latest = versions.find(bootable);
@@ -231,22 +238,22 @@ export class PackageSearch {
 		return [head,
 			h("div", { className: "pills" },
 				pill(attr, this.pinsNow?.[attr] ? "pinned" : "newest", this.pinsNow?.[attr] ? storeName(this.pinsNow[attr]) : latest ? latest.version : "–",
-					!!latest || !!this.pinsNow?.[attr], "No version: whichever this site pins, else the newest aarch64-linux build"),
+					!!latest || !!this.pinsNow?.[attr], `No version: whichever this site pins, else the newest ${this.system} build`),
 				versions.map((v) => bootable(v)
 					? pill(`${attr}@${v.version}`, v.version, v.closureSize ? mb(v.closureSize) : "pick", true, v.storePath)
-					: pill(`${attr}@${v.version}`, v.version, "no build", false, "nixpkgs shipped this version but Hydra never built it for aarch64-linux (unfree, broken, or outside the jobset)"))),
-			versions.some((v) => !bootable(v)) && h("p", { className: "muted" }, "Struck-out versions have no aarch64-linux build on cache.nixos.org, so a box can't fetch them."),
+					: pill(`${attr}@${v.version}`, v.version, "no build", false, `nixpkgs shipped this version but Hydra never built it for ${this.system} (unfree, broken, or outside the jobset)`))),
+			versions.some((v) => !bootable(v)) && h("p", { className: "muted" }, `Struck-out versions have no ${this.system} build on cache.nixos.org, so this box can't fetch them.`),
 		];
 	}
 
-	/** Whether a package spec can be fetched for aarch64: null = fine/unknown, else why not. */
-	static async problem(spec, pins) {
+	/** Whether a package spec can be fetched for `system`: null = fine/unknown, else why not. */
+	static async problem(spec, pins, system = "aarch64-linux") {
 		if (spec.startsWith("/nix/store/") || pins[spec]) return null;
 		const [attr, version] = spec.split("@");
 		try {
-			const vs = (await versionsOf(attr)).filter(bootable);
-			if (!vs.length) return `${attr}: no aarch64-linux build in the package index`;
-			if (version && !vs.some((v) => v.version === version)) return `${attr} ${version}: no aarch64-linux build`;
+			const vs = await versionsFor(attr, system);
+			if (!vs.length) return `${attr}: no ${system} build in the package index`;
+			if (version && !vs.some((v) => v.version === version)) return `${attr} ${version}: no ${system} build`;
 			return null;
 		} catch {
 			return null; // index unreachable: don't guess
@@ -254,9 +261,9 @@ export class PackageSearch {
 	}
 }
 
-function summary(versions) {
+function summary(versions, system) {
 	const dead = versions.filter((v) => !bootable(v)).length;
-	return `${versions.length} versions${dead ? ` · ${dead} with no aarch64-linux build` : ""}`;
+	return `${versions.length} versions${dead ? ` · ${dead} with no ${system} build` : ""}`;
 }
 
 const storeName = (p) => p.replace(/^\/nix\/store\/[0-9a-z]{32}-/, "");

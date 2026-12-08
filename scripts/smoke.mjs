@@ -194,7 +194,7 @@ await page.waitForTimeout(500);
 check("comment-only edit enables Apply", !(await page.locator("dialog footer .primary").isDisabled()));
 await page.click("dialog nav [data-section=boxes]");
 await page.click("dialog .list button:has-text('target')");
-await page.selectOption("dialog .form select >> nth=1", "512");
+await page.selectOption("dialog .form label:has-text('Memory') select", "512");
 await page.click("dialog nav [data-section=config]");
 yaml = await editorText();
 check("form edit lands in the YAML beside the comment", /name: target[\s\S]*memoryMiB: 512/.test(yaml) && yaml.includes("# smoke-note"));
