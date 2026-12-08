@@ -54,8 +54,25 @@ await page.click("#settings");
 await page.waitForSelector(input);
 const before = await chips();
 
-await page.fill(input, "wiresh");
+// Clicks near the chips or on a result must not press a chip's ×
+// (a <label> around the field used to forward them to the first one).
+const colour = await page.$eval("dialog .form", (f) => f.style.getPropertyValue("--vm"));
+await page.click("dialog .pkgfield .chips", { position: { x: 300, y: 10 } });
+await page.click("dialog .field:has(.pkgfield) > small");
+await page.click("dialog .field:has(.swatches) > span");
+check("clicking near the chips removes nothing", (await chips()).join() === before.join(), (await chips()).join());
+check("clicking the Colour heading changes nothing", (await page.$eval("dialog .form", (f) => f.style.getPropertyValue("--vm"))) === colour);
+await page.fill(input, "nma");
 await page.waitForSelector("dialog .pkgrow");
+await page.fill(input, "tshark");
+await page.waitForFunction(() => document.querySelector("dialog .pkgrow .name")?.textContent === "tshark");
+await page.click("dialog .pkgrow .name");
+check("clicking a result adds it and keeps the rest", (await chips()).join() === [...before, "tshark"].join(), (await chips()).join());
+await page.click("dialog .chip:has-text('tshark') button");
+check("× removes only its own chip", (await chips()).join() === before.join(), (await chips()).join());
+
+await page.fill(input, "wiresh");
+await page.waitForFunction(() => document.querySelectorAll("dialog .pkgrow").length === 3);
 check("search as you type", (await rows()).join() === "wireshark,wireshark-cli,wireshark-qt", (await rows()).join());
 
 await page.fill(input, "py");
