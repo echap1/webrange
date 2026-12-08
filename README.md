@@ -340,6 +340,11 @@ terminal: it opens as a window on the page, framed in the box's colour.
 - Every login shell has the display variables set
   (`/etc/profile.d/webrange-gui.sh`), and every box has DejaVu fonts. A
   shell from `exec()` doesn't read `/etc/profile`: source that file first.
+- A box's terminals log in as its user (`user`, uid 1000), who owns the
+  display session. **Live capture in Wireshark needs root**: run
+  `sudo -i` first, then `wireshark` (a root login shell has the display
+  too; plain `sudo wireshark` drops the display variables). Opening a
+  capture file works as `user`.
 - An idle box pays nothing: the display relay only connects when the first
   app does.
 - **Vulkan**: where the browser has WebGPU (a real GPU, or a software

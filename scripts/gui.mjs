@@ -160,12 +160,15 @@ check("Wireshark exited", (await run("analyst", "sleep 1; pgrep -x wireshark || 
 
 // X11: xterm through xwayland-satellite (started by the relay on the first X client).
 const t2 = Date.now();
-await run("target", ". /etc/profile.d/webrange-gui.sh; setsid xterm -geometry 80x20 </dev/null >/tmp/xterm.log 2>&1 & sleep 0.2");
+// As the box's own user (uid 1000), whom its terminals log in as: the session must be theirs.
+const asUser = await run("target", "su -s /bin/sh user -c 'id -un; ls /run/wland/wayland-0 && cat /etc/webrange/fonts.conf >/dev/null && echo readable'; sudo -i sh -c 'id -un; echo $WAYLAND_DISPLAY' </dev/null");
+check("the box's user can reach the session, and sudo -i gets it as root", /^user\n\/run\/wland\/wayland-0\nreadable\nroot\nwayland-0$/.test(asUser.out), asUser.out.replace(/\n/g, " | "));
+await run("target", "su -s /bin/sh user -c '. /etc/profile.d/webrange-gui.sh; cd; setsid xterm -geometry 80x20 </dev/null >/tmp/xterm.log 2>&1 &'; sleep 0.2");
 const xwin = page.locator(".win.gui[data-box=target]").first();
 const xup = await xwin.waitFor({ timeout: 5 * 60_000 }).then(() => true, () => false);
 await page.waitForTimeout(3000);
 await shot("6-xterm");
-check(`X11 app (xterm) opened in ${((Date.now() - t2) / 1000).toFixed(1)} s`, xup, String(await xwin.locator(".title").textContent().catch(() => null)));
+check(`X11 app (xterm, as the box's user) opened in ${((Date.now() - t2) / 1000).toFixed(1)} s`, xup, String(await xwin.locator(".title").textContent().catch(() => null)));
 if (!xup) console.log((await run("target", "cat /tmp/xterm.log /var/log/wland.log")).out);
 else {
 	const xb = await xwin.boundingBox();
