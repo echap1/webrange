@@ -46,6 +46,8 @@ let
     export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
     mkdir -p $out
     zig cc -target x86_64-linux-musl -O2 -static -s -o $out/wragent ${./wragent.c}
+    # enter (nix/enter): runs things inside a container image box's root, as on arm64.
+    zig cc -target x86_64-linux-musl -O2 -static -s -o $out/enter ${../enter/enter.c}
   '';
 in
 pkgs.runCommand "webrange-x86-guest-${alpineVersion}" {
@@ -83,6 +85,7 @@ pkgs.runCommand "webrange-x86-guest-${alpineVersion}" {
   install -Dm755 ${./rc} root/usr/lib/webrange/rc
   install -Dm755 ${./agent} root/usr/lib/webrange/agent
   install -Dm755 ${wragent}/wragent root/usr/lib/webrange/wragent
+  install -Dm755 ${wragent}/enter root/opt/webrange/enter
   install -Dm755 ${./net} root/usr/lib/kw/net
   install -m644 ${./inittab} root/etc/inittab
   echo 'user:x:1000:1000::/home/user:/bin/sh' >> root/etc/passwd
