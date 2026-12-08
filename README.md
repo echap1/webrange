@@ -70,13 +70,19 @@ Safari 27+. The default range boots in a few seconds. Change it with
 - **Settings** is a normal window on the desktop, not a modal: drag it,
   resize it, maximize it, and keep using the terminals while it's open.
   It edits a draft of the range, in four sections:
-  - **Boxes**: add/remove, name, colour, architecture, image, network
-    cards and addresses, router on/off, memory, Nix packages (a search-as-you-type picker
-    with versions and closure sizes), startup script.
+  - **Boxes**: every box setting the config file has: add/remove, name,
+    colour, network cards and addresses, router on/off, container image
+    with its command, environment variables and platform, CPU
+    architecture, base system, memory (presets or any 64 to 4096 MiB),
+    Nix packages (a search-as-you-type picker with versions and closure
+    sizes), startup script.
   - **Networks**: add/remove, subnets.
   - **Config file**: the whole range as YAML in a CodeMirror editor,
     two-way synced with the form, comments kept, errors and typos marked
-    inline by line. Open or download a `.yaml`.
+    inline by line. Open or download a `.yaml`. **Reference** shows every
+    key with its meaning, plus ready-to-copy example boxes (container
+    image, image command, x86-64, GUI apps, router). The forms and the
+    file cover the same settings, so either can do anything.
   - **Storage**: where the Nix store and container images live, asking
     the browser to keep them, clearing them.
 
@@ -409,6 +415,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | Script | Checks | Notes |
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
+| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets and router overrides shows in the form; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
@@ -484,8 +491,8 @@ and the guest control channel to the console.
   box, framed in its colour, with terminal tabs: `+` opens a login shell
   on a new pty, `×` closes it; closing the window closes its terminals and
   the sidebar reopens it. **Settings** (a non-modal `<dialog>` on the desktop, dragged and stacked with the terminals) edits the range on a draft: boxes
-  (add/remove, name, colour, network, address, memory, Nix packages,
-  startup script), networks (add/remove, subnets), the **config file**
+  (every box key: name, colour, cards and routing, image with command,
+  env and platform, arch, distro, memory, Nix packages, startup script), networks (add/remove, subnets), the **config file**
   (the whole range as YAML in a CodeMirror editor, two-way synced with the
   form tabs, comments kept, errors and typos marked inline by line; open
   or download a `.yaml`) and storage (where the store lives, asking to

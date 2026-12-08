@@ -205,3 +205,38 @@ export const PALETTE = ["#d9480f", "#1971c2", "#2f9e44", "#9c36b5", "#e8590c", "
 export function boxMac(i, j = 0) {
 	return `52:54:00:57:${(j & 255).toString(16).padStart(2, "0")}:${((i + 1) & 255).toString(16).padStart(2, "0")}`;
 }
+
+/**
+ * A command's argument list as one line of text, quoted like a shell would
+ * need it (the Settings form shows an image box's `command` list this way).
+ */
+export function joinArgs(args) {
+	return args.map((a) => (a !== "" && /^[A-Za-z0-9_@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`)).join(" ");
+}
+
+/** The arguments in a line of text: split on spaces, with '…', "…" and \ quoting (joinArgs's inverse). */
+export function splitArgs(text) {
+	const out = [];
+	let cur = null, i = 0;
+	const s = String(text);
+	while (i < s.length) {
+		const c = s[i++];
+		if (/\s/.test(c)) {
+			if (cur != null) out.push(cur), (cur = null);
+		} else if (c === "'") {
+			const j = s.indexOf("'", i);
+			cur = (cur ?? "") + s.slice(i, j < 0 ? s.length : j);
+			i = j < 0 ? s.length : j + 1;
+		} else if (c === '"') {
+			cur ??= "";
+			while (i < s.length && s[i] !== '"') {
+				if (s[i] === "\\" && /["\\$`]/.test(s[i + 1] ?? "")) i++;
+				cur += s[i++];
+			}
+			i++;
+		} else if (c === "\\" && i < s.length) cur = (cur ?? "") + s[i++];
+		else cur = (cur ?? "") + c;
+	}
+	if (cur != null) out.push(cur);
+	return out;
+}

@@ -3,8 +3,10 @@
 // resized from its corner, maximized, stacked with them), not a modal: the
 // range stays visible and usable while it is open.
 //
-//   Boxes     add / remove boxes; per box: name, colour, network, address,
-//             CPU (arm64 or amd64), memory, Nix packages, startup script
+//   Boxes     add / remove boxes; per box every key the config has: name,
+//             colour, network cards and routing, container image (and its
+//             command, environment and platform), CPU (arm64 or amd64),
+//             base system, memory, Nix packages, startup script
 //   Networks  add / remove networks and set their subnets
 //   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store and container images live, keeping and clearing them
@@ -21,12 +23,15 @@
 
 import { dragBy, fill, h, mb, raise } from "./dom.js";
 import { PackageSearch } from "./package-search.js";
-import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet } from "../range.js";
-import { SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
+import { MAX_NICS, PALETTE, isRouter, joinArgs, nextFreeIp, parseSubnet, splitArgs } from "../range.js";
+import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
 import { ARCHES, normalizeArch } from "../arch.js";
 
-const MEMORY = [128, 256, 512, 1024, 2048];
+const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
+const DEFAULT_MEMORY = 256;
+/** Platforms an image box can ask for, for the platform field's suggestions. */
+const PLATFORMS = ["arm64", "amd64", "linux/arm/v7", "linux/arm/v6", "386", "ppc64le", "s390x", "riscv64"];
 const strip = (spec) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
 
 export class Settings {
@@ -334,33 +339,118 @@ export class Settings {
 				h("div", { className: "nicfoot" },
 					h("button", { disabled: !unused.length || nics.length >= MAX_NICS, onclick: addNic,
 						title: nics.length >= MAX_NICS ? `At most ${MAX_NICS} cards` : unused.length ? "" : "Already on every network" }, "+ Add network card"),
-					nics.length > 1 && h("label", { className: "check" },
-						h("input", { type: "checkbox", checked: isRouter(b), onchange: (e) => { b.router = e.target.checked ? undefined : false; rerender(); } }),
+					(nics.length > 1 || b.router != null) && h("label", { className: "check" },
+						// Only written to the config when it differs from the default (on with 2+ cards).
+						h("input", { type: "checkbox", checked: isRouter(b), onchange: (e) => {
+							b.router = e.target.checked === (nics.length > 1) ? undefined : e.target.checked;
+							rerender();
+						} }),
 						"Route between its networks"))),
 				h("small", {}, nics.length > 1
 					? "Other boxes reach these networks through routing boxes automatically."
 					: "One card per network. Add a second to make this box a router between networks.")),
 			field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
 				oninput: (e) => { b.image = e.target.value.trim() || undefined; }, onchange: rerender }),
-				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. arm64 images run natively; images with only amd64 (or platform: amd64 in the config) run through qemu-user."),
+				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. Images for the box's CPU run natively; others (see Platform) run through qemu-user."),
+			(b.image || b.command != null || b.env || b.platform) && this.imageOptions(b),
 			h("div", { className: "row" },
 				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value === "arm64" ? undefined : e.target.value; rerender(); } },
 					Object.entries(ARCHES).map(([a, info]) => h("option", { value: a, selected: (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
 					normalizeArch(b.arch) === "amd64"
 						? "An emulated x86-64 PC (QEMU): runs x86 programs and x86_64-linux Nix packages, but takes about a minute to boot and runs several times slower."
 						: "ARM64 Linux compiled to WebAssembly: boots in seconds. Choose x86-64 for programs only built for Intel/AMD."),
-				field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
-					MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`))))),
+				this.memoryField(b, field),
+				field("Base system", h("select", { onchange: (e) => { b.distro = e.target.value; rerender(); } },
+					[...new Set(["alpine", b.distro ?? "alpine"])].map((d) => h("option", { value: d, selected: (b.distro ?? "alpine") === d }, d === "alpine" ? "Alpine Linux" : d))),
+					b.image ? "The box's own system, under the image." : "Alpine is the only one for now.")),
 			field("Nix packages", h("div", { className: "pkgfield" },
 				h("div", { className: "chips" },
 					(b.packages ?? []).map((p) => this.chip(b, p)),
 					!(b.packages ?? []).length && h("span", { className: "muted" }, "No packages yet.")),
 				this.picker.setBox(b),
-			), `Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); this box fetches ${ARCHES[normalizeArch(b.arch) ?? "arm64"].nixSystem} builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs.`),
+			), h("span", {}, `Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); this box fetches ${ARCHES[normalizeArch(b.arch) ?? "arm64"].nixSystem} builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs. `,
+				normalizeArch(b.arch) === "amd64"
+					? "GUI apps need an ARM64 box: x86-64 boxes have no display yet."
+					: "GUI apps (e.g. wireshark) open as windows on the page, with Vulkan where the browser has WebGPU; X11 apps (e.g. xterm) also need xwayland-satellite. Wireshark needs 1536 MiB of memory.")),
 			field("Startup script", h("textarea", { rows: 4, spellcheck: false, value: b.init ?? "", oninput: (e) => { b.init = e.target.value || undefined; }, onchange: rerender }),
 				"Runs as root once the network is up, detached (services it starts keep running)."),
 			h("div", { className: "danger" },
 				h("button", { onclick: () => { this.draft.boxes.splice(this.boxIdx, 1); rerender(); } }, `Remove ${b.name || "box"}`)),
+		);
+	}
+
+	/** Memory: the usual sizes, or any 64–4096 MiB (a size the config sets that isn't in the list is offered as itself). */
+	memoryField(b, field) {
+		const cur = b.memoryMiB;
+		const sizes = [...new Set([...MEMORY, ...(cur != null ? [cur] : [])])].sort((x, y) => x - y);
+		const custom = this.customMemory === b || (cur != null && !MEMORY.includes(cur));
+		const select = h("select", { onchange: (e) => {
+			const v = e.target.value;
+			this.customMemory = v === "custom" ? b : null;
+			if (v === "") delete b.memoryMiB;
+			else if (v !== "custom") b.memoryMiB = Number(v);
+			this.render();
+		} },
+			h("option", { value: "", selected: cur == null && !custom }, `Default (${DEFAULT_MEMORY} MiB)`),
+			sizes.map((m) => h("option", { value: m, selected: cur === m && !(this.customMemory === b) }, `${m} MiB`)),
+			h("option", { value: "custom", selected: this.customMemory === b }, "Other…"));
+		const input = custom && h("input", { type: "number", min: 64, max: 4096, step: 1, value: cur ?? "", className: "mono", title: "MiB, 64 to 4096",
+			oninput: (e) => { const n = e.target.valueAsNumber; if (Number.isFinite(n)) b.memoryMiB = Math.round(n); else delete b.memoryMiB; },
+			onchange: () => this.render() });
+		// A <label> (only its first control gets forwarded clicks, and that's the select).
+		return h("label", { className: "field" }, h("span", {}, "Memory"), h("div", { className: "inline" }, select, input),
+			h("small", {}, "Guest RAM. GUI apps such as Wireshark need 1536 MiB."));
+	}
+
+	/** An image box's command, environment and platform (shown with an image, or when the config sets them). */
+	imageOptions(b) {
+		const rerender = () => this.render();
+		const isList = Array.isArray(b.command);
+		// The form picked with no command yet is remembered until one is typed.
+		const shell = b.command != null ? !isList : this.shellCommand === b;
+		const cmdText = b.command == null ? "" : isList ? joinArgs(b.command) : b.command;
+		const setCmd = (text, list) => {
+			if (!text.trim()) delete b.command;
+			else b.command = list ? splitArgs(text) : text;
+		};
+		const env = Object.entries(b.env ?? {});
+		const setEnv = (pairs) => {
+			if (pairs.length) b.env = Object.fromEntries(pairs);
+			else delete b.env;
+		};
+		const envRow = ([k, v], i) => h("div", { className: "envrow" },
+			h("input", { value: k, className: "mono", spellcheck: false, placeholder: "NAME", "aria-label": "Variable name",
+				onchange: (e) => { const p = Object.entries(b.env ?? {}); p[i][0] = e.target.value.trim(); setEnv(p); rerender(); } }),
+			h("span", { className: "eq" }, "="),
+			h("input", { value: v, className: "mono", spellcheck: false, placeholder: "value", "aria-label": `Value of ${k}`,
+				oninput: (e) => { b.env[k] = e.target.value; }, onchange: rerender }),
+			h("button", { className: "x", title: `Remove ${k}`, onclick: () => { setEnv(Object.entries(b.env).filter((_, j) => j !== i)); rerender(); } }, "×"));
+		const addEnv = () => {
+			let n = env.length + 1;
+			while (b.env?.[`VAR${n}`] != null) n++;
+			b.env = { ...(b.env ?? {}), [`VAR${n}`]: "" };
+			rerender();
+		};
+		return h("div", { className: "imageopts" },
+			h("div", { className: "field" }, h("span", {}, "Command"),
+				h("div", { className: "inline" },
+					h("select", { title: "How the command is written in the config", "aria-label": "Command form",
+						onchange: (e) => { this.shellCommand = e.target.value === "sh" ? b : null; setCmd(cmdText, e.target.value === "list"); rerender(); } },
+						h("option", { value: "list", selected: !shell }, "Arguments"),
+						h("option", { value: "sh", selected: shell }, "Shell (sh -c)")),
+					h("input", { value: cmdText, className: "mono", spellcheck: false, placeholder: "the image's own CMD",
+						onchange: (e) => { setCmd(e.target.value, !shell); rerender(); } })),
+				h("small", {}, "Replaces the image's CMD; its ENTRYPOINT stays (like docker run IMAGE COMMAND). Arguments are split like a shell would, with quotes; Shell runs the line with sh -c.")),
+			h("div", { className: "field" }, h("span", {}, "Environment"),
+				h("div", { className: "envs" }, env.map(envRow),
+					h("div", {}, h("button", { onclick: addEnv }, "+ Add variable"))),
+				h("small", {}, "For the image's command, terminals and startup script, like docker run -e. They win over the image's own.")),
+			h("label", { className: "field" }, h("span", {}, "Platform"),
+				h("input", { value: b.platform ?? "", className: "mono", spellcheck: false, list: "webrange-platforms",
+					placeholder: `the box's CPU (${normalizeArch(b.arch) ?? "arm64"})`,
+					onchange: (e) => { b.platform = e.target.value.trim() || undefined; rerender(); } }),
+				h("datalist", { id: "webrange-platforms" }, PLATFORMS.map((p) => h("option", { value: p }))),
+				h("small", {}, "Which image of a multi-platform image to run. One the box's CPU can't run natively runs through qemu-user.")),
 		);
 	}
 
@@ -466,7 +556,8 @@ function reference() {
 	const walk = (schema, depth) => {
 		for (const [k, sub] of Object.entries(schema.map)) {
 			const list = sub.type === "list";
-			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.enum ? sub.enum.join(" | ") : sub.type;
+			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.enum ? [...new Set(sub.enum.map((a) => normalizeArch(a) ?? a))].join(" | ")
+				: sub.type === "args" ? "list or string" : sub.type === "map" && sub.any ? "NAME: value lines" : sub.type === "integer" ? (sub.min === sub.max ? String(sub.min) : `${sub.min}–${sub.max}`) : sub.type;
 			rows.push(h("div", { className: "ref", style: { paddingLeft: `${depth * 12}px` } },
 				h("code", {}, `${k}:`), " ", h("small", {}, type),
 				(schema.required ?? []).includes(k) && h("small", { className: "req" }, " required"),
@@ -475,7 +566,17 @@ function reference() {
 		}
 	};
 	walk(SCHEMA, 0);
-	return h("aside", { className: "reference" }, h("h3", {}, "Settings"), rows);
+	const copy = (text, btn) => navigator.clipboard?.writeText(text).then(() => { btn.textContent = "Copied"; setTimeout(() => (btn.textContent = "Copy"), 1200); });
+	return h("aside", { className: "reference" },
+		h("h3", {}, "Settings"),
+		h("p", { className: "doc" }, "Every key here is also in the Boxes and Networks forms, and form edits are written back here."),
+		rows,
+		h("h3", {}, "Examples"),
+		h("p", { className: "doc" }, "Boxes to paste under boxes:."),
+		EXAMPLES.map((ex) => h("div", { className: "refex" },
+			h("strong", {}, ex.title), h("button", { title: "Copy to the clipboard", onclick: (e) => copy(ex.yaml + "\n", e.currentTarget) }, "Copy"),
+			h("div", { className: "doc" }, ex.doc),
+			h("pre", {}, ex.yaml))));
 }
 
 function download(name, text) {
