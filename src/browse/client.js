@@ -1,13 +1,37 @@
-// The page side of web browser windows: registers the view service worker
-// (sw.js) and answers its requests by sending them from the named box
-// (Box.openTcp + http.js). Each box keeps its own cookies, as a browser on
-// that box would: the service worker can't hand Set-Cookie to the frame,
-// so the jar is here and its cookies go out with the box's requests.
+// The page side of web browser windows: sets up the view service worker
+// (sw.js) through a bridge frame (bridge.html) and answers its requests by
+// sending them from the named box (Box.openTcp + http.js). Each box keeps
+// its own cookies, as a browser on that box would: the service worker
+// can't hand Set-Cookie to the frame, so the jar is here and its cookies
+// go out with the box's requests.
+//
+// Views live on their own origin where the site gives one, so a page in a
+// range can't reach into the WebRange tab: the "webrange-view-origin" meta
+// tag in index.html names it, either "port+N" (this host, N ports up:
+// scripts/serve.mjs serves the site there too) or the URL of this site on
+// another origin. Empty, or an origin that doesn't answer, means views on
+// this origin (not isolated; the start page says so).
 
 import { request } from "./http.js";
 
-const SW_URL = new URL("./sw.js", import.meta.url);
-const VIEW = new URL("./view/", import.meta.url).href;
+
+/** The site's base URL on the view origin, from the meta tag, or null for this origin. */
+function viewSite() {
+	const v = document.querySelector('meta[name="webrange-view-origin"]')?.content.trim();
+	if (!v) return null;
+	const site = new URL("../../", import.meta.url); // the site root (src/browse/ is two below it)
+	const m = /^port\+(\d+)$/.exec(v);
+	if (m) {
+		const port = Number(site.port || (site.protocol === "https:" ? 443 : 80)) + Number(m[1]);
+		site.port = String(port);
+		return site.href;
+	}
+	try {
+		return new URL(v, location.href).href.replace(/\/?$/, "/");
+	} catch {
+		return null;
+	}
+}
 
 export class BrowseService {
 	/** @param {{ boxes: Map<string, import("../box.js").Box> }} app */
@@ -15,10 +39,16 @@ export class BrowseService {
 		this.app = app;
 		/** box name -> cookie jar */
 		this.jars = new Map();
+		/** window id -> BrowserWindow */
+		this.windows = new Map();
+		this.nextWin = 1;
+		this.appId = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
 		this.readyP = null;
+		this.isolated = false;
+		this.viewOrigin = location.origin;
 	}
 
-	/** Register the worker (once), and learn this tab's client id; resolves when views can load. */
+	/** Set up the bridge and its worker (once); resolves when views can load. */
 	ready() {
 		return (this.readyP ??= this.start().catch((e) => {
 			this.readyP = null;
@@ -28,37 +58,73 @@ export class BrowseService {
 
 	async start() {
 		if (!("serviceWorker" in navigator)) throw new Error("this browser has no service workers (a private window, or not a secure context)");
-		navigator.serviceWorker.addEventListener("message", (e) => {
-			if (e.data?.t === "webrange-browse") void this.serve(e.data, e.ports[0]);
-		});
-		navigator.serviceWorker.startMessages();
-		const reg = await navigator.serviceWorker.register(SW_URL, { scope: VIEW });
-		const sw = reg.active ?? (await activated(reg.installing ?? reg.waiting));
-		const ch = new MessageChannel();
-		const id = await new Promise((resolve) => {
-			ch.port1.onmessage = ({ data }) => resolve(data.id);
-			sw.postMessage({ t: "whoami" }, [ch.port2]);
-		});
-		if (!id) throw new Error("the view service worker didn't answer");
-		this.clientId = id;
-	}
-
-	/** The iframe URL that shows `target` (http://host[:port]/path) as `box` sees it. */
-	viewUrl(boxName, target) {
-		const u = new URL(target);
-		return `${VIEW}${encodeURIComponent(this.clientId)}/${encodeURIComponent(boxName)}/${u.protocol.slice(0, -1)}/${u.host}${u.pathname}${u.search}${u.hash}`;
-	}
-
-	/** A view URL's box and target URL, or null. */
-	parseView(href) {
-		if (!href?.startsWith(VIEW)) return null;
-		const m = /^[^/]+\/([^/]+)\/(https?)\/([^/?#]+)(.*)$/.exec(href.slice(VIEW.length));
-		if (!m) return null;
-		try {
-			return { box: decodeURIComponent(m[1]), target: new URL(`${m[2]}://${m[3]}${m[4].startsWith("/") ? m[4] : `/${m[4]}`}`) };
-		} catch {
-			return null;
+		const site = viewSite();
+		const own = new URL("../../", import.meta.url).href;
+		if (site && new URL(site).origin !== location.origin) {
+			try {
+				await this.bridge(new URL("src/browse/", site).href, 6000);
+				this.isolated = true;
+				return;
+			} catch (e) {
+				console.warn(`web browser windows: the view origin ${new URL(site).origin} didn't answer (${e.message}); pages will share WebRange's origin`);
+				this.bridgeEl?.remove();
+			}
 		}
+		await this.bridge(new URL("src/browse/", own).href, 20000);
+	}
+
+	/** Load bridge.html from `base` and wait for its worker. */
+	bridge(base, timeout) {
+		const url = new URL("bridge.html", base);
+		url.searchParams.set("app", this.appId);
+		url.searchParams.set("parent", location.origin);
+		const origin = url.origin;
+		return new Promise((resolve, reject) => {
+			const el = (this.bridgeEl = document.createElement("iframe"));
+			el.hidden = true;
+			el.title = "WebRange view bridge";
+			const done = (err) => {
+				clearTimeout(timer);
+				window.removeEventListener("message", onMsg);
+				if (err) reject(err);
+				else resolve();
+			};
+			const timer = setTimeout(() => done(new Error("no answer")), timeout);
+			const onMsg = (e) => {
+				if (e.source !== el.contentWindow || e.origin !== origin || e.data?.webrangeBridge !== this.appId) return;
+				if (e.data.t === "failed") return done(new Error(e.data.message));
+				if (e.data.t !== "ready") return;
+				const ch = new MessageChannel();
+				ch.port1.onmessage = (ev) => {
+					if (ev.data?.t === "webrange-browse") void this.serve(ev.data, ev.ports[0]);
+				};
+				el.contentWindow.postMessage({ webrangeBridge: this.appId, t: "port" }, origin, [ch.port2]);
+				this.port = ch.port1;
+				this.viewBase = e.data.base;
+				this.viewOrigin = origin;
+				done();
+			};
+			window.addEventListener("message", onMsg);
+			el.src = url.href;
+			document.body.append(el);
+		});
+	}
+
+	/** A new window's id, for its view URLs. */
+	addWindow(win) {
+		const id = String(this.nextWin++);
+		this.windows.set(id, win);
+		return id;
+	}
+
+	removeWindow(id) {
+		this.windows.delete(id);
+	}
+
+	/** The iframe URL that shows `target` (http(s)://host[:port]/path) in window `win` as `box` sees it. */
+	viewUrl(win, boxName, target) {
+		const u = new URL(target);
+		return `${this.viewBase}${this.appId}/${win}/${encodeURIComponent(boxName)}/${u.protocol.slice(0, -1)}/${u.host}${u.pathname}${u.search}${u.hash}`;
 	}
 
 	jar(boxName) {
@@ -94,6 +160,10 @@ export class BrowseService {
 			const res = await request(conn, { method: m.method, url, headers, body: m.body ? new Uint8Array(m.body) : null });
 			for (const [k, v] of res.headers) if (k.toLowerCase() === "set-cookie") jar.set(url, v);
 			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers });
+			// A page without the runtime (not HTML) can't say where its window is: say it here.
+			const type = res.headers.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+			if (m.navigate && !(res.status >= 300 && res.status < 400) && !/^\s*(text\/html|application\/xhtml\+xml)/i.test(type))
+				this.windows.get(m.win)?.located(url.href, "", false);
 			const reader = res.body.getReader();
 			for (;;) {
 				const { value, done } = await reader.read();
@@ -108,17 +178,6 @@ export class BrowseService {
 			if (!cancelled) port.postMessage({ t: "error", message: e?.message ?? String(e) });
 		}
 	}
-}
-
-function activated(sw) {
-	return new Promise((resolve, reject) => {
-		if (!sw) return reject(new Error("the view service worker didn't install"));
-		if (sw.state === "activated") return resolve(sw);
-		sw.addEventListener("statechange", () => {
-			if (sw.state === "activated") resolve(sw);
-			else if (sw.state === "redundant") reject(new Error("the view service worker failed to install"));
-		});
-	});
 }
 
 /** RFC 6265 cookies, enough for a box's sites: domain and path matching, expiry, host-only cookies. */

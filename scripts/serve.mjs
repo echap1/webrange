@@ -4,6 +4,10 @@
 // whose vendor/ the Nix dev shell links), then open http://localhost:8080/.
 // It also relays container registries at /_registry/ (registry-proxy.mjs),
 // which index.html names, so image boxes work locally out of the box.
+// The same site is served one port up as well (VIEW_PORT to change, 0 for
+// none): web browser windows show pages from there, their own origin
+// (index.html's webrange-view-origin, "port+1"), so a page in a range
+// can't script the WebRange tab.
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
@@ -31,7 +35,7 @@ async function relay(req, res) {
 	}
 }
 
-createServer((req, res) => {
+const handler = (req, res) => {
 	if (req.url.startsWith(REGISTRY_PREFIX)) return void relay(req, res);
 	const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
 	let file = join(root, path);
@@ -46,8 +50,9 @@ createServer((req, res) => {
 		return;
 	}
 	const headers = { "content-type": types[extname(file)] ?? "application/octet-stream", "accept-ranges": "bytes", "cache-control": "no-cache",
-		// Cross-origin isolation: SharedArrayBuffer, which amd64 (QEMU) boxes need.
-		"cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" };
+		// Cross-origin isolation: SharedArrayBuffer, which amd64 (QEMU) boxes need. CORP: the
+		// WebRange page frames the view port's pages (another origin, the same site).
+		"cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp", "cross-origin-resource-policy": "same-site" };
 	const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
 	if (m) {
 		const start = m[1] ? Number(m[1]) : st.size - Number(m[2]);
@@ -60,4 +65,8 @@ createServer((req, res) => {
 	res.writeHead(200, { ...headers, "content-length": st.size });
 	if (req.method === "HEAD") return res.end();
 	createReadStream(file).pipe(res);
-}).listen(port, () => console.log(`WebRange on http://localhost:${port}/`));
+};
+
+createServer(handler).listen(port, () => console.log(`WebRange on http://localhost:${port}/`));
+const viewPort = Number(process.env.VIEW_PORT ?? port + 1);
+if (viewPort) createServer(handler).on("error", (e) => console.error(`view port ${viewPort}: ${e.message} (web browser windows will share WebRange's origin)`)).listen(viewPort);
