@@ -40,6 +40,7 @@ node scripts/smoke.mjs [root]       #   headless smoke test (default root: the w
 node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
 node scripts/x86.mjs [root]         #   amd64 (QEMU) boxes beside arm64 ones (takes a few minutes)
 node scripts/images.mjs [root]      #   container image boxes (needs Docker Hub; NODE_USE_ENV_PROXY=1 behind a proxy)
+node scripts/gui.mjs [root]         #   GUI apps: Wireshark, xterm, Vulkan (downloads ~500 MB once)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
@@ -148,6 +149,46 @@ a network card in Settings.
   arrow keys and Enter to add, and a version list per package with
   aarch64-linux closure sizes, versions with no aarch64 build struck out.
   If the index can't be reached, pinned names still come up.
+- **GUI apps** (`src/gui.js`). Wayland apps in a box open as windows on
+  the page, framed in the box's colour next to its terminals: add
+  `wireshark` to a box's packages and run `wireshark` in its terminal.
+  Each box runs [wland](https://github.com/pithings/wland)'s relay
+  (`wlandr`, a static aarch64 binary from its npm package, served at
+  `/opt/webrange`) on `$XDG_RUNTIME_DIR/wayland-0`; it dials vsock only
+  when the first app connects, so an idle box pays nothing. The worker
+  hands that connection to the page, where wland's compositor (wasm, one
+  per box) paints each surface into a canvas inside a `.win.gui` frame.
+  Apps that let the compositor decorate them (Qt, SDL) get our title bar;
+  GTK apps keep their own. Their move/resize requests and Alt+drag move
+  our frame, dialogs open centred over the window they came from, and the
+  title bar's × asks the app to close. Every login shell gets the session
+  variables (`/etc/profile.d/webrange-gui.sh`: `WAYLAND_DISPLAY`,
+  `QT_QPA_PLATFORM=wayland;xcb`, `DISPLAY=:0`, ...), and every box gets
+  DejaVu fonts from Nix with a fontconfig file that also finds the fonts
+  of any package it installs. **X11 apps** work once the box has
+  `xwayland-satellite` (which brings Xwayland): the relay starts it on :0
+  for the first X client. Apps render at scale 1, since every pixel a
+  program draws on the CPU is drawn by the emulated CPU; Wireshark wants
+  `memoryMiB: 1536`.
+- **Vulkan** for GUI apps, where the browser has WebGPU (a GPU, or a
+  software adapter such as SwiftShader): every box boots with unkernel's
+  `vk` option, and its guest Vulkan driver (kwvk, in the base system)
+  sends a program's Vulkan calls over vsock to a renderer on the box
+  worker's WebGPU device, which programs see as "kwvk (WebGPU)", Vulkan
+  1.2. Nothing loads until a program creates a VkInstance. The relay runs
+  with `--external-buffers`, so a Vulkan window's frames go from the
+  renderer to wland's canvas as ImageBitmaps, GPU to GPU, with no
+  readback. x86_64 programs run through qemu-user (amd64 images, x86_64
+  store paths) get kwvk built for x86_64 from unkernel's source at the
+  pinned release (`kwvkX86For` in `flake.nix`), through `QEMU_SET_ENV`.
+  Without WebGPU the worker leaves `vk` off and shells get no Vulkan
+  variables: programs find no Vulkan device and draw on the CPU, as
+  before. `node scripts/gui.mjs` checks Wireshark (window, live capture,
+  keys, its dialogs), xterm through Xwayland, and vulkaninfo and vkcube
+  for aarch64 and x86_64; `NO_WEBGPU=1` runs it with WebGPU off. GUI apps
+  and Vulkan need unkernel's vsock, so they run on arm64 boxes, image
+  boxes included (amd64 images there run through qemu-user); boxes with
+  `arch: amd64` run on QEMU, which has no display device yet.
 - **amd64 boxes** (`src/arch.js`, `src/qemu-worker.js`, `nix/x86-guest`).
   `arch.js` holds everything that differs per architecture (worker, Nix
   system, how extra NICs are made); `RemoteVm` picks the worker, and both
@@ -245,13 +286,21 @@ a network card in Settings.
   in `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
   arm64 build, such as `mariadb:11`, which runs natively). Images whose
   command expects to be PID 1 (s6, systemd) don't start their services.
-- Not yet: lazy download-on-first-use (Trynix has it), GUI windows
-  (Wayland via unkernel's display), Wireshark.
+- Not yet: lazy download-on-first-use (Trynix has it). Wireshark's
+  closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
+- GUI pixels travel as the relay's compressed damage rectangles
+  (`--buffers copy`), compressed by the emulated CPU. `--buffers kwshm`
+  (the page reading app buffers straight from guest memory) needs the
+  compositor to read the worker's memory, one round trip per commit. GL
+  apps render in software (unkernel's `gl`/`gpu`, virgl on WebGL2, is not
+  wired up yet). vkcube dlopens libwayland-client by name: every box has
+  one in `LD_LIBRARY_PATH` for aarch64, but an x86_64 one must be given.
+  amd64 boxes on QEMU (system emulation) have no GUI or Vulkan path yet.
 
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; wterm is Apache-2.0; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
+GPL-2.0 (so is the x86_64 kwvk we build from it); wterm is Apache-2.0; wland is MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
 qemu-wasm is QEMU (GPL-2.0), built by Trynix from its published sources and
 patches; SeaBIOS is LGPL-3.0; the x86 guest's Linux kernel is GPL-2.0 and
 Alpine's packages carry their own licences; coi-serviceworker is MIT. `vendor/` is built by Nix, not committed.

@@ -281,3 +281,14 @@ dialog.settings .badge.bad { background: var(--bad); color: #000; }
 dialog.settings .blocked { padding: 30px 10px; text-align: center; color: var(--dim); }
 dialog.settings footer .warn { color: var(--warn); }
 dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, monospace; }
+
+/* --- GUI app windows (gui.js): wland's surfaces in a frame in the box's colour */
+.gui-layer { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
+.win.gui { min-width: 0; min-height: 0; resize: none; overflow: visible; background: #000; }
+.win.gui .gbody { position: relative; flex: none; }
+.win.gui .wland-window { left: 0; top: 0; }
+.win.gui.max .gbody { flex: 1; }
+/* Apps that draw their own title bar (GTK): just the coloured border. */
+.win.gui.csd .titlebar { display: none; }
+.win.gui.fs { border: none; border-radius: 0; }
+.win.gui.fs .titlebar { display: none; }

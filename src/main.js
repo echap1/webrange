@@ -201,6 +201,14 @@ class App {
 	focusWindow(win) {
 		this.lastWindow.set(win.box, win);
 		for (const w of this.windows) w.el.classList.toggle("focused", w === win);
+		for (const el of this.desktop.querySelectorAll(".win.gui.focused")) el.classList.remove("focused");
+		this.settings?.blur();
+	}
+
+	/** A GUI app's window (gui.js) took focus. */
+	focusGui(frame) {
+		for (const el of this.desktop.querySelectorAll(".win.focused")) el.classList.toggle("focused", el === frame.el);
+		frame.el.classList.add("focused");
 		this.settings?.blur();
 	}
 

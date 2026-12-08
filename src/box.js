@@ -5,14 +5,62 @@
 import { RemoteVm } from "./remote-vm.js";
 import { ARCHES, normalizeArch } from "./arch.js";
 import { OciFs } from "./oci-fs.js";
-import { NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { GUI_PORT, NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { BoxGui } from "./gui.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
 const TOOLS = {
 	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
 	enter: new URL("../vendor/enter/enter", import.meta.url).href,
+	wlandr: new URL("../vendor/wland/wlandr-arm64", import.meta.url).href,
+	"kwvk-x86_64.so": new URL("../vendor/kwvk-x86_64/libvulkan_kw.so", import.meta.url).href,
 };
+/**
+ * Packages every box gets, not listed in the range: a font, so GUI apps
+ * have text, and libwayland-client, which the Vulkan ICD (and vkcube)
+ * dlopen by name, put where every program looks (GUI_ENV LD_LIBRARY_PATH).
+ */
+const SYSTEM_PACKAGES = ["dejavu_fonts", "wayland"];
+/** kwvk's manifests: the base's aarch64 driver, and our x86_64 build for programs under qemu-user. */
+const VK_ICD = "/usr/share/vulkan/icd.d/kw_icd.json";
+const VK_ICD_X86 = "/etc/webrange/kw_icd_x86_64.json";
+const KWVK_X86_JSON = JSON.stringify({ file_format_version: "1.0.0", ICD: { library_path: "/usr/lib/kw/x86_64/libvulkan_kw.so", api_version: "1.0.314" } });
+/**
+ * GUI apps (gui.js): the session environment every login shell gets, and
+ * the fontconfig file that finds fonts linked from the Nix store.
+ */
+const GUI_ENV = {
+	XDG_RUNTIME_DIR: "/run/wland",
+	WAYLAND_DISPLAY: "wayland-0",
+	DISPLAY: ":0",
+	XDG_SESSION_TYPE: "wayland",
+	QT_QPA_PLATFORM: "wayland;xcb",
+	GDK_BACKEND: "wayland,x11",
+	SDL_VIDEODRIVER: "wayland",
+	MOZ_ENABLE_WAYLAND: "1",
+	FONTCONFIG_FILE: "/etc/webrange/fonts.conf",
+	// Vulkan: unkernel's ICD (kwvk) in the base, drawn on the page's WebGPU (glibc, so Nix
+	// programs load it). x86_64 programs run by qemu-user get our x86_64 build of it instead:
+	// qemu sets QEMU_SET_ENV's variables for the programs it runs, and only for them.
+	VK_DRIVER_FILES: VK_ICD,
+	VK_ICD_FILENAMES: VK_ICD,
+	QEMU_SET_ENV: `VK_DRIVER_FILES=${VK_ICD_X86},VK_ICD_FILENAMES=${VK_ICD_X86}`,
+	LD_LIBRARY_PATH: "/etc/webrange/lib",
+};
+const FONTS_CONF = `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/fonts</dir>
+  <cachedir>/var/cache/fontconfig</cachedir>
+  <include ignore_missing="yes">/etc/fonts/conf.d</include>
+</fontconfig>
+`;
+
+/** Link a store path's programs onto PATH, and its fonts where fontconfig looks (FONTS_CONF), under `root` (an image box's). */
+const linkCmd = (r, root = "") =>
+	`for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" ${root}/usr/local/bin/; done; ` +
+	`[ -d ${r}/share/fonts ] && mkdir -p ${root}/usr/share/fonts && ln -sfn ${r}/share/fonts ${root}/usr/share/fonts/${r.split("/").pop()}`;
 export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** Where a container image box's root is, in its Alpine host (an overlay over /webrange/image). */
@@ -69,6 +117,20 @@ export class Box {
 		this.progress = null;
 		this.bootedAt = null;
 		this.listeners = new Set();
+		/** GUI app windows (gui.js), made when the box's first app connects. */
+		this.gui = new BoxGui(this, range);
+	}
+
+	/**
+	 * The GUI session's variables. Without a WebGPU adapter (the worker
+	 * found none) the Vulkan ones are left out: programs then find no
+	 * Vulkan device and draw on the CPU, as everywhere before Vulkan.
+	 */
+	get guiEnv() {
+		if (this.archInfo.engine !== "unkernel") return {}; // no display on QEMU boxes yet
+		if (this.vm?.vk) return GUI_ENV;
+		const { VK_DRIVER_FILES, VK_ICD_FILENAMES, QEMU_SET_ENV, ...cpu } = GUI_ENV;
+		return cpu;
 	}
 
 	/** Where the box's root is in its Alpine host: "" for plain boxes, the image's root for image boxes. */
@@ -92,6 +154,8 @@ export class Box {
 		const u = user ?? c.User;
 		if (u) args.push("-u", u);
 		if (c.WorkingDir) args.push("-w", c.WorkingDir);
+		// GUI apps (gui.js) find the box's session; the image's own Env can override it.
+		for (const [k, v] of Object.entries(this.guiEnv)) args.push("-e", `${k}=${v}`);
 		for (const e of c.Env ?? []) args.push("-e", e);
 		// The range's own env comes last, so it wins (like docker run -e).
 		for (const [k, v] of Object.entries(this.spec.env ?? {})) args.push("-e", `${k}=${v}`);
@@ -198,6 +262,7 @@ export class Box {
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			image,
 			log: (m) => console.debug(`[${this.name}]`, m),
+			onGui: (stream) => this.gui.connect(stream),
 		});
 		for (const [basename, p] of this.range.store.memory) this.vm.addStorePath({ basename, ...p });
 		await this.vm.booted;
@@ -215,9 +280,12 @@ export class Box {
 		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
 		if (this.root) await sh(`printf '%s\\n' ${shq(hosts)} >> ${this.root}/etc/hosts`);
+		// GUI apps need unkernel's vsock (the relay's link, kwvk's renderer); amd64 (QEMU) boxes have no display yet.
+		const gui = this.archInfo.engine === "unkernel";
+		if (gui) await this.startGui();
 		this.bootedAt = Date.now();
 		this.setState("installing");
-		await this.installPackages([...this.packages.keys()]);
+		await Promise.all([gui && this.installSystem(), this.installPackages([...this.packages.keys()])]);
 		if (this.spec.image) await this.startImage();
 		this.setState("running");
 		if (this.spec.init) {
@@ -359,6 +427,53 @@ export class Box {
 	}
 
 	/**
+	 * The box's side of GUI apps: the session environment in every login
+	 * shell, and wland's relay, which binds $XDG_RUNTIME_DIR/wayland-0 now
+	 * and dials the page only when the first app connects. X11 apps go
+	 * through xwayland-satellite on :0 when it is installed (with Xwayland).
+	 */
+	async startGui() {
+		const env = Object.entries(this.guiEnv).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
+		const r = await this.sh([
+			`mkdir -p -m 700 ${GUI_ENV.XDG_RUNTIME_DIR} /etc/webrange /usr/share/fonts /var/cache/fontconfig /etc/profile.d`,
+			`printf '%s\\n' ${shq(env)} > /etc/profile.d/webrange-gui.sh`,
+			`printf '%s' ${shq(FONTS_CONF)} > /etc/webrange/fonts.conf`,
+			// The relay wants its X11 helper executable at startup; the package may come later.
+			`printf '#!/bin/sh\\nexec /usr/local/bin/xwayland-satellite "$@"\\n' > /etc/webrange/xwayland-satellite`,
+			`chmod +x /etc/webrange/xwayland-satellite`,
+			`mkdir -p /usr/lib/kw/x86_64 && cp /opt/webrange/kwvk-x86_64.so /usr/lib/kw/x86_64/libvulkan_kw.so`,
+			`printf '%s\\n' ${shq(KWVK_X86_JSON)} > ${VK_ICD_X86}`,
+			`XDG_RUNTIME_DIR=${GUI_ENV.XDG_RUNTIME_DIR} PATH=/usr/local/bin:$PATH setsid /opt/webrange/wlandr --link vsock:2:${GUI_PORT} --link-on-demand ` +
+				`--display ${GUI_ENV.WAYLAND_DISPLAY} --external-buffers --xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >/var/log/wland.log 2>&1 &`,
+			// An image box's programs see the same session: the sockets and our files inside its root.
+			...(this.root ? [
+				`R=${this.root}; mkdir -p -m 700 $R${GUI_ENV.XDG_RUNTIME_DIR} && mount --bind ${GUI_ENV.XDG_RUNTIME_DIR} $R${GUI_ENV.XDG_RUNTIME_DIR}`,
+				`mkdir -p -m 1777 /tmp/.X11-unix $R/tmp/.X11-unix && mount --bind /tmp/.X11-unix $R/tmp/.X11-unix`,
+				`mkdir -p $R/etc/webrange $R/usr/share/fonts $R/var/cache/fontconfig $R/etc/profile.d`,
+				`cp /etc/webrange/fonts.conf $R/etc/webrange/ && cp /etc/profile.d/webrange-gui.sh $R/etc/profile.d/`,
+				// The Vulkan ICD at the same paths (glibc images can load it).
+				`mkdir -p $R/usr/lib/kw $R/usr/share/vulkan/icd.d && cp -a /usr/lib/kw/libvulkan_kw.so /usr/lib/kw/x86_64 $R/usr/lib/kw/ && cp ${VK_ICD} $R/usr/share/vulkan/icd.d/ && cp ${VK_ICD_X86} $R/etc/webrange/`,
+			] : []),
+		].join("\n"));
+		if (r.exitCode) console.warn(`[${this.name}] GUI setup exited ${r.exitCode}:`, r.stderr);
+	}
+
+	/** SYSTEM_PACKAGES: fetched and linked like the range's own, quietly. */
+	async installSystem() {
+		const store = this.range.store;
+		try {
+			const roots = await Promise.all(SYSTEM_PACKAGES.map((p) => store.resolve(p)));
+			await store.install(roots, () => {});
+			for (const b of this.range.boxes.values()) b.vm?.refreshStore();
+			const lib = `${this.root}${GUI_ENV.LD_LIBRARY_PATH}`;
+			const wl = roots.map((r) => `[ -e ${r}/lib/libwayland-client.so.0 ] && ln -sf ${r}/lib/libwayland-client.so.0 ${lib}/`);
+			await this.sh(`sleep 1.1; mkdir -p ${lib}; ${[...roots.map((r) => linkCmd(r, this.root)), ...wl].join("; ")}; true`);
+		} catch (e) {
+			console.warn(`[${this.name}] system packages:`, e.message);
+		}
+	}
+
+	/**
 	 * Fetch Nix packages into the shared store (once per browser when OPFS
 	 * keeps them) and put their programs on PATH in the box. Failures are
 	 * recorded per package; the box runs anyway.
@@ -402,9 +517,8 @@ export class Box {
 		for (const [p] of roots) set(p, { state: "linking" });
 		// Programs go where every shell and exec() already look.
 		// In an image box, into the image's /usr/local/bin (its /nix/store is the host's).
-		const bin = `${this.root}/usr/local/bin`;
-		const links = roots.map(([, r]) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" ${bin}/; done`).join("; ");
-		const r = await this.sh(`sleep 1.1; mkdir -p ${bin}; ${links}; true`);
+		const links = roots.map(([, r]) => linkCmd(r, this.root)).join("; ");
+		const r = await this.sh(`sleep 1.1; mkdir -p ${this.root}/usr/local/bin; ${links}; true`);
 		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
 		this.range.onStoreChanged?.();
 	}
@@ -438,6 +552,7 @@ export class Box {
 	/** Stop the kernel and drop the worker. */
 	stop() {
 		this.state = "stopped";
+		this.gui.dispose();
 		this.vm?.terminate();
 		this.changed();
 	}

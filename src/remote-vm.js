@@ -23,6 +23,8 @@ export class RemoteVm {
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
 	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js)
 	 * @param {(msg: string) => void} [opts.log]
+	 * @param {(stream: {readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>, close(): void}) => void} [opts.onGui]
+	 *        the guest's wland relay connected: a byte stream for the page's compositor (gui.js)
 	 */
 	static async boot(opts) {
 		const vm = new RemoteVm(opts);
@@ -30,7 +32,7 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, arch = DEFAULT_ARCH, distro, memoryMiB, mac, macs, ports = [], tools, segment, image, log }) {
+	constructor({ name, arch = DEFAULT_ARCH, distro, memoryMiB, mac, macs, ports = [], tools, segment, image, log, onGui }) {
 		this.name = name;
 		this.arch = arch;
 		const a = ARCHES[arch];
@@ -39,12 +41,17 @@ export class RemoteVm {
 		this.pending = new Map(); // id -> {resolve, reject}
 		this.ptys = new Map(); // id -> RemotePty
 		this.log = log ?? (() => {});
+		this.onGui = onGui ?? null;
+		this.guis = new Map(); // id -> ReadableStream controller
 		let resolveExit;
 		this.exited = new Promise((r) => (resolveExit = r));
 		this.booted = new Promise((resolve, reject) => {
 			this.worker.onmessage = ({ data: m }) => {
 				switch (m.t) {
-					case "booted": return resolve();
+					case "booted":
+						/** Guest Vulkan is on (the browser has a WebGPU adapter); else programs draw on the CPU. */
+						this.vk = !!m.vk;
+						return resolve();
 					case "boot-error": return reject(new Error(m.message));
 					case "frame": return ports[m.nic ?? 0]?.send(new Uint8Array(m.buf));
 					case "log": return this.log(m.msg);
@@ -53,6 +60,14 @@ export class RemoteVm {
 					case "spawned": return this.settle(m.id, m.error, m.pid);
 					case "pty-out": return this.ptys.get(m.id)?.push(new Uint8Array(m.data));
 					case "pty-end": return this.ptys.get(m.id)?.end(m.end);
+					case "gui-open": return this.openGui(m.id);
+					case "gui-data": return this.guis.get(m.id)?.enqueue(new Uint8Array(m.data));
+					case "gui-end": {
+						const c = this.guis.get(m.id);
+						this.guis.delete(m.id);
+						try { c?.close(); } catch {}
+						return;
+					}
 				}
 			};
 			this.worker.onerror = (e) => reject(new Error(e.message || `worker for ${name} failed`));
@@ -64,8 +79,30 @@ export class RemoteVm {
 		} }));
 		const opts = a.engine === "qemu"
 			? { name, engine: a.engineUrl, guest: a.guestUrl, memoryMiB, macs: macs ?? [mac], nics: ports.length, image, bootTimeoutMs: 240000, debug: !!globalThis.WEBRANGE_DEBUG }
-			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image };
+			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image, vk: true };
 		this.worker.postMessage({ t: "boot", opts });
+	}
+
+	/** The relay connected: hand the page's compositor a byte stream over the worker's vsock connection. */
+	openGui(id) {
+		if (!this.onGui) return void this.worker.postMessage({ t: "gui-close", id });
+		let ctl;
+		const readable = new ReadableStream({ start: (c) => (ctl = c) });
+		this.guis.set(id, ctl);
+		const close = () => {
+			if (!this.guis.delete(id)) return;
+			try { ctl.close(); } catch {}
+			this.worker.postMessage({ t: "gui-close", id });
+		};
+		const writable = new WritableStream({
+			write: (chunk) => {
+				const bytes = chunk.slice();
+				this.worker.postMessage({ t: "gui-send", id, data: bytes.buffer }, [bytes.buffer]);
+			},
+			close,
+			abort: close,
+		});
+		this.onGui({ readable, writable, close });
 	}
 
 	call(msg) {
@@ -81,6 +118,16 @@ export class RemoteVm {
 		this.pending.delete(id);
 		if (error) p?.reject(new Error(error));
 		else p?.resolve(value);
+	}
+
+	/** The guest Vulkan renderer's state ({status, stats}: unkernel's vm.vk), or null status where the worker has no WebGPU. */
+	vkStatus() {
+		return this.call({ t: "vk-status" })[1];
+	}
+
+	/** A guest Vulkan swapchain image (wland's external buffer ref) as an ImageBitmap, or null (gui.js). */
+	vkImage(ref) {
+		return this.call({ t: "vk-image", ref })[1];
 	}
 
 	/** Like KernelInstance.exec(): resolves {stdout, stderr, exitCode, signal}. */
