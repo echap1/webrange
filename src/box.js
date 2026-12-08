@@ -91,6 +91,7 @@ export class Box {
 			mac: this.ports.length ? this.mac : undefined,
 			ports: this.ports,
 			tools: TOOLS,
+			segment: isRouter(this.spec),
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			log: (m) => console.debug(`[${this.name}]`, m),
 		});

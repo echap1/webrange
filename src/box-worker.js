@@ -25,6 +25,7 @@
 
 import { StoreFs } from "./store-fs.js";
 import { NIC_PORT_BASE } from "./range.js";
+import { segmentTcp } from "./segment.js";
 
 let vm = null;
 let store = null;
@@ -100,6 +101,7 @@ const nics = [port];
 
 async function boot(opts) {
 	const { createKernel, FsError, MemoryFs } = await import(opts.sdk);
+	port.segment = !!opts.segment;
 	if (opts.mac) port.mac = Uint8Array.from(opts.mac.split(":"), (h) => parseInt(h, 16));
 	store = await StoreFs.open((code) => new FsError(code));
 	for (const p of pendingStore.splice(0)) store.addMemoryPath(p);
@@ -162,7 +164,13 @@ self.onmessage = async ({ data: m }) => {
 			break;
 		case "frame":
 			if (m.nic) nics[m.nic]?.receiveFrame(new Uint8Array(m.buf));
-			else port.kernel?.receiveFrame(new Uint8Array(m.buf));
+			else if (port.kernel) {
+				// A router's eth0 gets MTU-sized TCP segments, as a real NIC would (segment.js).
+				const frame = new Uint8Array(m.buf);
+				const segs = port.segment ? segmentTcp(frame) : null;
+				if (segs) for (const s of segs) port.kernel.receiveFrame(s);
+				else port.kernel.receiveFrame(frame);
+			}
 			break;
 		case "exec":
 			try {

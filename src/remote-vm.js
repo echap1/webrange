@@ -14,6 +14,7 @@ export class RemoteVm {
 	 * @param {string} [opts.mac] eth0's MAC
 	 * @param {import("./switch.js").SwitchPort[]} [opts.ports] switch port per NIC (eth0, eth1, ...)
 	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
+	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
 	 * @param {(msg: string) => void} [opts.log]
 	 */
 	static async boot(opts) {
@@ -22,7 +23,7 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, distro, memoryMiB, mac, ports = [], tools, log }) {
+	constructor({ name, distro, memoryMiB, mac, ports = [], tools, segment, log }) {
 		this.name = name;
 		this.worker = new Worker(WORKER_URL, { type: "module", name: `box:${name}` });
 		this.nextId = 1;
@@ -52,7 +53,7 @@ export class RemoteVm {
 			const buf = frame.buffer.byteLength === frame.byteLength ? frame.buffer : frame.slice().buffer;
 			this.worker.postMessage({ t: "frame", nic, buf }, [buf]);
 		} }));
-		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools } });
+		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment } });
 	}
 
 	call(msg) {

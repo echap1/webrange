@@ -8,12 +8,11 @@
 //
 // Offloads, so the card behaves like kwnet's eth0 on the same bridge: the
 // TAP takes and gives a virtio-net header, with checksum offload and TSO
-// on. Frames out of the box may be up to 64 KiB with partial checksums,
-// exactly as kwnet sends them, and the header is dropped. Frames into the
-// box get a header built here: big TCP frames (another box's TSO) are
-// handed in as GSO with a partial checksum, everything else as
-// checksum-verified, since kwnet senders leave partial checksums that a
-// plain TAP would reject.
+// on. TSO frames out of the box (up to 64 KiB, partial checksum) go out as
+// kwnet sends them; smaller frames get their checksum finished. Frames into
+// the box: big TCP frames (another box's TSO) are handed in as GSO with a
+// partial checksum; partial checksums on the rest, which kwnet senders
+// leave, are finished here, since tun has no "checksum already checked".
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if.h>
@@ -34,26 +33,88 @@
 #define HDR ((int)sizeof(struct virtio_net_hdr))
 #define WIRE_MTU 1500
 
+/* Ones'-complement sum of n bytes, added to s (not folded). */
+static uint32_t sum16(const uint8_t *p, size_t n, uint32_t s) {
+	for (; n > 1; p += 2, n -= 2) s += (uint32_t)p[0] << 8 | p[1];
+	if (n) s += (uint32_t)p[0] << 8;
+	return s;
+}
+
+static uint16_t fold(uint32_t s) {
+	while (s >> 16) s = (s & 0xffff) + (s >> 16);
+	return (uint16_t)s;
+}
+
+/*
+ * A TCP or UDP checksum left partial by the sender (Linux's checksum
+ * offload: the field holds only the pseudo-header sum, the NIC is meant to
+ * finish it) is finished here, so the box's stack sees a valid packet. tun
+ * ignores VIRTIO_NET_HDR_F_DATA_VALID, so this is the only way in for
+ * kwnet senders' small frames. Checksums that are neither valid nor partial
+ * are left alone: a deliberately broken packet stays broken.
+ */
+static void finish_partial(uint8_t *f, size_t n, size_t l3, int v4) {
+	size_t l4, l4len;
+	unsigned proto;
+	uint32_t ps = 0;
+	if (v4) {
+		size_t ihl = (size_t)(f[l3] & 15) * 4;
+		size_t tot = (size_t)f[l3 + 2] << 8 | f[l3 + 3];
+		if (ihl < 20 || tot < ihl || l3 + tot > n) return;
+		if ((f[l3 + 6] & 0x3f) || f[l3 + 7]) return; /* a fragment */
+		proto = f[l3 + 9];
+		l4 = l3 + ihl;
+		l4len = tot - ihl;
+		ps = sum16(f + l3 + 12, 8, 0);
+	} else {
+		size_t plen = (size_t)f[l3 + 4] << 8 | f[l3 + 5];
+		if (l3 + 40 + plen > n) return;
+		proto = f[l3 + 6]; /* no extension headers handled */
+		l4 = l3 + 40;
+		l4len = plen;
+		ps = sum16(f + l3 + 8, 32, 0);
+	}
+	size_t off;
+	if (proto == 6 && l4len >= 20) off = 16;
+	else if (proto == 17 && l4len >= 8) off = 6;
+	else return;
+	uint8_t *c = f + l4 + off;
+	if (proto == 17 && !c[0] && !c[1]) return; /* UDP without a checksum */
+	ps += proto + (uint32_t)(l4len >> 16) + (uint32_t)(l4len & 0xffff);
+	if (fold(sum16(f + l4, l4len, ps)) == 0xffff) return; /* already valid */
+	uint16_t field = (uint16_t)(c[0] << 8 | c[1]), partial = fold(ps);
+	if (field != partial && !(field == 0 && partial == 0xffff) && !(field == 0xffff && partial == 0)) return;
+	c[0] = c[1] = 0;
+	uint16_t full = (uint16_t)~fold(sum16(f + l4, l4len, ps));
+	if (proto == 17 && !full) full = 0xffff;
+	c[0] = (uint8_t)(full >> 8);
+	c[1] = (uint8_t)full;
+}
+
 /* The virtio-net header for a frame going into the box (see the top). */
-static void inbound_header(const uint8_t *f, size_t n, struct virtio_net_hdr *h) {
+static void inbound_header(uint8_t *f, size_t n, struct virtio_net_hdr *h) {
 	memset(h, 0, sizeof *h);
 	if (n < 14) return;
 	unsigned type = (unsigned)f[12] << 8 | f[13];
 	size_t l3 = 14, ihl, l4proto;
 	unsigned gso;
+	int v4;
 	if (type == 0x0800 && n >= l3 + 20) {
 		ihl = (size_t)(f[l3] & 15) * 4;
 		l4proto = f[l3 + 9];
 		gso = VIRTIO_NET_HDR_GSO_TCPV4;
+		v4 = 1;
 	} else if (type == 0x86dd && n >= l3 + 40) {
 		ihl = 40;
 		l4proto = f[l3 + 6];
 		gso = VIRTIO_NET_HDR_GSO_TCPV6;
+		v4 = 0;
 	} else {
 		return; /* ARP and the like: nothing to check */
 	}
 	size_t l4 = l3 + ihl;
 	if (l4proto == 6 && n > 14 + WIRE_MTU && n >= l4 + 20) {
+		/* Another box's TSO frame: the kernel segments it (or takes it whole) and finishes the checksum. */
 		size_t thl = (size_t)(f[l4 + 12] >> 4) * 4;
 		h->flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
 		h->csum_start = (uint16_t)l4;
@@ -62,8 +123,22 @@ static void inbound_header(const uint8_t *f, size_t n, struct virtio_net_hdr *h)
 		h->hdr_len = (uint16_t)(l4 + thl);
 		h->gso_size = (uint16_t)(WIRE_MTU - ihl - thl);
 	} else {
-		h->flags = VIRTIO_NET_HDR_F_DATA_VALID;
+		finish_partial(f, n, l3, v4);
 	}
+}
+
+/*
+ * A frame out of the box with a partial checksum and no segmentation is
+ * finished here (as a NIC would), so captures and plain stacks see valid
+ * packets. TSO frames keep theirs: kwnet receivers take them as they are.
+ */
+static void outbound_finish(uint8_t *f, size_t n, const struct virtio_net_hdr *h) {
+	if (!(h->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) || h->gso_type != VIRTIO_NET_HDR_GSO_NONE) return;
+	size_t start = h->csum_start, at = start + h->csum_offset;
+	if (start >= n || at + 2 > n) return;
+	uint16_t full = (uint16_t)~fold(sum16(f + start, n - start, 0));
+	f[at] = (uint8_t)(full >> 8);
+	f[at + 1] = (uint8_t)full;
 }
 
 static int writeall(int fd, const uint8_t *p, size_t n) {
@@ -133,6 +208,7 @@ int main(int argc, char **argv) {
 			}
 			if (n <= HDR) continue;
 			size_t len = (size_t)n - HDR;
+			outbound_finish(rd + HDR, len, (const struct virtio_net_hdr *)rd);
 			uint8_t *out = rd + HDR - 4;
 			out[0] = (uint8_t)(len >> 24);
 			out[1] = (uint8_t)(len >> 16);
