@@ -8,6 +8,7 @@ import { isRouter } from "../range.js";
 
 const BOX_STATE = {
 	booting: "booting",
+	pulling: "pulling",
 	installing: "installing",
 	running: "running",
 	failed: "failed",
@@ -79,7 +80,7 @@ export class Sidebar {
 		const t = this.tabs.get(box);
 		if (!t) return;
 		const pending = [...box.packages.values()].filter((p) => !["ready", "failed"].includes(p.state)).length;
-		t.state.textContent = box.state === "installing" && box.progress?.total
+		t.state.textContent = (box.state === "installing" || box.state === "pulling") && box.progress?.total
 			? `${Math.round((100 * (box.progress.bytes || 0)) / (box.progress.totalBytes || 1))}%`
 			: BOX_STATE[box.state] ?? box.state;
 		t.state.dataset.state = box.state;
@@ -93,6 +94,15 @@ export class Sidebar {
 		const p = box.progress;
 		const pct = p ? (p.totalBytes ? (100 * p.bytes) / p.totalBytes : p.total ? (100 * p.done) / p.total : 100) : 0;
 		const pkgs = [...box.packages];
+		const progress = p && h("div", { className: "progress" },
+			h("div", { className: "bar", style: { "--vm": box.color } }, h("i", { style: { width: `${pct.toFixed(1)}%` } })),
+			h("small", {}, box.state === "pulling"
+				? (p.total ? `${p.done}/${p.total} layers · ${mb(p.bytes)} of ${mb(p.totalBytes)}` : "asking the registry…")
+				: p.total ? `${p.done}/${p.total} store paths · ${mb(p.bytes)} of ${mb(p.totalBytes)}` : "already in the store"),
+		);
+		const img = box.image;
+		const arch = img?.platform?.architecture;
+		const plat = img ? [img.platform.os, arch, img.platform.variant].filter(Boolean).join("/") : "";
 		fill(this.detailEl, 
 			h("div", { className: "dhead", style: { "--vm": box.color } },
 				h("b", {}, box.name),
@@ -114,11 +124,19 @@ export class Sidebar {
 				h("button", { onclick: () => this.app.newTab(box) }, "New tab"),
 				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
 			),
-			h("h3", {}, "Nix packages"),
-			p && h("div", { className: "progress" },
-				h("div", { className: "bar", style: { "--vm": box.color } }, h("i", { style: { width: `${pct.toFixed(1)}%` } })),
-				h("small", {}, p.total ? `${p.done}/${p.total} store paths · ${mb(p.bytes)} of ${mb(p.totalBytes)}` : "already in the store"),
+			box.spec.image && h("h3", {}, "Container image"),
+			box.spec.image && h("dl", { className: "image" },
+				h("dt", {}, "Image"), h("dd", { className: "mono", title: img?.digest ?? "" }, box.spec.image),
+				img && h("dt", {}, "Platform"),
+				img && h("dd", {}, plat, arch && arch !== "arm64" ? h("small", {}, " · emulated (qemu-user)") : ""),
+				img && h("dt", {}, "Size"), img && h("dd", {}, `${mb(img.size)} in ${img.layers.length} layer${img.layers.length === 1 ? "" : "s"}`),
+				img && h("dt", {}, "Command"),
+				img && h("dd", { className: "mono", title: "ENTRYPOINT + CMD; output in /var/log/webrange-image.log (host side)" },
+					[...(img.config?.Entrypoint ?? []), ...(img.config?.Cmd ?? [])].join(" ") || "none"),
 			),
+			box.state === "pulling" && progress,
+			h("h3", {}, "Nix packages"),
+			box.state !== "pulling" && progress,
 			pkgs.length
 				? h("ul", { className: "pkgs" }, pkgs.map(([name, st]) =>
 					h("li", { title: st.error ?? st.storePath ?? "", contextItems: () => [

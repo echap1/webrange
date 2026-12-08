@@ -66,6 +66,14 @@
         zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tapvsock ${./nix/tapvsock/tapvsock.c}
       '';
 
+      # enter (nix/enter): runs terminals, exec and the image's command
+      # inside a container image box's root. Static aarch64, like tapvsock.
+      enterFor = pkgs: pkgs.runCommand "webrange-enter" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/enter ${./nix/enter/enter.c}
+      '';
+
       # The Trynix modules WebRange reuses, unmodified, beside our config.js.
       trynixModules = [ "cache.js" "closure.js" "hash.js" "multiverse.js" "nar.js" "substituters.js" ];
       trynixFor = pkgs: pkgs.runCommand "webrange-trynix" { } ''
@@ -80,7 +88,7 @@
       # store path in the pinned nixpkgs, for aarch64-linux (arm64 boxes) and
       # x86_64-linux (amd64 boxes). Other names resolve through the
       # nixpkgs-multiverse index.
-      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" ];
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "qemu-user" ];
       # amd64 (QEMU) boxes get the same names built for x86_64-linux, under bySystem.
       pinsOf = sys: let a = nixpkgs.legacyPackages.${sys}; in
         nixpkgs.lib.genAttrs pinnedPackages (n:
@@ -115,6 +123,7 @@
           cp -r ${tapvsockFor pkgs} $out/tapvsock
           cp -r ${qemuFor pkgs} $out/qemu
           cp -r ${x86GuestFor pkgs} $out/x86
+          cp -r ${enterFor pkgs} $out/enter
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -127,7 +136,7 @@
       '';
 
       serveFor = pkgs: root: pkgs.writeShellScriptBin "webrange-serve" ''
-        exec ${pkgs.nodejs_24}/bin/node ${./scripts/serve.mjs} ${root} "$@"
+        exec ${pkgs.nodejs_24}/bin/node ${./scripts}/serve.mjs ${root} "$@"
       '';
     in
     {

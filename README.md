@@ -39,6 +39,7 @@ node scripts/serve.mjs              #   serve the working tree
 node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
 node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
 node scripts/x86.mjs [root]         #   amd64 (QEMU) boxes beside arm64 ones (takes a few minutes)
+node scripts/images.mjs [root]      #   container image boxes (needs Docker Hub; NODE_USE_ENV_PROXY=1 behind a proxy)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
@@ -165,9 +166,46 @@ a network card in Settings.
   unkernel's agent does for arm64; and the box's Nix closure is copied from
   the shared store into QEMU's memory and shared read-only at `/nix` over
   virtio-9p. A box can also be given a root file system
-  (`RemoteVm({ image: { entries } })`, e.g. a Docker image), shared at
-  `/webrange/image`. `WEBRANGE_DEBUG = 1` in the page before it loads
+  (`RemoteVm({ image: { entries } })`), shared at `/webrange/image`: the
+  hook for running container images on amd64 boxes (container image boxes
+  run on the arm64 engine for now, amd64 images through qemu-user). `WEBRANGE_DEBUG = 1` in the page before it loads
   traces the guest's boot and the control channel to the console.
+- **Container images** (`src/oci.js`, `src/oci-fs.js`, `src/tar.js`,
+  `nix/enter`). A box with `image: nginx:alpine` (any Docker Hub, ghcr.io,
+  quay.io, ECR Public, MCR, GCR/Artifact Registry or GitLab reference, by
+  tag or `@sha256:` digest) runs that image as the box. The page pulls it
+  with the registry API (anonymous bearer tokens), picks the arm64 image
+  from a multi-platform index (`platform:` picks another), checks the
+  manifest, config and every layer against their digests (streaming
+  SHA-256), and keeps each layer once, decompressed, in OPFS
+  (`webrange-oci-v1/`, by digest, with a member index); a pulled tag is
+  pinned in the browser, so a reload asks the registry nothing (Settings,
+  Storage looks tags up again). The box's worker merges the layers
+  (whiteouts, opaque directories, hard links, owners and modes) into one
+  read-only file system served over 9p at `/webrange/image`; the box boots
+  Alpine as usual, lays an overlay with a tmpfs upper layer over the image
+  at `/webrange/c` with `/proc`, `/sys`, `/dev` and `/nix/store` inside,
+  and from then on everything runs in it through `enter` (a static helper
+  served at `/opt/webrange`: chroot, the image's `USER`, `WORKDIR` and
+  `ENV`): the image's `ENTRYPOINT` + `CMD` as the box's service (output in
+  the host's `/var/log/webrange-image.log`), terminals (the image's bash or
+  sh), the range's `init` script and Nix packages (linked into the image's
+  `/usr/local/bin`). `env:` adds variables (like `docker run -e`) and
+  `command:` replaces the image's `CMD` (a list, or a string run with
+  `sh -c`). Networking, names and routes are the box's, as for any box. An image built only for another machine (amd64, 386, arm/v7,
+  riscv64), or `platform: amd64`, runs through qemu-user from the Nix store
+  (pinned `qemu-user`, registered with binfmt_misc's `F` flag so it works
+  inside the image's root): slower, but no download beyond the first.
+  Registries send no CORS headers, so the page pulls through a
+  pass-through proxy named by `<meta name="webrange-registry-proxy">` in
+  `index.html`: `scripts/serve.mjs` (and `nix run`) serves one at
+  `/_registry/`; for a static deploy, run `scripts/registry-proxy.mjs` as a
+  Cloudflare Worker (`npx wrangler deploy scripts/registry-proxy.mjs`) and
+  point the meta tag at it. It relays GET/HEAD to an allowlist of registry
+  hosts only (`WEBRANGE_REGISTRY_HOSTS` adds more), drops the token on CDN
+  redirects, and needs no trust: digests are checked in the page. Private
+  images and Docker Hub's anonymous rate limit (100 manifests per 6 h per
+  IP) are not handled yet.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limits / next steps
@@ -193,6 +231,13 @@ a network card in Settings.
   2 MiB/s). Each amd64 box keeps its own copy of the store paths it uses
   in memory, and every amd64 box reserves QEMU's fixed 2.3 GB wasm heap
   (virtual; the browser commits what the guest touches).
+- Container images: public images only (no registry login yet), Docker
+  Hub's anonymous pull limit applies, and devices or fifos in layers are
+  skipped (the box's `/dev` is its own). amd64 images under qemu-user are
+  much slower than arm64 ones, and some don't work there: the old MariaDB
+  in `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
+  arm64 build, such as `mariadb:11`, which runs natively). Images whose
+  command expects to be PID 1 (s6, systemd) don't start their services.
 - Not yet: lazy download-on-first-use (Trynix has it), GUI windows
   (Wayland via unkernel's display), Wireshark.
 

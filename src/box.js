@@ -8,8 +8,30 @@ import { NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
-const TOOLS = { tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href };
+const TOOLS = {
+	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
+	enter: new URL("../vendor/enter/enter", import.meta.url).href,
+};
 export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** Where a container image box's root is, in its Alpine host (an overlay over /webrange/image). */
+const IMAGE_ROOT = "/webrange/c";
+const ENTER = "/opt/webrange/enter";
+/**
+ * Foreign machines' binaries in an image, run through qemu-user from the
+ * Nix store (pin "qemu-user"): binfmt_misc magic and mask per Docker arch,
+ * the same as unkernel's own /etc/kw-binfmt.sh and qemu's qemu-binfmt-conf.sh.
+ */
+const QEMU_BINFMT = {
+	amd64: ["x86_64", "\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00",
+		"\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
+	386: ["i386", "\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x03\\x00",
+		"\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
+	arm: ["arm", "\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x28\\x00",
+		"\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
+	riscv64: ["riscv64", "\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xf3\\x00",
+		"\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
+};
 
 export class Box {
 	/**
@@ -24,14 +46,21 @@ export class Box {
 		this.name = spec.name;
 		this.color = spec.color ?? "#868e96";
 		this.mac = boxMac(index, 0);
-		/** "arm64" or "amd64" (arch.js); unknown names are config errors, so default here. */
-		this.arch = normalizeArch(spec.arch) ?? "arm64";
+		/**
+		 * The engine's machine, "arm64" or "amd64" (arch.js); unknown names are
+		 * config errors, so default here. Container image boxes run on the arm64
+		 * engine for now, whatever their arch (amd64 images through qemu-user);
+		 * their arch picks the image's platform (wantPlatform).
+		 */
+		this.arch = spec.image ? "arm64" : normalizeArch(spec.arch) ?? "arm64";
 		this.vm = null;
 		/** Switch port per NIC (eth0, eth1, ...). */
 		this.ports = [];
 		this.sh = null;
 		this.ready = null;
-		/** booting | installing | running | failed | stopped */
+		/** The pulled container image ({ ref, digest, platform, config, ... }), for image boxes. */
+		this.image = null;
+		/** booting | pulling | installing | running | failed | stopped */
 		this.state = "booting";
 		this.error = null;
 		/** Package spec -> { state: queued|resolving|downloading|linking|ready|failed, storePath?, error? } */
@@ -40,6 +69,44 @@ export class Box {
 		this.progress = null;
 		this.bootedAt = null;
 		this.listeners = new Set();
+	}
+
+	/** Where the box's root is in its Alpine host: "" for plain boxes, the image's root for image boxes. */
+	get root() {
+		return this.spec.image ? IMAGE_ROOT : "";
+	}
+
+	/**
+	 * The platform to pull an image for: the box's `platform` if given, else
+	 * its machine (`arch`, arm64 by default). Images without it fall back to
+	 * another platform, emulated (oci.js choosePlatform).
+	 */
+	get wantPlatform() {
+		return this.spec.platform ?? normalizeArch(this.spec.arch) ?? "arm64";
+	}
+
+	/** enter's options for the image's user, working directory and environment. */
+	enterArgs({ user } = {}) {
+		const c = this.image?.config ?? {};
+		const args = [];
+		const u = user ?? c.User;
+		if (u) args.push("-u", u);
+		if (c.WorkingDir) args.push("-w", c.WorkingDir);
+		for (const e of c.Env ?? []) args.push("-e", e);
+		// The range's own env comes last, so it wins (like docker run -e).
+		for (const [k, v] of Object.entries(this.spec.env ?? {})) args.push("-e", `${k}=${v}`);
+		return args;
+	}
+
+	/** A shell command inside the image (as root unless `user`), from the host. */
+	enterSh(cmd, { user = "0" } = {}) {
+		return this.vm.exec(ENTER, [...this.enterArgs({ user }), "--", "/bin/sh", "-c", cmd], { user: "root" });
+	}
+
+	/** A login shell on a new pty: the distro's, or the image's for image boxes. */
+	spawnShell(options = {}) {
+		if (!this.spec.image) return this.vm.spawn(undefined, undefined, options);
+		return this.vm.spawn(ENTER, [...this.enterArgs(), "-l"], { ...options, user: "root" });
 	}
 
 	get nic() {
@@ -94,6 +161,22 @@ export class Box {
 			throw new Error("x86-64 boxes need the page served cross-origin isolated (COOP/COEP headers); reload, or see the README");
 		// The kernel runs in its own Web Worker (box-worker.js for arm64,
 		// qemu-worker.js for amd64), with the shared Nix store at /nix/store.
+		let image;
+		if (this.spec.image) {
+			this.setState("pulling");
+			try {
+				this.image = await this.range.images.pull(this.spec.image, this.wantPlatform, (pr) => {
+					this.progress = pr;
+					this.changed();
+				});
+			} catch (e) {
+				throw new Error(`pulling ${this.spec.image}: ${e.message}`);
+			} finally {
+				this.progress = null;
+			}
+			this.setState("booting");
+			image = { layers: this.image.layers, memory: this.image.memory, created: Date.parse(this.image.config?.created ?? "") || undefined };
+		}
 		this.vm = new RemoteVm({
 			name: this.name,
 			arch: this.arch,
@@ -104,6 +187,7 @@ export class Box {
 			tools: TOOLS,
 			segment: isRouter(this.spec),
 			memoryMiB: this.spec.memoryMiB ?? 256,
+			image,
 			log: (m) => console.debug(`[${this.name}]`, m),
 		});
 		for (const [basename, p] of this.range.store.memory) this.vm.addStorePath({ basename, ...p });
@@ -117,18 +201,107 @@ export class Box {
 		await sh("/usr/lib/kw/net wait");
 		await sh(`hostname ${this.name} && echo ${this.name} > /etc/hostname`);
 		await this.configureNetwork();
+		if (this.spec.image) await this.layOutImage();
 		// Every box of the range resolves by name.
 		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
+		if (this.root) await sh(`printf '%s\\n' ${shq(hosts)} >> ${this.root}/etc/hosts`);
 		this.bootedAt = Date.now();
 		this.setState("installing");
 		await this.installPackages([...this.packages.keys()]);
+		if (this.spec.image) await this.startImage();
 		this.setState("running");
 		if (this.spec.init) {
 			// Detached into its own session so services it starts outlive the exec.
-			const r = await sh(`setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`);
+			// In an image box it runs inside the image, as root (with the host's sh if the image has none).
+			const inner = `setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`;
+			const r = this.spec.image && this.imageHasSh ? await this.enterSh(inner) : await sh(inner);
 			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
 		}
+	}
+
+	/**
+	 * Lay the image out as the box's root: an overlay with a tmpfs upper
+	 * layer over the read-only image (/webrange/image, oci-fs.js), with
+	 * /proc, /sys, /dev and the Nix store inside, and the host's name,
+	 * resolver and hosts file. Images built for another machine than the
+	 * box run through qemu-user (QEMU_BINFMT).
+	 */
+	async layOutImage() {
+		const R = IMAGE_ROOT;
+		const script = [
+			"set -e",
+			`mkdir -p /webrange/rw ${R}`,
+			"mount -t tmpfs -o mode=0755 webrange-rw /webrange/rw",
+			"mkdir -p /webrange/rw/upper /webrange/rw/work",
+			`mount -t overlay webrange-image -o lowerdir=/webrange/image,upperdir=/webrange/rw/upper,workdir=/webrange/rw/work ${R}`,
+			`for d in proc sys dev etc nix/store; do [ -d ${R}/$d ] || mkdir -p ${R}/$d; done`,
+			`[ -d ${R}/tmp ] || { mkdir -p ${R}/tmp; chmod 1777 ${R}/tmp; }`,
+			`mount -t proc proc ${R}/proc`,
+			`mount --rbind /sys ${R}/sys`,
+			`mount --rbind /dev ${R}/dev`,
+			`mount --bind /nix/store ${R}/nix/store`,
+			`hostname > ${R}/etc/hostname`,
+			`rm -f ${R}/etc/resolv.conf; cp /etc/resolv.conf ${R}/etc/resolv.conf 2>/dev/null || :`,
+			// Docker gives every container a fresh hosts file; keep the image's localhost lines if it has them.
+			`grep -q localhost ${R}/etc/hosts 2>/dev/null || printf '127.0.0.1\\tlocalhost\\n::1\\tlocalhost ip6-localhost ip6-loopback\\n' > ${R}/etc/hosts`,
+			`for s in /bin/sh /bin/bash /busybox/sh; do [ -x ${R}$s ] || [ -L ${R}$s ] && echo has-sh && break; done; :`,
+		].join("\n");
+		const r = await this.sh(script);
+		if (r.exitCode) throw new Error(`laying out the image: ${r.stderr.trim() || `exit ${r.exitCode}`}`);
+		this.imageHasSh = /has-sh/.test(r.stdout);
+		const arch = this.image.platform?.architecture;
+		if (arch && arch !== "arm64") await this.emulate(arch);
+	}
+
+	/** Run another machine's binaries through qemu-user from the Nix store. */
+	async emulate(arch) {
+		const fmt = QEMU_BINFMT[arch];
+		if (!fmt) throw new Error(`${this.spec.image} is built for ${arch}, which boxes can't run`);
+		const [qarch, magic, mask] = fmt;
+		this.emulated = arch;
+		const store = this.range.store;
+		const qemu = await store.resolve("qemu-user");
+		this.progress = { done: 0, total: 1, bytes: 0, totalBytes: 0 };
+		this.changed();
+		try {
+			await store.install([qemu], (pr) => {
+				if (pr.phase !== "fetch") return;
+				this.progress = pr;
+				this.changed();
+			});
+		} finally {
+			this.progress = null;
+			this.changed();
+		}
+		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
+		// F: the kernel opens qemu now, so it works inside the image's root too (its loader is in /nix/store there).
+		const d = "/proc/sys/fs/binfmt_misc";
+		const r = await this.sh([
+			"sleep 1.1",
+			`[ -e ${d}/${qarch} ] && echo -1 > ${d}/${qarch}`,
+			`[ -e ${d}/webrange-${qarch} ] || printf '%s\\n' ':webrange-${qarch}:M::${magic}:${mask}:${qemu}/bin/qemu-${qarch}:FP' > ${d}/register`,
+			`cat ${d}/webrange-${qarch} >/dev/null`,
+		].join("\n"));
+		if (r.exitCode) throw new Error(`setting up qemu-${qarch}: ${r.stderr.trim() || `exit ${r.exitCode}`}`);
+	}
+
+	/**
+	 * The image's own command (ENTRYPOINT + CMD), detached, as its user, in
+	 * its working directory and environment, like `docker run -d`. Its
+	 * output goes to /var/log/webrange-image.log in the host and
+	 * /webrange/image.log inside.
+	 */
+	async startImage() {
+		const c = this.image.config ?? {};
+		// `command` replaces CMD and keeps ENTRYPOINT, like docker run IMAGE COMMAND; a string runs through sh -c.
+		const own = this.spec.command;
+		const cmdPart = own == null ? (c.Cmd ?? []) : Array.isArray(own) ? own.map(String) : ["/bin/sh", "-c", String(own)];
+		const argv = [...(c.Entrypoint ?? []), ...cmdPart];
+		if (!argv.length) return;
+		const cmd = [ENTER, ...this.enterArgs(), "--", ...argv].map(shq).join(" ");
+		const r = await this.sh(`setsid ${cmd} </dev/null >/var/log/webrange-image.log 2>&1 & echo $! > /run/webrange-image.pid; sleep 0.3`);
+		if (r.exitCode) console.warn(`[${this.name}] image command exited ${r.exitCode}:`, r.stderr);
 	}
 
 	/**
@@ -203,8 +376,10 @@ export class Box {
 		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
 		for (const [p] of roots) set(p, { state: "linking" });
 		// Programs go where every shell and exec() already look.
-		const links = roots.map(([, r]) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" /usr/local/bin/; done`).join("; ");
-		const r = await this.sh(`sleep 1.1; mkdir -p /usr/local/bin; ${links}; true`);
+		// In an image box, into the image's /usr/local/bin (its /nix/store is the host's).
+		const bin = `${this.root}/usr/local/bin`;
+		const links = roots.map(([, r]) => `for f in ${r}/bin/* ${r}/sbin/*; do [ -e "$f" ] && ln -sf "$f" ${bin}/; done`).join("; ");
+		const r = await this.sh(`sleep 1.1; mkdir -p ${bin}; ${links}; true`);
 		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
 		this.range.onStoreChanged?.();
 	}
@@ -231,7 +406,7 @@ export class Box {
 		await this.range.save();
 		if (st?.storePath && this.sh) {
 			const r = st.storePath;
-			await this.sh(`for l in /usr/local/bin/*; do case "$(readlink "$l")" in ${r}/*) rm -f "$l";; esac; done; true`);
+			await this.sh(`for l in ${this.root}/usr/local/bin/*; do case "$(readlink "$l")" in ${r}/*) rm -f "$l";; esac; done; true`);
 		}
 	}
 

@@ -1,10 +1,13 @@
-// The Settings dialog: the range's configuration, edited on a draft copy.
+// The Settings window: the range's configuration, edited on a draft copy.
+// It is a window on the desktop like the terminals (moved by its title bar,
+// resized from its corner, maximized, stacked with them), not a modal: the
+// range stays visible and usable while it is open.
 //
 //   Boxes     add / remove boxes; per box: name, colour, network, address,
 //             CPU (arm64 or amd64), memory, Nix packages, startup script
 //   Networks  add / remove networks and set their subnets
 //   Config    the whole range as a YAML file (config.js), in a code editor
-//   Storage   where the shared Nix store lives, keeping it, clearing it
+//   Storage   where the shared Nix store and container images live, keeping and clearing them
 //
 // The form tabs edit `draft` (a spec); the Config tab edits `yaml` (text).
 // They stay in step: form changes are written into the YAML in place
@@ -16,7 +19,7 @@
 // (boxes, addresses, networks, memory, scripts), restarts the range in
 // the page with the new spec. Either way the range link is updated.
 
-import { fill, h, mb } from "./dom.js";
+import { dragBy, fill, h, mb, raise } from "./dom.js";
 import { PackageSearch } from "./package-search.js";
 import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet } from "../range.js";
 import { SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
@@ -32,11 +35,30 @@ export class Settings {
 	 */
 	constructor(app) {
 		this.app = app;
-		this.dialog = h("dialog", { className: "settings", onclose: () => this.onClosed() });
-		this.dialog.addEventListener("cancel", (e) => {
-			if (this.dirty() && !confirm("Discard your changes?")) e.preventDefault();
+		// A <dialog> opened with show(), not showModal(): no backdrop, nothing else blocked.
+		this.dialog = h("dialog", { className: "win settings", style: { "--vm": "#3daee9" }, "aria-label": "Range settings", onclose: () => this.onClosed() });
+		this.dialog.addEventListener("pointerdown", () => this.focus(), true);
+		this.dialog.addEventListener("focusin", () => this.focus());
+		this.dialog.addEventListener("keydown", (e) => {
+			// Escape closes it, unless something inside (a menu, the package search, the editor) used it.
+			if (e.key !== "Escape" || e.defaultPrevented || e.target.closest?.(".cm-editor")) return;
+			e.preventDefault();
+			this.close();
 		});
-		document.body.append(this.dialog);
+		this.titlebar = h("header", { className: "titlebar", ondblclick: (e) => !e.target.closest("button") && this.toggleMax() },
+			h("span", { className: "label" }, h("span", { className: "dot" }), "Settings"),
+			h("span", { className: "title" }, "Range settings"),
+			h("span", { className: "ctls" },
+				h("button", { className: "ctl", title: "Maximize", "aria-label": "Maximize", onclick: () => this.toggleMax() }, h("i", { className: "ico max" })),
+				h("button", { className: "ctl close", title: "Close", "aria-label": "Close", onclick: () => this.close() }, h("i", { className: "ico close" })),
+			),
+		);
+		this.titlebar.contextItems = () => [
+			{ label: this.dialog.classList.contains("max") ? "Restore" : "Maximize", action: () => this.toggleMax() },
+			{ label: "Close", danger: true, action: () => this.close() },
+		];
+		dragBy(this.titlebar, this.dialog);
+		this.placed = false;
 		this.section = "boxes";
 		this.boxIdx = 0;
 		this.picker = new PackageSearch({ pins: (system) => this.app.store.pinnedPackages(system), onChange: () => this.render() });
@@ -44,8 +66,19 @@ export class Settings {
 		this.problems = new Map();
 	}
 
-	/** Open on a box (by name) or a section ("boxes" | "networks" | "config" | "storage"). */
+	/**
+	 * Open on a box (by name) or a section ("boxes" | "networks" | "config" | "storage").
+	 * Already open: bring it to the front and go there, keeping the edits in progress.
+	 */
 	async open(boxName = null, section = "boxes") {
+		if (this.draft && this.dialog.open && this.dialog.isConnected) {
+			const i = this.draft.boxes.findIndex((b) => b.name === boxName);
+			if (i >= 0) this.boxIdx = i;
+			if (this.parsed.spec || section === "config") this.section = section;
+			this.render();
+			this.focus();
+			return;
+		}
 		this.draft = structuredClone(this.app.spec);
 		this.original = JSON.stringify(this.app.spec);
 		this.originalYaml = this.app.config;
@@ -59,8 +92,45 @@ export class Settings {
 		this.boxIdx = i >= 0 ? i : Math.min(this.boxIdx, Math.max(0, this.draft.boxes.length - 1));
 		this.pins = {};
 		for (const a of Object.values(ARCHES)) this.pins[a.nixSystem] = await this.app.store.pinnedPackages(a.nixSystem);
+		// It lives on the desktop with the terminals (a restart empties the desktop: put it back).
+		if (!this.dialog.isConnected) this.app.desktop.append(this.dialog);
 		this.render();
-		this.dialog.showModal();
+		this.dialog.show();
+		this.place();
+		this.focus();
+	}
+
+	/** First open: centred on the desktop. Later opens keep where it was moved to, pulled back on screen. */
+	place() {
+		const d = this.app.desktop, el = this.dialog;
+		const W = d.clientWidth || 1200, H = d.clientHeight || 700;
+		if (!this.placed) {
+			const w = Math.min(920, W - 32), hh = Math.min(640, H - 32);
+			Object.assign(el.style, { width: `${w}px`, height: `${hh}px`, left: `${Math.max(0, (W - w) / 2)}px`, top: `${Math.max(0, (H - hh) / 2)}px` });
+			this.placed = true;
+		} else {
+			el.style.left = `${Math.max(0, Math.min(el.offsetLeft, W - 120))}px`;
+			el.style.top = `${Math.max(0, Math.min(el.offsetTop, H - 40))}px`;
+		}
+	}
+
+	/** Bring to the front and show as the focused window. */
+	focus() {
+		if (!this.dialog.open) return;
+		raise(this.dialog);
+		if (this.dialog.classList.contains("focused")) return;
+		for (const w of this.app.windows) w.el.classList.remove("focused");
+		this.dialog.classList.add("focused");
+	}
+
+	/** A terminal window took the focus. */
+	blur() {
+		this.dialog.classList.remove("focused");
+	}
+
+	toggleMax() {
+		this.dialog.classList.toggle("max");
+		this.editor?.mounted?.();
 	}
 
 	dirty() {
@@ -100,7 +170,7 @@ export class Settings {
 		this.navEl = h("nav", {});
 		this.footEl = h("footer", {});
 		fill(this.dialog,
-			h("header", {}, h("h2", {}, "Range settings"), h("button", { className: "ctl", title: "Close", onclick: () => this.close() }, "×")),
+			this.titlebar,
 			h("div", { className: "shell" }, this.navEl, h("div", { className: `body${this.section === "config" ? " full" : ""}` }, body)),
 			this.footEl,
 		);
@@ -270,6 +340,9 @@ export class Settings {
 				h("small", {}, nics.length > 1
 					? "Other boxes reach these networks through routing boxes automatically."
 					: "One card per network. Add a second to make this box a router between networks.")),
+			field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
+				oninput: (e) => { b.image = e.target.value.trim() || undefined; }, onchange: rerender }),
+				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. arm64 images run natively; images with only amd64 (or platform: amd64 in the config) run through qemu-user."),
 			h("div", { className: "row" },
 				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value === "arm64" ? undefined : e.target.value; rerender(); } },
 					Object.entries(ARCHES).map(([a, info]) => h("option", { value: a, selected: (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
@@ -367,6 +440,20 @@ export class Settings {
 					this.render();
 					this.app.onStoreChanged?.();
 				} }, "Clear Nix store"),
+				h("h3", {}, "Container images"),
+				h("p", { className: "muted" }, this.app.images?.mode === "opfs"
+					? "Image layers are kept in the origin private file system, by digest; a tag is asked of the registry once, then pinned in this browser until you refresh it."
+					: "Memory only: images download again next visit."),
+				h("div", { className: "row" },
+					h("button", { onclick: async () => {
+						await this.app.images.forgetTags();
+						alert("Tags will be looked up again the next time the range starts (Apply and restart, or reload). Unchanged layers aren't downloaded again.");
+					} }, "Look up image tags again"),
+					h("button", { onclick: async () => {
+						if (!confirm("Delete every container image kept in this browser? Running image boxes may lose files until the range restarts.")) return;
+						await this.app.images.clear();
+						this.render();
+					} }, "Clear images")),
 			);
 		});
 		return out;

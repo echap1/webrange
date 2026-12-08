@@ -16,12 +16,11 @@
 // Ctrl+Shift+Left/Right move tab, Ctrl++/Ctrl+-/Ctrl+0 text size.
 
 import { WTerm } from "../../vendor/deps/dist/deps.mjs";
-import { $, dragBy, h } from "./dom.js";
+import { $, dragBy, h, raise } from "./dom.js";
 import { menuBar } from "./menu.js";
 
 const FONT_PX = 13;
 const SGR = { dim: "\x1b[2m", red: "\x1b[31m", off: "\x1b[0m" };
-let zTop = 10;
 
 /** wterm takes the row height from --term-row-height, not from the font: set both. */
 function setFont(el, px) {
@@ -216,7 +215,7 @@ export class TermWindow {
 	/** Bring to front, and remember as the box's (and the page's) current window. */
 	focus(andTerminal = true) {
 		if (this.closed) return;
-		if (this.el.style.zIndex != zTop) this.el.style.zIndex = ++zTop;
+		raise(this.el);
 		this.app.focusWindow(this);
 		if (andTerminal) this.active?.focus();
 	}
@@ -381,7 +380,7 @@ class TermTab {
 		this.fit();
 		let pty;
 		try {
-			pty = await box.vm.spawn(undefined, undefined, { cols: this.term.cols, rows: this.term.rows });
+			pty = await box.spawnShell({ cols: this.term.cols, rows: this.term.rows });
 		} catch (e) {
 			clearTimeout(wait);
 			this.term.write(`\r\n${SGR.red}could not open a shell: ${e.message}${SGR.off}\r\n`);
@@ -492,6 +491,8 @@ export const TitleWatch = {
 				tabs.forEach((t, i) => {
 					const [fg = "", cwd = "", shell = ""] = (lines[i] ?? "").split("\t");
 					let dir = cwd;
+					// An image box's shells are chrooted into its root: show their own paths.
+					if (box.root && (dir === box.root || dir.startsWith(box.root + "/"))) dir = dir.slice(box.root.length) || "/";
 					for (const [home, tilde] of HOMES) if (dir === home || dir.startsWith(home + "/")) dir = tilde + dir.slice(home.length);
 					if (dir.length > 1 && !dir.startsWith("~")) dir = dir.split("/").pop() || "/";
 					else if (dir.startsWith("~/")) dir = dir.split("/").pop();

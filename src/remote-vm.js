@@ -21,6 +21,7 @@ export class RemoteVm {
 	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
 	 * @param {{ entries: object[] }} [opts.image] amd64: a root file system shared at /webrange/image (qemu-worker.js writeImage)
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
+	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js)
 	 * @param {(msg: string) => void} [opts.log]
 	 */
 	static async boot(opts) {
@@ -63,7 +64,7 @@ export class RemoteVm {
 		} }));
 		const opts = a.engine === "qemu"
 			? { name, engine: a.engineUrl, guest: a.guestUrl, memoryMiB, macs: macs ?? [mac], nics: ports.length, image, bootTimeoutMs: 240000, debug: !!globalThis.WEBRANGE_DEBUG }
-			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment };
+			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image };
 		this.worker.postMessage({ t: "boot", opts });
 	}
 

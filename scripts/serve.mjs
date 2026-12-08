@@ -2,17 +2,37 @@
 // lazily with range requests). Any static host works the same way; this is
 // only for local use: `node scripts/serve.mjs [root]` (default: this repo,
 // whose vendor/ the Nix dev shell links), then open http://localhost:8080/.
+// It also relays container registries at /_registry/ (registry-proxy.mjs),
+// which index.html names, so image boxes work locally out of the box.
 import { createReadStream, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { extname, join, normalize } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { proxyRegistry } from "./registry-proxy.mjs";
 
 const root = process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
 const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
 	".wasm": "application/wasm", ".json": "application/json", ".svg": "image/svg+xml" };
 
+const REGISTRY_PREFIX = "/_registry/";
+const extraHosts = (process.env.WEBRANGE_REGISTRY_HOSTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+
+async function relay(req, res) {
+	const request = new Request(`http://localhost${req.url}`, { method: req.method, headers: req.headers });
+	try {
+		const r = await proxyRegistry(request, req.url.slice(REGISTRY_PREFIX.length), { extraHosts });
+		res.writeHead(r.status, Object.fromEntries(r.headers));
+		if (r.body) Readable.fromWeb(r.body).on("error", () => res.destroy()).pipe(res);
+		else res.end();
+	} catch (e) {
+		res.writeHead(502, { "content-type": "text/plain", "access-control-allow-origin": "*" }).end(`registry proxy: ${e.cause?.message ?? e.message}\n`);
+	}
+}
+
 createServer((req, res) => {
+	if (req.url.startsWith(REGISTRY_PREFIX)) return void relay(req, res);
 	const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
 	let file = join(root, path);
 	// The built site has the isolation shim beside index.html; a working tree has it in vendor/.

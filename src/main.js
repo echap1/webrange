@@ -1,11 +1,12 @@
 // WebRange: boot every box of a range spec as an unkernel guest in this page,
 // join them with virtual switches, and lay out the UI around them: the
 // status sidebar (a tab per box), terminal windows (any number per box,
-// each with tabs), right-click menus everywhere, and the Settings dialog
+// each with tabs), right-click menus everywhere, and the Settings window
 // that edits the range.
 
 import { checkSupport } from "../vendor/unkernel/web.mjs";
 import { NixStore } from "./nix-store.js";
+import { ImageStore } from "./oci.js";
 import { VirtualSwitch } from "./switch.js";
 import { Box } from "./box.js";
 import { validateRange } from "./range.js";
@@ -59,6 +60,7 @@ class App {
 		}
 		this.store = await NixStore.open({ log: (m) => console.warn(m) });
 		this.store.onMemoryPath = (p) => { for (const b of this.boxes.values()) b.vm?.addStorePath(p); };
+		this.images = await ImageStore.open({ log: (m) => console.warn(m) });
 		this.sidebar = new Sidebar($("#sidebar"), this);
 		this.settings = new Settings(this);
 		$("#settings").onclick = () => this.openSettings();
@@ -199,6 +201,7 @@ class App {
 	focusWindow(win) {
 		this.lastWindow.set(win.box, win);
 		for (const w of this.windows) w.el.classList.toggle("focused", w === win);
+		this.settings?.blur();
 	}
 
 	windowClosed(win) {
