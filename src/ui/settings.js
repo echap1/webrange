@@ -219,7 +219,11 @@ export class Settings {
 
 	boxForm(b) {
 		const rerender = () => this.render();
-		const field = (label, input, hint) => h("label", { className: "field" }, h("span", {}, label), input, hint && h("small", {}, hint));
+		// A <label> forwards every click inside it to its first button, so only a
+		// lone input/select/textarea gets one; groups of controls get a <div>
+		// (clicking near the package chips used to press the first chip's ×).
+		const field = (label, input, hint) => h(/^(INPUT|SELECT|TEXTAREA)$/.test(input.tagName) ? "label" : "div", { className: "field" },
+			h("span", {}, label), input, hint && h("small", {}, hint));
 		const others = () => ({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) });
 		const nics = (b.nics ??= []);
 		const unused = this.draft.networks.filter((n) => !nics.some((c) => c.net === n.name));
