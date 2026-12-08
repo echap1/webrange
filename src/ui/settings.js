@@ -1,4 +1,7 @@
-// The Settings dialog: the range's configuration, edited on a draft copy.
+// The Settings window: the range's configuration, edited on a draft copy.
+// It is a window on the desktop like the terminals (moved by its title bar,
+// resized from its corner, maximized, stacked with them), not a modal: the
+// range stays visible and usable while it is open.
 //
 //   Boxes     add / remove boxes; per box: name, colour, network, address,
 //             memory, Nix packages, startup script
@@ -16,7 +19,7 @@
 // (boxes, addresses, networks, memory, scripts), restarts the range in
 // the page with the new spec. Either way the range link is updated.
 
-import { fill, h, mb } from "./dom.js";
+import { dragBy, fill, h, mb, raise } from "./dom.js";
 import { PackageSearch } from "./package-search.js";
 import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet } from "../range.js";
 import { SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
@@ -31,11 +34,30 @@ export class Settings {
 	 */
 	constructor(app) {
 		this.app = app;
-		this.dialog = h("dialog", { className: "settings", onclose: () => this.onClosed() });
-		this.dialog.addEventListener("cancel", (e) => {
-			if (this.dirty() && !confirm("Discard your changes?")) e.preventDefault();
+		// A <dialog> opened with show(), not showModal(): no backdrop, nothing else blocked.
+		this.dialog = h("dialog", { className: "win settings", style: { "--vm": "#3daee9" }, "aria-label": "Range settings", onclose: () => this.onClosed() });
+		this.dialog.addEventListener("pointerdown", () => this.focus(), true);
+		this.dialog.addEventListener("focusin", () => this.focus());
+		this.dialog.addEventListener("keydown", (e) => {
+			// Escape closes it, unless something inside (a menu, the package search, the editor) used it.
+			if (e.key !== "Escape" || e.defaultPrevented || e.target.closest?.(".cm-editor")) return;
+			e.preventDefault();
+			this.close();
 		});
-		document.body.append(this.dialog);
+		this.titlebar = h("header", { className: "titlebar", ondblclick: (e) => !e.target.closest("button") && this.toggleMax() },
+			h("span", { className: "label" }, h("span", { className: "dot" }), "Settings"),
+			h("span", { className: "title" }, "Range settings"),
+			h("span", { className: "ctls" },
+				h("button", { className: "ctl", title: "Maximize", "aria-label": "Maximize", onclick: () => this.toggleMax() }, h("i", { className: "ico max" })),
+				h("button", { className: "ctl close", title: "Close", "aria-label": "Close", onclick: () => this.close() }, h("i", { className: "ico close" })),
+			),
+		);
+		this.titlebar.contextItems = () => [
+			{ label: this.dialog.classList.contains("max") ? "Restore" : "Maximize", action: () => this.toggleMax() },
+			{ label: "Close", danger: true, action: () => this.close() },
+		];
+		dragBy(this.titlebar, this.dialog);
+		this.placed = false;
 		this.section = "boxes";
 		this.boxIdx = 0;
 		this.picker = new PackageSearch({ pins: () => this.app.store.pinnedPackages(), onChange: () => this.render() });
@@ -43,8 +65,19 @@ export class Settings {
 		this.problems = new Map();
 	}
 
-	/** Open on a box (by name) or a section ("boxes" | "networks" | "config" | "storage"). */
+	/**
+	 * Open on a box (by name) or a section ("boxes" | "networks" | "config" | "storage").
+	 * Already open: bring it to the front and go there, keeping the edits in progress.
+	 */
 	async open(boxName = null, section = "boxes") {
+		if (this.draft && this.dialog.open && this.dialog.isConnected) {
+			const i = this.draft.boxes.findIndex((b) => b.name === boxName);
+			if (i >= 0) this.boxIdx = i;
+			if (this.parsed.spec || section === "config") this.section = section;
+			this.render();
+			this.focus();
+			return;
+		}
 		this.draft = structuredClone(this.app.spec);
 		this.original = JSON.stringify(this.app.spec);
 		this.originalYaml = this.app.config;
@@ -57,8 +90,45 @@ export class Settings {
 		const i = this.draft.boxes.findIndex((b) => b.name === boxName);
 		this.boxIdx = i >= 0 ? i : Math.min(this.boxIdx, Math.max(0, this.draft.boxes.length - 1));
 		this.pins = await this.app.store.pinnedPackages();
+		// It lives on the desktop with the terminals (a restart empties the desktop: put it back).
+		if (!this.dialog.isConnected) this.app.desktop.append(this.dialog);
 		this.render();
-		this.dialog.showModal();
+		this.dialog.show();
+		this.place();
+		this.focus();
+	}
+
+	/** First open: centred on the desktop. Later opens keep where it was moved to, pulled back on screen. */
+	place() {
+		const d = this.app.desktop, el = this.dialog;
+		const W = d.clientWidth || 1200, H = d.clientHeight || 700;
+		if (!this.placed) {
+			const w = Math.min(920, W - 32), hh = Math.min(640, H - 32);
+			Object.assign(el.style, { width: `${w}px`, height: `${hh}px`, left: `${Math.max(0, (W - w) / 2)}px`, top: `${Math.max(0, (H - hh) / 2)}px` });
+			this.placed = true;
+		} else {
+			el.style.left = `${Math.max(0, Math.min(el.offsetLeft, W - 120))}px`;
+			el.style.top = `${Math.max(0, Math.min(el.offsetTop, H - 40))}px`;
+		}
+	}
+
+	/** Bring to the front and show as the focused window. */
+	focus() {
+		if (!this.dialog.open) return;
+		raise(this.dialog);
+		if (this.dialog.classList.contains("focused")) return;
+		for (const w of this.app.windows) w.el.classList.remove("focused");
+		this.dialog.classList.add("focused");
+	}
+
+	/** A terminal window took the focus. */
+	blur() {
+		this.dialog.classList.remove("focused");
+	}
+
+	toggleMax() {
+		this.dialog.classList.toggle("max");
+		this.editor?.mounted?.();
 	}
 
 	dirty() {
@@ -98,7 +168,7 @@ export class Settings {
 		this.navEl = h("nav", {});
 		this.footEl = h("footer", {});
 		fill(this.dialog,
-			h("header", {}, h("h2", {}, "Range settings"), h("button", { className: "ctl", title: "Close", onclick: () => this.close() }, "×")),
+			this.titlebar,
 			h("div", { className: "shell" }, this.navEl, h("div", { className: `body${this.section === "config" ? " full" : ""}` }, body)),
 			this.footEl,
 		);

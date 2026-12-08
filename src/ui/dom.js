@@ -34,6 +34,13 @@ export function dragBy(handle, el) {
 	});
 }
 
+let zTop = 10;
+
+/** Bring a desktop window (terminal or Settings) to the front: they share one stacking order. */
+export function raise(el) {
+	if (el.style.zIndex != zTop) el.style.zIndex = ++zTop;
+}
+
 /** el.replaceChildren(...kids), skipping null/false/undefined (for `cond && h(...)`). */
 export function fill(el, ...kids) {
 	el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));

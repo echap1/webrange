@@ -1,7 +1,7 @@
 // WebRange: boot every box of a range spec as an unkernel guest in this page,
 // join them with virtual switches, and lay out the UI around them: the
 // status sidebar (a tab per box), terminal windows (any number per box,
-// each with tabs), right-click menus everywhere, and the Settings dialog
+// each with tabs), right-click menus everywhere, and the Settings window
 // that edits the range.
 
 import { checkSupport } from "../vendor/unkernel/web.mjs";
@@ -199,6 +199,7 @@ class App {
 	focusWindow(win) {
 		this.lastWindow.set(win.box, win);
 		for (const w of this.windows) w.el.classList.toggle("focused", w === win);
+		this.settings?.blur();
 	}
 
 	windowClosed(win) {
