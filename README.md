@@ -1,78 +1,423 @@
 # WebRange
 
 A serverless cyber range that runs entirely in the browser. Every box is a
-real Linux kernel booted in the page, and the boxes are joined by a virtual
-Ethernet switch written in JavaScript. A box is one of two CPU
-architectures, set per box with `arch:` in the range config:
+real Linux kernel booted in the page, and the boxes are joined by virtual
+Ethernet switches written in JavaScript. There is no backend: the page is
+static files, and the whole range (networks, boxes, packages, startup
+scripts, comments and all) is encoded in the URL fragment, so a link *is*
+the range.
 
-- **`arm64`** (the default): [unkernel](https://github.com/pithings/unkernel),
-  Linux compiled to WebAssembly running an aarch64 Alpine userland. Boots
-  in a second or two.
-- **`amd64`**: an emulated x86-64 PC, [qemu-wasm](https://github.com/ktock/qemu-wasm)
-  (QEMU compiled to WebAssembly, as [Trynix](https://github.com/fzakaria/trynix)
-  builds it) running an x86_64 Alpine of the same release. Takes about a
-  minute to boot and runs several times slower, but runs x86 programs and
-  x86_64-linux Nix packages.
+What a range can have:
 
-Both kinds sit on the same switches, take the same Nix packages (built for
-their own architecture) and open the same terminal windows. There is no backend: the
-page is static files, and the range itself is encoded in the URL fragment.
+- **Boxes** on one or more CPU architectures: fast **arm64** boxes
+  (Linux compiled to WebAssembly) and full **amd64** x86-64 PCs (QEMU
+  compiled to WebAssembly), on the same switches.
+- **Networks**: any number of switched IPv4 LANs, up to 4 network cards
+  per box, DHCP with fixed addresses, and routers that forward between
+  networks, with routes set up for you.
+- **Nix packages** from cache.nixos.org on any box (`nmap`, `tcpdump`,
+  `openssh`, `python3`, `wireshark`, ...), downloaded once into a shared
+  store in the browser.
+- **Docker / OCI images as boxes** (`image: nginx:alpine`), pulled
+  straight from the registry by the page.
+- **GUI apps** such as Wireshark and xterm, opening as windows on the page,
+  with **Vulkan** through the browser's WebGPU.
+- Terminal windows per box (tabs, copy/paste, find, zoom), a status
+  sidebar, and a Settings window with a form editor and a YAML editor.
 
 The default range: two Alpine boxes, `attacker` (10.10.0.10, with `nmap`
 and `tcpdump` from Nix) and `target` (10.10.0.20, serving a toy HTTP page
 on port 80), each with its own colour-labelled terminal window, on one
 switched LAN.
 
-## Run it
+## Contents
+
+- [Quick start](#quick-start)
+- [Using the page](#using-the-page)
+- [Range config](#range-config)
+- [Boxes and architectures](#boxes-and-architectures)
+- [Nix packages](#nix-packages)
+- [Container images (Docker)](#container-images-docker)
+- [GUI apps and Vulkan](#gui-apps-and-vulkan)
+- [Building, deploying and testing](#building-deploying-and-testing)
+- [How it works](#how-it-works)
+- [Known limitations](#known-limitations)
+- [Licences](#licences)
+
+## Quick start
+
+```sh
+nix run github:echap1/webrange      # serves http://localhost:8080/ (PORT=… to change)
+```
+
+Open the page in a browser with JSPI: Chrome/Edge 137+, Firefox 153+ or
+Safari 27+. The default range boots in a few seconds. Change it with
+**Settings**, and share it with **Copy range link**.
+
+## Using the page
+
+- **Sidebar** (left): a tab per box with its colour, address and state.
+  The selected box shows its details and the live status of its Nix
+  packages, with download progress. Right-click a box for its menu (new
+  window or tab, copy an address, configure the box).
+- **Terminal windows**: one per box, framed in its colour. Drag by the
+  title bar, resize from the corner, double-click to maximize. Tabs: `+`
+  opens a new login shell, `×` closes one. Menus (File, Edit, View, Box)
+  and keys: Ctrl+Shift+T new tab, Ctrl+Shift+N new window, Ctrl+Shift+W
+  close tab, Ctrl+Shift+C / Ctrl+Shift+V copy and paste, Ctrl+Shift+F find,
+  Ctrl+Shift+K clear, Ctrl +/-/0 text size. Closing a window closes its
+  terminals; the sidebar reopens it.
+- **Settings** is a normal window on the desktop, not a modal: drag it,
+  resize it, maximize it, and keep using the terminals while it's open.
+  It edits a draft of the range, in four sections:
+  - **Boxes**: add/remove, name, colour, architecture, image, network
+    cards and addresses, router on/off, memory, Nix packages (a search-as-you-type picker
+    with versions and closure sizes), startup script.
+  - **Networks**: add/remove, subnets.
+  - **Config file**: the whole range as YAML in a CodeMirror editor,
+    two-way synced with the form, comments kept, errors and typos marked
+    inline by line. Open or download a `.yaml`.
+  - **Storage**: where the Nix store and container images live, asking
+    the browser to keep them, clearing them.
+
+  Package-only changes apply to the running boxes. Anything else restarts
+  the range in the page (downloads are kept). Escape closes Settings, and
+  asks before throwing away unapplied edits.
+- **Copy range link** copies a URL that rebuilds the current range. The
+  address bar always holds the current range too.
+- **`window.webrange`** in the browser console exposes the live switches
+  and boxes, e.g.
+  `await webrange.boxes.get("target").vm.exec("sh", ["-c", "ip a"], { user: "root" })`.
+
+## Range config
+
+A range is one YAML file. The default:
+
+```yaml
+v: 1
+
+# Each network is one switched LAN. Boxes on it get their address by
+# DHCP from the network's bridge, which takes the last usable address.
+networks:
+  - name: lan
+    subnet: 10.10.0.0/24
+
+boxes:
+  - name: attacker
+    distro: alpine
+    arch: arm64         # or amd64: an x86-64 PC under QEMU (slower to boot and run)
+    color: "#d9480f"    # quote colours: a bare # starts a comment
+    nics:               # eth0, eth1, ...: up to 4, one per network
+      - net: lan
+        ip: 10.10.0.10
+    packages:           # Nix packages, built for the box's arch
+      - nmap
+      - tcpdump
+    init: echo 'attacker ready'   # runs as root once the network is up
+
+  - name: target
+    distro: alpine
+    color: "#1971c2"
+    nics:
+      - net: lan
+        ip: 10.10.0.20
+    init: |
+      # a toy web service on :80 (busybox nc)
+      ...
+```
+
+### Settings reference
+
+Top level:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `v` | | Config version, `1`. |
+| `networks` | | List of networks (below). |
+| `boxes` | yes | List of boxes (below). |
+
+Each network:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | Lowercase letters, digits and dashes. |
+| `subnet` | yes | IPv4 CIDR from /8 to /29, e.g. `10.10.0.0/24`. The second-to-last address (`.254` in a /24) is the network's own bridge and DHCP server; boxes can use the rest. |
+
+Each box:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `name` | (required) | Hostname: lowercase letters, digits and dashes. Every box can reach every other box by name (`/etc/hosts`). |
+| `distro` | `alpine` | Base system. Alpine is the only one. |
+| `arch` | `arm64` | `arm64` (also `aarch64`) or `amd64` (also `x86_64`, `x86`). See [Boxes and architectures](#boxes-and-architectures). |
+| `color` | | Window and label colour, a **quoted** `"#rrggbb"`. |
+| `memoryMiB` | `256` | Guest RAM, 64 to 4096. |
+| `nics` | | Network cards, `eth0`, `eth1`, ... in order: a list of `{ net, ip }`, at most 4, one per network. A box with no cards has no network. |
+| `router` | `true` with 2+ cards | Whether the box forwards packets between its networks. |
+| `packages` | | Nix packages: `name`, `name@version` or `/nix/store/<hash>-name`. |
+| `init` | | Shell script run as root once the network is up. Packages are already linked, so it can use them. |
+| `image` | | Run a container image as the box, e.g. `nginx:alpine` or `ghcr.io/owner/name:tag`. See [Container images](#container-images-docker). |
+| `env` | | Image boxes: environment variables for the image's command, terminals and `init` (like `docker run -e`). |
+| `command` | | Image boxes: replaces the image's `CMD` (its `ENTRYPOINT` stays). A list of arguments, or a string run with `sh -c`. |
+| `platform` | the box's arch | Image boxes: which platform of a multi-platform image to run, e.g. `amd64`, `linux/arm/v7`. |
+
+Unknown keys are warnings (with a "did you mean" hint), never errors.
+Duplicate names, duplicate addresses and addresses outside a subnet are
+errors, marked on their line in the config editor.
+
+There is no outside network: boxes reach each other, not the internet.
+Nix packages and images are downloaded by the page, not by the boxes.
+
+### Example: two subnets and a router
+
+Boxes on different networks reach each other through any box that has a
+card on both. Every box gets static routes to the networks it isn't on.
+
+```yaml
+v: 1
+networks:
+  - name: dmz
+    subnet: 10.0.1.0/24
+  - name: internal
+    subnet: 10.0.2.0/24
+boxes:
+  - name: attacker
+    color: "#d9480f"
+    nics: [{ net: dmz, ip: 10.0.1.10 }]
+    packages: [nmap]
+  - name: gw                      # on both networks: forwards between them
+    color: "#2f9e44"
+    nics:
+      - { net: dmz, ip: 10.0.1.1 }
+      - { net: internal, ip: 10.0.2.1 }
+    # router: false               # make it a pure jump host instead
+  - name: db
+    color: "#1971c2"
+    nics: [{ net: internal, ip: 10.0.2.10 }]
+```
+
+### Example: an SSH server with password login
+
+Nix's OpenSSH `sshd` isn't linked to libcrypt, so without PAM it only
+understands old DES password hashes. For normal SHA-512 hashes, turn on
+`UsePAM` and point it at the `pam_unix` that comes with openssh's closure:
+
+```yaml
+  - name: jump
+    color: "#2f9e44"
+    nics: [{ net: lan, ip: 10.10.0.5 }]
+    packages: [openssh]
+    init: |
+      adduser -S -D -H -h /var/empty -s /sbin/nologin sshd 2>/dev/null
+      mkdir -p /etc/ssh /var/empty /etc/pam.d
+      ssh-keygen -A
+      pam=$(ls -d /nix/store/*-linux-pam-*/lib/security | head -n1)
+      for t in auth account password session; do
+        echo "$t required $pam/pam_unix.so"
+      done > /etc/pam.d/sshd
+      # pam_unix looks for its helper where NixOS puts it
+      mkdir -p /run/wrappers/bin
+      ln -sf "$pam/../../bin/unix_chkpwd" /run/wrappers/bin/unix_chkpwd
+      cat > /etc/ssh/sshd_config <<'END'
+      PermitRootLogin yes
+      PasswordAuthentication yes
+      KbdInteractiveAuthentication no
+      UsePAM yes
+      Subsystem sftp internal-sftp
+      END
+      echo 'root:webrange' | chpasswd -c sha512
+      # sshd wants an absolute path
+      "$(readlink -f /usr/local/bin/sshd)" -f /etc/ssh/sshd_config -E /var/log/sshd.log
+```
+
+Then `ssh root@jump` from any box with `openssh` (password `webrange`).
+
+### Links
+
+The config text, comments included, is the URL fragment:
+`#c=base64url(deflate-raw(YAML))`. Older `#r=` links (JSON) still open.
+A missing or broken fragment opens the default range. Links get long with
+long scripts; they're still only a URL.
+
+## Boxes and architectures
+
+| | `arch: arm64` (default) | `arch: amd64` |
+| --- | --- | --- |
+| Engine | [unkernel](https://github.com/pithings/unkernel): Linux compiled to WebAssembly | [qemu-wasm](https://github.com/ktock/qemu-wasm) (as [Trynix](https://github.com/fzakaria/trynix) builds it) emulating an x86-64 PC |
+| Userland | aarch64 Alpine | x86_64 Alpine of the same release |
+| Boot | a second or two | about a minute (BIOS, kernel, modules) |
+| Speed | fast | several times slower |
+| Nix packages | aarch64-linux | x86_64-linux |
+| GUI apps, Vulkan | yes | not yet (no display device) |
+| Needs | JSPI | JSPI and a cross-origin isolated page |
+
+Both kinds sit on the same switches, take the same config keys, and open
+the same terminal windows. amd64 boxes are for things that must be x86
+from the kernel up; to just run an x86 program or image, an arm64 box can
+run it through qemu-user (below), which boots much faster.
+
+## Nix packages
+
+`packages` takes names (`nmap`), pinned versions (`python3@3.12.4`) or
+store paths. They're built for the box's architecture, fetched by the page
+from cache.nixos.org with signature and hash checks, and linked into
+`/usr/local/bin`. Every box shares one store in the browser's private
+storage (OPFS), so a package downloads once per browser, and a reload
+downloads nothing. In a private window, or where site storage is blocked
+or full, the store lives in memory for that page load; the status bar
+says which.
+
+The Settings picker searches the same index as trynix.dev
+(nixpkgs-multiverse, live from nixmultiverse.com): pinned names first,
+versions per package with closure sizes, and versions with no build for
+the box's arch struck out. If the index can't be reached, the names the
+site pins still come up.
+
+## Container images (Docker)
+
+```yaml
+  - name: web
+    image: nginx:alpine                    # Docker Hub by default
+    nics: [{ net: lan, ip: 10.10.0.30 }]
+
+  - name: db
+    image: mariadb:11
+    memoryMiB: 512
+    env:
+      MARIADB_ROOT_PASSWORD: secret
+    nics: [{ net: lan, ip: 10.10.0.31 }]
+
+  - name: tool
+    image: busybox
+    command: "httpd -f -p 8080"            # instead of the image's CMD
+    nics: [{ net: lan, ip: 10.10.0.32 }]
+```
+
+- **What runs:** the image's `ENTRYPOINT` + `CMD` (or `command`) as the
+  box's service, as the image's `USER`, in its `WORKDIR`, with its `ENV`
+  plus `env`. Its output goes to `/var/log/webrange-image.log` outside the
+  image. Terminals open inside the image (its bash or sh). The `init`
+  script and Nix packages work too (packages land in the image's
+  `/usr/local/bin`). Networking, names and routes are the box's.
+- **Registries:** Docker Hub, ghcr.io, quay.io, ECR Public, MCR, GCR and
+  Artifact Registry, GitLab, registry.k8s.io, Elastic, NVIDIA and
+  lscr.io, by tag or `@sha256:` digest. **Public images only**: there is
+  no registry login yet.
+- **Pulling:** the page pulls the image itself and checks every
+  manifest, config and layer against its digest. Layers are kept once,
+  decompressed, in OPFS, and a pulled tag is pinned, so a reload asks the
+  registry nothing (Settings → Storage looks tags up again). Registries
+  send no CORS headers, so the page pulls through a small pass-through
+  proxy: `nix run` and `scripts/serve.mjs` serve one at `/_registry/`.
+  See [Deploying](#deploy) for static hosts.
+- **Architectures:** an arm64 box (the default) runs the image's
+  **arm64** build natively. An image with no arm64 build (or with
+  `platform: amd64` and the like) runs on the arm64 box through
+  **qemu-user**: it works, but slower. A box with **`arch: amd64`** runs the
+  image's amd64 build on the x86 QEMU engine instead, a whole x86 machine
+  (boots in minutes, not seconds).
+
+## GUI apps and Vulkan
+
+Add a GUI program to an arm64 box's packages and run it from its
+terminal: it opens as a window on the page, framed in the box's colour.
+
+```yaml
+  - name: analyst
+    memoryMiB: 1536          # Wireshark needs it
+    nics: [{ net: lan, ip: 10.10.0.40 }]
+    packages:
+      - wireshark
+      - xterm
+      - xwayland-satellite   # only for X11 apps such as xterm
+```
+
+- **Wayland apps** (Qt, GTK, SDL) work out of the box. Qt and SDL apps get
+  our title bar; GTK apps draw their own. Move with the title bar or
+  Alt+drag; dialogs open over their window; × asks the app to close.
+- **X11 apps** need `xwayland-satellite` in the box's packages; it starts
+  on `:0` when the first X client connects.
+- Every login shell has the display variables set
+  (`/etc/profile.d/webrange-gui.sh`), and every box has DejaVu fonts. A
+  shell from `exec()` doesn't read `/etc/profile`: source that file first.
+- An idle box pays nothing: the display relay only connects when the first
+  app does.
+- **Vulkan**: where the browser has WebGPU (a real GPU, or a software
+  adapter such as SwiftShader), programs see a Vulkan 1.2 device,
+  "kwvk (WebGPU)", whose calls run on the page's WebGPU, and frames go to
+  the window GPU to GPU. x86_64 programs under qemu-user get it too.
+  **Without WebGPU, apps still work**: they find no Vulkan device and draw
+  on the CPU.
+- GUI apps run on **arm64 boxes only** (image boxes included). `arch:
+  amd64` boxes have no display path yet.
+- Expect it to be slow to start: Wireshark is about 400 MB to download
+  the first time (once per browser), every pixel is drawn by an emulated
+  CPU, and `dumpcap` takes a few seconds to start capturing.
+
+## Building, deploying and testing
 
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
 the unkernel SDK and kernel, the npm deps (tcpip.js, fzstd, xzwasm,
 bundled with esbuild from `nix/deps/package-lock.json`), Trynix's Nix
-client modules, wterm and the Alpine image, plus Node and
-Chromium for development. There is no npm install step.
+client modules and qemu-wasm, wterm, wland, the Alpine images, and Node
+and Chromium for development. There is no npm install step; `vendor/` is
+built by Nix, not committed.
 
 ```sh
 nix run github:echap1/webrange      # or `nix run` in a checkout: serves http://localhost:8080/
 nix build                           # result/ is the deployable static site
-nix develop                         # dev shell: links vendor/ into the tree, sets CHROME
-node scripts/serve.mjs              #   serve the working tree
-node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
-node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
-node scripts/x86.mjs [root]         #   amd64 (QEMU) boxes beside arm64 ones (takes a few minutes)
-node scripts/images.mjs [root]      #   container image boxes (needs Docker Hub; NODE_USE_ENV_PROXY=1 behind a proxy)
-node scripts/gui.mjs [root]         #   GUI apps: Wireshark, xterm, Vulkan (downloads ~500 MB once)
+nix build .#vendor -o vendor        # just the vendored deps, for serving the working tree
+nix develop                         # dev shell: links vendor/ into the tree, sets CHROME and PLAYWRIGHT_CORE
+node scripts/serve.mjs [root]       #   serve the working tree (PORT=… to change)
 ```
-
-Deploy by copying `result/` to any static host (it must answer HTTP range
-requests, which every common one does). Needs a browser with JSPI:
-Chrome/Edge 137+, Firefox 153+ or Safari 27+. amd64 boxes need the page
-cross-origin isolated (QEMU's threads use SharedArrayBuffer): serve it with
-`Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp` (`scripts/serve.mjs` does).
-On hosts that can't set headers, such as GitHub Pages,
-`coi-serviceworker.js` beside `index.html` adds them from a service worker
-(one extra reload on the first visit), so GitHub Pages still works.
 
 To bump a pinned file, change its version in `flake.nix`, set its `hash`
 to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
 
-The smoke test boots the range in headless Chromium, pings both ways,
-resolves names, fetches `target`'s web page, pushes 8 MiB of TCP across
-the bridge, runs `nmap` from the Nix store against `target`, reloads to
-check the store came from OPFS (zero NAR downloads), and types into both
-terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
+### Deploy
 
-`node scripts/x86.mjs` boots an amd64 box between two arm64 boxes on two
-networks and checks each box's CPU, ping and names both ways, bulk TCP both
-ways, routing through the x86 box, an x86_64 `nmap` from Nix scanning an
-arm64 box, and typing in the x86 box's terminal.
+Copy `result/` to any static host that answers HTTP range requests (every
+common one does).
 
-`node scripts/multinet.mjs` checks boxes on several subnets: four boxes on
-three networks joined by two routers (`a — r1 — r2 — c`), with ping and
-4 MiB of TCP end to end both ways, TCP over a router's `eth1`, and adding
-a network card in Settings.
+- **amd64 boxes** need the page cross-origin isolated (QEMU's threads use
+  SharedArrayBuffer): serve it with `Cross-Origin-Opener-Policy:
+  same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
+  (`scripts/serve.mjs` does). On hosts that can't set headers, such as
+  GitHub Pages, `coi-serviceworker.js` beside `index.html` adds them from a
+  service worker (one extra reload on the first visit).
+- **Image boxes** need the registry proxy. A static host has none, so run
+  `scripts/registry-proxy.mjs` as a Cloudflare Worker
+  (`npx wrangler deploy scripts/registry-proxy.mjs`) and point
+  `<meta name="webrange-registry-proxy">` in `index.html` at it. It only
+  relays GET/HEAD to an allowlist of registry hosts
+  (`WEBRANGE_REGISTRY_HOSTS` adds more, comma-separated), drops the token
+  on CDN redirects, and needs no trust: the page checks every digest.
 
-## How it fits together
+### Tests
+
+There is no CI: these headless-Chromium scripts are the tests. Each serves
+the site on a free port, boots a range and checks it. They take an
+optional site root (default: the working tree, which needs `vendor/`), and
+read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
+`index.mjs`), both set by `nix develop`. `SHOT=dir/` saves screenshots.
+
+| Script | Checks | Notes |
+| --- | --- | --- |
+| `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
+| `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
+| `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
+| `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
+| `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
+| `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
+
+Run them one at a time: two test browsers at once can run out of memory.
+For Vulkan in headless Chromium, `gui.mjs` passes
+`--enable-unsafe-webgpu --enable-features=Vulkan,WebGPUService
+--use-vulkan=swiftshader --use-angle=vulkan --enable-unsafe-swiftshader`.
+`globalThis.WEBRANGE_DEBUG = 1` before the page loads traces amd64 boot
+and the guest control channel to the console.
+
+## How it works
 
 ```
  index.html ── src/main.js (App) ── Box (src/box.js) ── RemoteVm ═══ Web Worker: box-worker.js ── createKernel({ net: port })
@@ -133,7 +478,7 @@ a network card in Settings.
   live status of its Nix packages with download progress. One window per
   box, framed in its colour, with terminal tabs: `+` opens a login shell
   on a new pty, `×` closes it; closing the window closes its terminals and
-  the sidebar reopens it. **Settings** edits the range on a draft: boxes
+  the sidebar reopens it. **Settings** (a non-modal `<dialog>` on the desktop, dragged and stacked with the terminals) edits the range on a draft: boxes
   (add/remove, name, colour, network, address, memory, Nix packages,
   startup script), networks (add/remove, subnets), the **config file**
   (the whole range as YAML in a CodeMirror editor, two-way synced with the
@@ -256,51 +601,56 @@ a network card in Settings.
   IP) are not handled yet.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
-## Known limits / next steps
+## Known limitations
 
-- kwnet uses checksum offload and TSO, so frames on the switch carry
-  partial checksums and up to 64 KiB TCP segments. Guests accept them; a
-  packet capture will need the tap to segment and fix checksums
-  (`src/segment.js` does the TCP part).
-- Each box's kernel runs in its own Web Worker (unkernel inline inside our
-  worker, because unkernel's built-in worker mode only takes network specs
-  that wrap its NAT). Frames, exec and pty traffic cross via postMessage
-  with transferred buffers. SMP boxes (`cpus > 1`) would additionally need
-  cross-origin isolation headers.
-- One NIC per box (kwnet is a single `eth0`); multi-homed routers need
-  VLANs or a second device.
-- The store is written from the page with `createWritable()`, which Safari
-  lacks on the main thread; Safari falls back to the in-memory store.
-- amd64 boxes cold-boot (BIOS, kernel, module probing): about a minute to a
-  shell in headless Chromium. Resuming a migration snapshot, as Trynix
-  does, would cut that to seconds, but needs a native build of the same
-  QEMU fork to take it. Under emulation they run several times slower than
-  arm64 boxes; TCP out of an amd64 box measured about 0.4 MiB/s (into it,
-  2 MiB/s). Each amd64 box keeps its own copy of the store paths it uses
-  in memory, and every amd64 box reserves QEMU's fixed 2.3 GB wasm heap
-  (virtual; the browser commits what the guest touches).
-- Container images: public images only (no registry login yet), Docker
-  Hub's anonymous pull limit applies, and devices or fifos in layers are
-  skipped (the box's `/dev` is its own). amd64 images under qemu-user are
-  much slower than arm64 ones, and some don't work there: the old MariaDB
-  in `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
-  arm64 build, such as `mariadb:11`, which runs natively). Images whose
-  command expects to be PID 1 (s6, systemd) don't start their services.
-- Not yet: lazy download-on-first-use (Trynix has it). Wireshark's
-  closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
-- GUI pixels travel as the relay's compressed damage rectangles
+- **No internet in the range.** Boxes talk to each other only; there is
+  no NAT or uplink to the outside.
+- **Container images**: public images only (no registry login yet).
+  Docker Hub's anonymous pull limit applies (100 manifests per 6 hours per
+  IP). Devices and fifos in layers are skipped (the box's `/dev` is its
+  own). Images whose command expects to be PID 1 (s6, systemd) don't
+  start their services. amd64 images under qemu-user are much slower than
+  arm64 ones, and some don't work there: the old MariaDB in
+  `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
+  arm64 build, such as `mariadb:11`, which runs natively, or use
+  `arch: amd64`).
+- **amd64 boxes** cold-boot (BIOS, kernel, module probing): about a
+  minute to a shell in headless Chromium. Resuming a migration snapshot,
+  as Trynix does, would cut that to seconds, but needs a native build of
+  the same QEMU fork to take it. Under emulation they run several times
+  slower than arm64 boxes; TCP out of an amd64 box measured about
+  0.4 MiB/s (into it, 2 MiB/s). Each amd64 box keeps its own copy of the
+  store paths it uses in memory, and every amd64 box reserves QEMU's fixed
+  2.3 GB wasm heap (virtual; the browser commits what the guest touches).
+  They have no GUI or Vulkan yet.
+- **GUI apps**: pixels travel as the relay's compressed damage rectangles
   (`--buffers copy`), compressed by the emulated CPU. `--buffers kwshm`
   (the page reading app buffers straight from guest memory) needs the
   compositor to read the worker's memory, one round trip per commit. GL
   apps render in software (unkernel's `gl`/`gpu`, virgl on WebGL2, is not
-  wired up yet). vkcube dlopens libwayland-client by name: every box has
-  one in `LD_LIBRARY_PATH` for aarch64, but an x86_64 one must be given.
-  amd64 boxes on QEMU (system emulation) have no GUI or Vulkan path yet.
+  wired up yet). Apps render at scale 1. vkcube dlopens
+  libwayland-client by name: every box has one in `LD_LIBRARY_PATH` for
+  aarch64, but an x86_64 one must be given.
+- **Downloads**: no lazy download-on-first-use yet (Trynix has it), so a
+  package's whole closure downloads before it's linked. Wireshark's
+  closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
+- **Packet captures on the switch**: kwnet uses checksum offload and TSO,
+  so frames on the switch carry partial checksums and up to 64 KiB TCP
+  segments. Guests accept them; a capture from the page's tap will need to
+  segment and fix checksums (`src/segment.js` does the TCP part). Captures
+  inside a box (tcpdump, Wireshark) are fine.
+- **One CPU per box.** Each box's kernel runs in its own Web Worker;
+  there is no SMP.
+- **Safari** lacks `createWritable()` on the main thread, which the store
+  writes with, so it falls back to the in-memory store.
+- **Nix OpenSSH**: `sshd` isn't linked to libcrypt, so password login
+  needs `UsePAM yes` (see the [SSH example](#example-an-ssh-server-with-password-login)).
 
 ## Licences
 
-WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0 (so is the x86_64 kwvk we build from it); wterm is Apache-2.0; wland is MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
+WebRange's own code is MIT. unkernel's SDK is MIT and its kernel GPL-2.0
+(so is the x86_64 kwvk we build from it); wterm is Apache-2.0; wland is
+MPL-2.0 and MIT; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
 qemu-wasm is QEMU (GPL-2.0), built by Trynix from its published sources and
 patches; SeaBIOS is LGPL-3.0; the x86 guest's Linux kernel is GPL-2.0 and
-Alpine's packages carry their own licences; coi-serviceworker is MIT. `vendor/` is built by Nix, not committed.
+Alpine's packages carry their own licences; coi-serviceworker is MIT.
