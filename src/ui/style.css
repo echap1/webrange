@@ -299,6 +299,15 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .envrow .eq { color: var(--dim); }
 .envrow .x { background: none; border-color: transparent; color: var(--dim); padding: 2px 8px; }
 .envrow .x:hover { color: var(--bad); }
+.files { display: flex; flex-direction: column; gap: 10px; }
+.filerow { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; border-left: 1px dashed var(--line); }
+.filehead { display: grid; grid-template-columns: minmax(160px, 1fr) 64px minmax(80px, 140px) auto; gap: 6px; align-items: center; }
+.filehead .x { background: none; border-color: transparent; color: var(--dim); padding: 2px 8px; }
+.filehead .x:hover { color: var(--bad); }
+.filebar { display: flex; gap: 8px; align-items: center; }
+.filebar select { flex: none; width: auto; }
+.filebar small { color: var(--dim); font-size: 11px; }
+.filerow textarea { font: 12px ui-monospace, monospace; resize: vertical; }
 .field .inline select { flex: 1; }
 .field .inline select + input[type=number] { flex: none; width: 90px; }
 .configview .refex { margin: 6px 0 12px; }

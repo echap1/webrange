@@ -6,7 +6,7 @@
 //   Boxes     add / remove boxes; per box every key the config has: name,
 //             colour, network cards and routing, container image (and its
 //             command, environment and platform), CPU (arm64 or amd64),
-//             base system, memory, Nix packages, startup script
+//             base system, memory, Nix packages, files, startup script
 //   Networks  add / remove networks and set their subnets
 //   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store and container images live, keeping and clearing them
@@ -23,7 +23,7 @@
 
 import { dragBy, fill, h, mb, raise } from "./dom.js";
 import { PackageSearch } from "./package-search.js";
-import { MAX_NICS, PALETTE, isRouter, joinArgs, nextFreeIp, parseSubnet, splitArgs } from "../range.js";
+import { MAX_NICS, PALETTE, bytesToBase64, fileBytes, isRouter, joinArgs, nextFreeIp, parseSubnet, splitArgs } from "../range.js";
 import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
 import { ARCHES, normalizeArch } from "../arch.js";
@@ -372,11 +372,91 @@ export class Settings {
 				normalizeArch(b.arch) === "amd64"
 					? "GUI apps need an ARM64 box: x86-64 boxes have no display yet."
 					: "GUI apps (e.g. wireshark) open as windows on the page, with Vulkan where the browser has WebGPU; X11 apps (e.g. xterm) also need xwayland-satellite. Wireshark needs 1536 MiB of memory.")),
+			this.filesField(b),
 			field("Startup script", h("textarea", { rows: 4, spellcheck: false, value: b.init ?? "", oninput: (e) => { b.init = e.target.value || undefined; }, onchange: rerender }),
 				"Runs as root once the network is up, detached (services it starts keep running)."),
 			h("div", { className: "danger" },
 				h("button", { onclick: () => { this.draft.boxes.splice(this.boxIdx, 1); rerender(); } }, `Remove ${b.name || "box"}`)),
 		);
+	}
+
+	/**
+	 * Files written into the box at boot: per file its path, mode and owner,
+	 * and its bytes as text (content:) or base64 (base64:), typed or
+	 * uploaded. An upload that is UTF-8 text becomes content:, anything
+	 * else base64:.
+	 */
+	filesField(b) {
+		const rerender = () => this.render();
+		const files = b.files ?? [];
+		const setFiles = (list) => {
+			if (list.length) b.files = list;
+			else delete b.files;
+		};
+		const opt = (f, k, v) => {
+			if (v) f[k] = v;
+			else delete f[k];
+		};
+		const fileRow = (f, i) => {
+			const binary = f.base64 != null;
+			let bytes = null;
+			try {
+				bytes = fileBytes(f);
+			} catch {}
+			const text = bytes && asText(bytes);
+			const upload = h("input", { type: "file", hidden: true, onchange: async (e) => {
+				const file = e.target.files[0];
+				if (!file) return;
+				const data = new Uint8Array(await file.arrayBuffer());
+				const t = asText(data);
+				delete f.content;
+				delete f.base64;
+				if (t != null) { if (t) f.content = t; }
+				else f.base64 = bytesToBase64(data, 76);
+				if (!f.path || /^\/root\/file\d+$/.test(f.path)) f.path = `/root/${file.name}`;
+				rerender();
+			} });
+			const setKind = (kind) => {
+				if (kind === "base64" && !binary) {
+					const data = new TextEncoder().encode(f.content ?? "");
+					delete f.content;
+					f.base64 = bytesToBase64(data, 76);
+				} else if (kind === "text" && binary && text != null) {
+					delete f.base64;
+					if (text) f.content = text;
+				}
+				rerender();
+			};
+			return h("div", { className: "filerow" },
+				h("div", { className: "filehead" },
+					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: "/absolute/path", "aria-label": "Path",
+						oninput: (e) => { f.path = e.target.value.trim(); }, onchange: rerender }),
+					h("input", { value: f.mode ?? "", className: "mono mode", spellcheck: false, placeholder: "644", title: "Mode, in octal (default 644)", "aria-label": "Mode",
+						onchange: (e) => { opt(f, "mode", e.target.value.trim()); rerender(); } }),
+					h("input", { value: f.owner ?? "", className: "mono owner", spellcheck: false, placeholder: "root", title: "Owner: user or user:group (default root)", "aria-label": "Owner",
+						onchange: (e) => { opt(f, "owner", e.target.value.trim()); rerender(); } }),
+					h("button", { className: "x", title: `Remove ${f.path || "file"}`, onclick: () => { setFiles(files.filter((_, j) => j !== i)); rerender(); } }, "×")),
+				h("div", { className: "filebar" },
+					h("select", { title: "How the file's bytes are written in the config", "aria-label": "Content form", onchange: (e) => setKind(e.target.value) },
+						h("option", { value: "text", selected: !binary, disabled: binary && text == null }, "Text"),
+						h("option", { value: "base64", selected: binary }, "Base64 (binary)")),
+					h("button", { title: "Fill this file from one on your computer", onclick: () => upload.click() }, "Upload…"),
+					upload,
+					h("small", {}, bytes ? `${bytes.length.toLocaleString()} bytes${bytes.length > 32768 ? ": big files make long links" : ""}` : "not valid base64")),
+				h("textarea", { rows: Math.min(8, Math.max(2, ((binary ? f.base64 : f.content) ?? "").split("\n").length)), spellcheck: false, "aria-label": binary ? "Base64" : "Content",
+					value: (binary ? f.base64 : f.content) ?? "", placeholder: binary ? "base64" : "(empty file)",
+					oninput: (e) => { opt(f, binary ? "base64" : "content", e.target.value); }, onchange: rerender }),
+			);
+		};
+		const addFile = () => {
+			let n = files.length + 1;
+			while (files.some((f) => f.path === `/root/file${n}`)) n++;
+			setFiles([...files, { path: `/root/file${n}` }]);
+			rerender();
+		};
+		return h("div", { className: "field" }, h("span", {}, "Files"),
+			h("div", { className: "files" }, files.map(fileRow), h("div", {}, h("button", { onclick: addFile }, "+ Add file"))),
+			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small.`));
 	}
 
 	/** Memory: the usual sizes, or any 64–4096 MiB (a size the config sets that isn't in the list is offered as itself). */
@@ -577,6 +657,16 @@ function reference() {
 			h("strong", {}, ex.title), h("button", { title: "Copy to the clipboard", onclick: (e) => copy(ex.yaml + "\n", e.currentTarget) }, "Copy"),
 			h("div", { className: "doc" }, ex.doc),
 			h("pre", {}, ex.yaml))));
+}
+
+/** Bytes as text, if they are UTF-8 with no NULs (a text file); else null. */
+function asText(bytes) {
+	if (bytes.includes(0)) return null;
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+	} catch {
+		return null;
+	}
 }
 
 function download(name, text) {

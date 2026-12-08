@@ -92,6 +92,13 @@ export const SCHEMA = {
 			} }, doc: "Network interfaces (eth0, eth1, …), one per network." },
 			router: { type: "boolean", doc: "Forward between its networks (default: true with 2+ nics)." },
 			packages: { type: "list", of: str, doc: "Nix packages for the box's arch: name, name@version or /nix/store/<hash>-name. GUI programs among them (arm64 boxes) open as windows on the page, with Vulkan where the browser has WebGPU; X11 programs also need xwayland-satellite." },
+			files: { type: "list", of: { type: "map", required: ["path"], map: {
+				path: { ...str, doc: "Where it goes: an absolute path, e.g. /etc/motd. Missing directories are made; an existing file is replaced." },
+				content: { ...str, doc: "The file's text (use | for several lines). Empty if neither this nor base64 is given." },
+				base64: { ...str, doc: "Instead of content: the file's bytes as base64, for binary files (line breaks are ignored)." },
+				mode: { ...str, pattern: /^[0-7]{3,4}$/, hint: 'an octal mode like "644" or "0755"', doc: 'Permissions in octal, e.g. "755" for a script (default 644). Quote it: YAML reads 0755 as a number.' },
+				owner: { ...str, doc: "user or user:group (names or numbers, looked up in the box's own /etc/passwd, the image's for image boxes; default root). user alone takes the user's group." },
+			} }, doc: "Files written into the box at boot (inside the image, for image boxes), after packages are linked and before the image's command and init run. They travel in the link, so keep them small." },
 			init: { ...str, doc: "Shell script run as root once the network is up, after packages are linked (inside the image, for image boxes). Use | for several lines." },
 		} } },
 	},
@@ -124,6 +131,20 @@ export const EXAMPLES = [
       - wireshark
       - xterm
       - xwayland-satellite   # only for X11 apps such as xterm` },
+	{ title: "Files", doc: "Files written at boot, before init: text with content:, binary bytes with base64:. mode and owner are optional.", yaml: `  - name: files
+    files:
+      - path: /etc/motd
+        content: |
+          Authorised users only.
+      - path: /home/user/bin/hello
+        mode: "755"
+        owner: user
+        content: |
+          #!/bin/sh
+          echo hello from $(hostname)
+      - path: /opt/blob.bin
+        base64: AAEC/w==
+    init: /home/user/bin/hello > /tmp/hello.txt` },
 	{ title: "Router", doc: "A box on two networks forwards between them; router: false makes it a plain jump host.", yaml: `  - name: gw
     nics:
       - net: dmz
@@ -264,6 +285,15 @@ function locate(doc, spec, message) {
 	for (const b of seqItems("boxes")) {
 		if (!isMap(b) || !message.startsWith(`${b.get("name")}:`)) continue;
 		// Point at the setting the message talks about, if we can tell.
+		if ((m = /: file ("(?:[^"\\]|\\.)*")/.exec(message))) {
+			const path = JSON.parse(m[1]);
+			const files = b.get("files", true);
+			const f = (isSeq(files) ? files.items : []).filter((x) => isMap(x) && String(x.get("path") ?? "") === path).at(/twice/.test(message) ? -1 : 0);
+			if (f) {
+				const k = /base64/.test(message) ? "base64" : /mode/.test(message) ? "mode" : /owner/.test(message) ? "owner" : "path";
+				return span(f.get(k, true) ?? f.get("path", true) ?? f);
+			}
+		}
 		const nics = b.get("nics", true);
 		for (const nic of isSeq(nics) ? nics.items : []) {
 			if (!isMap(nic)) continue;
@@ -304,8 +334,8 @@ function merge(doc, node, value) {
 	if (Array.isArray(value)) {
 		if (!isSeq(node)) return create(doc, value);
 		const old = [...node.items];
-		const key = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v.name ?? v.net ?? null : null);
-		const nodeKey = (n) => (isMap(n) ? n.get("name") ?? n.get("net") ?? null : isScalar(n) ? n.value : null);
+		const key = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v.name ?? v.net ?? v.path ?? null : null);
+		const nodeKey = (n) => (isMap(n) ? n.get("name") ?? n.get("net") ?? n.get("path") ?? null : isScalar(n) ? n.value : null);
 		const claimed = new Set();
 		const pickFor = (v, i) => {
 			const k = key(v) ?? (typeof v !== "object" ? v : null);

@@ -173,7 +173,8 @@ Each box:
 | `nics` | | Network cards, `eth0`, `eth1`, ... in order: a list of `{ net, ip }`, at most 4, one per network. A box with no cards has no network. |
 | `router` | `true` with 2+ cards | Whether the box forwards packets between its networks. |
 | `packages` | | Nix packages: `name`, `name@version` or `/nix/store/<hash>-name`. |
-| `init` | | Shell script run as root once the network is up. Packages are already linked, so it can use them. |
+| `files` | | Files written into the box at boot: a list of `{ path, content \| base64, mode, owner }`. See [Files](#files). |
+| `init` | | Shell script run as root once the network is up. Packages are already linked and `files` written, so it can use them. |
 | `image` | | Run a container image as the box, e.g. `nginx:alpine` or `ghcr.io/owner/name:tag`. See [Container images](#container-images-docker). |
 | `env` | | Image boxes: environment variables for the image's command, terminals and `init` (like `docker run -e`). |
 | `command` | | Image boxes: replaces the image's `CMD` (its `ENTRYPOINT` stays). A list of arguments, or a string run with `sh -c`. |
@@ -185,6 +186,42 @@ errors, marked on their line in the config editor.
 
 There is no outside network: boxes reach each other, not the internet.
 Nix packages and images are downloaded by the page, not by the boxes.
+
+### Files
+
+`files:` puts files on a box's file system at boot, after its packages
+are linked and before anything runs: an image box's command and the
+`init` script both see them. In an image box they go inside the image.
+
+```yaml
+boxes:
+  - name: web
+    files:
+      - path: /etc/motd                 # absolute; missing directories are made
+        content: |
+          Authorised users only.
+      - path: /home/user/bin/hello
+        mode: "755"                     # octal, default 644
+        owner: user                     # user or user:group, default root
+        content: |
+          #!/bin/sh
+          echo hello from $(hostname)
+      - path: /opt/blob.bin
+        base64: AAEC/w==                # binary files: the bytes as base64 (line breaks ignored)
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `path` | (required) | Absolute path. An existing file there is replaced (a symlink is replaced, not followed); symlinked parent directories are followed inside the box's own root. |
+| `content` | | The file's text. |
+| `base64` | | Instead of `content`: the file's bytes as base64, for binary files. With neither, the file is empty. |
+| `mode` | `644` | Permissions in octal, e.g. `"755"`. |
+| `owner` | `root` | `user` or `user:group`, names or numbers, looked up in the box's own `/etc/passwd` and `/etc/group` (the image's, in an image box). A user alone gets their own group. |
+
+In Settings, each box's **Files** list edits the same keys: type the text,
+or **Upload…** a file from your computer (text files become `content`,
+anything else `base64`). Files travel in the range link like everything
+else, so keep them small: a link with a big file in it gets long.
 
 ### Example: two subnets and a router
 
@@ -434,12 +471,13 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | Script | Checks | Notes |
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
-| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets and router overrides shows in the form; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
+| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides and files (text and base64, mode, owner) shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
 | `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address. | `X86=1`: browse from an amd64 box (about 4 min). Downloads python3 for the test's web server. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
+| `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one). | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
 Run them one at a time: two test browsers at once can run out of memory.
