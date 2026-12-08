@@ -3,9 +3,11 @@
 // subscribe with box.listeners and read the fields below.
 
 import { RemoteVm } from "./remote-vm.js";
-import { boxMac } from "./range.js";
+import { NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
+/** Guest helpers served at /opt/webrange (box-worker.js). */
+const TOOLS = { tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href };
 export const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 export class Box {
@@ -22,7 +24,8 @@ export class Box {
 		this.color = spec.color ?? "#868e96";
 		this.mac = boxMac(index, 0);
 		this.vm = null;
-		this.port = null;
+		/** Switch port per NIC (eth0, eth1, ...). */
+		this.ports = [];
 		this.sh = null;
 		this.ready = null;
 		/** booting | installing | running | failed | stopped */
@@ -40,6 +43,15 @@ export class Box {
 		return this.spec.nics?.[0] ?? null;
 	}
 
+	get nics() {
+		return this.spec.nics ?? [];
+	}
+
+	/** eth<n>'s MAC. */
+	macOf(n) {
+		return boxMac(this.index, n);
+	}
+
 	/** Tell the UI something changed. */
 	changed() {
 		for (const fn of this.listeners) fn(this);
@@ -51,11 +63,13 @@ export class Box {
 		this.changed();
 	}
 
-	/** Plug the box's NIC into its network's switch (before the switch is bridged). */
+	/** Plug each NIC into its network's switch (before the switches are bridged). */
 	async connect() {
-		if (!this.nic) return;
-		const sw = this.range.switches.get(this.nic.net);
-		this.port = await sw.addPort(this.name, this.mac, this.nic.ip);
+		this.ports = [];
+		for (const [n, nic] of this.nics.entries()) {
+			const sw = this.range.switches.get(nic.net);
+			this.ports.push(await sw.addPort(`${this.name}/eth${n}`, this.macOf(n), nic.ip));
+		}
 	}
 
 	start() {
@@ -74,8 +88,10 @@ export class Box {
 		this.vm = new RemoteVm({
 			name: this.name,
 			distro,
-			mac: this.port ? this.mac : undefined,
-			port: this.port,
+			mac: this.ports.length ? this.mac : undefined,
+			ports: this.ports,
+			tools: TOOLS,
+			segment: isRouter(this.spec),
 			memoryMiB: this.spec.memoryMiB ?? 256,
 			log: (m) => console.debug(`[${this.name}]`, m),
 		});
@@ -89,6 +105,7 @@ export class Box {
 		// wait for that job, then name the box.
 		await sh("/usr/lib/kw/net wait");
 		await sh(`hostname ${this.name} && echo ${this.name} > /etc/hostname`);
+		await this.configureNetwork();
 		// Every box of the range resolves by name.
 		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
@@ -101,6 +118,31 @@ export class Box {
 			const r = await sh(`setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`);
 			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
 		}
+	}
+
+	/**
+	 * eth1, eth2, ...: a TAP each, carried to the page by tapvsock, with the
+	 * spec's static address. Then forwarding (routers) and static routes to
+	 * every other network reachable through routers (range.js routesFor).
+	 */
+	async configureNetwork() {
+		const lines = [];
+		for (const [n, nic] of this.nics.entries()) {
+			if (n === 0) continue;
+			const sn = parseSubnet(this.range.spec.networks.find((x) => x.name === nic.net)?.subnet);
+			lines.push(
+				`setsid /opt/webrange/tapvsock eth${n} ${NIC_PORT_BASE + n} </dev/null >>/var/log/webrange-eth${n}.log 2>&1 &`,
+				`for i in $(seq 50); do [ -e /sys/class/net/eth${n} ] && break; sleep 0.1; done`,
+				`ip link set dev eth${n} address ${this.macOf(n)}`,
+				`ip addr add ${nic.ip}/${sn.prefix} dev eth${n}`,
+				`ip link set dev eth${n} up`,
+			);
+		}
+		if (isRouter(this.spec)) lines.push("sysctl -qw net.ipv4.ip_forward=1");
+		for (const r of routesFor(this.range.spec, this.name)) lines.push(`ip route replace ${r.subnet} via ${r.via} dev ${r.dev}`);
+		if (!lines.length) return;
+		const r = await this.sh(lines.join("\n"));
+		if (r.exitCode) console.warn(`[${this.name}] network setup exited ${r.exitCode}:`, r.stderr);
 	}
 
 	/**

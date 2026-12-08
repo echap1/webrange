@@ -202,6 +202,13 @@ dialog.settings .problems { margin: 0; padding-left: 18px; color: var(--bad); }
 .field > span { color: var(--dim); font-size: 12px; }
 .field > small { color: var(--dim); font-size: 11px; }
 .field textarea { font: 12px ui-monospace, monospace; resize: vertical; }
+.nics { display: flex; flex-direction: column; gap: 6px; }
+.nicrow { display: grid; grid-template-columns: 38px minmax(140px, 1fr) minmax(160px, 1fr) auto; gap: 8px; align-items: center; }
+.nicrow .dev { color: var(--dim); }
+.nicrow .x { background: none; border-color: transparent; color: var(--dim); padding: 2px 8px; }
+.nicrow .x:hover { color: var(--bad); }
+.nicfoot { display: flex; align-items: center; gap: 14px; }
+.nicfoot .check { display: inline-flex; align-items: center; gap: 6px; color: var(--fg, inherit); font-size: 13px; }
 .inline { display: flex; gap: 6px; }
 .inline input { flex: 1; min-width: 0; }
 .swatches { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; }
