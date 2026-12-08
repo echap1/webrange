@@ -81,6 +81,8 @@ class App {
 		document.addEventListener("contextmenu", (e) => {
 			if (e.target.closest("input, textarea, select, [contenteditable=true], .cm-editor")) return;
 			e.preventDefault();
+			// Inside a GUI app (its surfaces and popups) the right button goes to the app, which draws its own menu.
+			if (e.target.closest(".gbody") || (e.target.closest(".gui-layer") && !e.target.closest(".titlebar"))) return;
 			for (let el = e.target; el; el = el.parentElement) {
 				const items = typeof el.contextItems === "function" ? el.contextItems(e) : null;
 				if (items) return void showMenu(items, e.clientX, e.clientY);

@@ -166,7 +166,7 @@ Each box:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `name` | (required) | Hostname: lowercase letters, digits and dashes. Every box can reach every other box by name (`/etc/hosts`). |
-| `distro` | `alpine` | Base system. Alpine is the only one. |
+| `distro` | `alpine` | Base system: Alpine's musl and busybox, without `apk` (packages come from Nix). Alpine is the only one. |
 | `arch` | `arm64` | `arm64` (also `aarch64`) or `amd64` (also `x86_64`, `x86`). See [Boxes and architectures](#boxes-and-architectures). |
 | `color` | | Window and label colour, a **quoted** `"#rrggbb"`. |
 | `memoryMiB` | `256` | Guest RAM, 64 to 4096. |
@@ -290,6 +290,13 @@ The Settings picker searches the same index as trynix.dev
 versions per package with closure sizes, and versions with no build for
 the box's arch struck out. If the index can't be reached, the names the
 site pins still come up.
+
+Nix is the only package manager in a box: the Alpine base has no `apk`,
+and a command that isn't there is just "not found" (unkernel's image
+would otherwise install a package for any unknown command). Add what a
+box needs to its `packages`. Foreign binaries (x86_64 on an arm64 box)
+run through the box's `qemu-user` package, if it has one; container
+image boxes keep whatever package manager their image ships.
 
 ## Container images (Docker)
 
