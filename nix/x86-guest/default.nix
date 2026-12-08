@@ -1,7 +1,7 @@
 # The x86 (amd64) box: what the page hands QEMU-wasm (src/qemu-worker.js).
 #
 #   bzImage              nixpkgs' x86_64 kernel, substituted from cache.nixos.org
-#   initramfs.cpio.gz    Alpine's x86_64 minirootfs (the same Alpine release as
+#   initramfs.cpio.gz    Alpine's x86_64 minirootfs without apk (the same Alpine release as
 #                        unkernel's arm64 image), the kernel modules the machine
 #                        needs, wragent and the boot scripts in this directory
 #   *.bin                SeaBIOS and the option ROMs QEMU's -L directory holds
@@ -57,6 +57,8 @@ pkgs.runCommand "webrange-x86-guest-${alpineVersion}" {
   mkdir -p $out root
   tar -xzf ${minirootfs} -C root --no-same-owner --no-same-permissions --delay-directory-restore 2>/dev/null || tar -xzf ${minirootfs} -C root
   chmod -R u+w root
+  # No apk: Nix is a box's only package manager (as on arm64, src/box.js NO_APK).
+  rm -rf root/sbin/apk root/etc/apk root/lib/apk root/usr/share/apk root/var/cache/apk root/usr/lib/libapk.so*
 
   # Kernel modules: the list above and everything it depends on, uncompressed
   # (busybox modprobe reads plain .ko), with a modules.dep for just those.

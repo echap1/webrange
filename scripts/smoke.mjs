@@ -1,5 +1,5 @@
 // Headless check of the whole range through its UI. Serves the site, opens
-// it in Chromium, and checks: networking between boxes (ping, names, HTTP,
+// it in Chromium, and checks: no apk (Nix only), networking between boxes (ping, names, HTTP,
 // 8 MiB of TCP), Nix packages from the shared store (nmap against target),
 // the status sidebar, terminal windows and tabs (titles following the
 // command, right-click menus, moving a tab, exit), Settings (add a
@@ -52,6 +52,10 @@ check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, true, `${nars} N
 
 // Networking
 check("names", (await run("attacker", "hostname")).out === "attacker" && (await run("target", "hostname")).out === "target");
+// Nix is the only package manager: no apk, and an unknown command at an interactive prompt installs nothing.
+check("no apk", (await run("attacker", "command -v apk || ls /etc/apk /sbin/apk 2>/dev/null")).out === "");
+const nf = await run("attacker", "su - user -c 'sh -lic htop' 2>&1; ls /usr/local/bin/htop /usr/bin/htop 2>&1 | grep -c 'No such'");
+check("unknown command is just not found", /htop: not found/.test(nf.out) && !/apk|install/i.test(nf.out) && nf.out.endsWith("2"), nf.out.replace(/\n/g, " | "));
 check("ping attacker -> target", (await run("attacker", "ping -c 2 -W 2 target")).code === 0);
 check("ping target -> attacker", (await run("target", "ping -c 2 -W 2 10.10.0.10")).code === 0);
 check("HTTP across the bridge", (await run("attacker", "wget -qO- -T 5 http://target/")).out === "hello from target");
