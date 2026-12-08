@@ -44,6 +44,7 @@ boxes:
 
   - name: target
     distro: alpine
+    # Or run a Docker/OCI image as the box: image: nginx:alpine
     color: "#1971c2"
     nics:
       - net: lan
@@ -76,6 +77,9 @@ export const SCHEMA = {
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
+			image: { ...str, doc: "A container image to run as the box, e.g. nginx:alpine or ghcr.io/owner/name:tag (Docker Hub by default). Its command runs as the box's service; terminals open in it." },
+			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64"], doc: "The box's machine: arm64 (default, fast) or amd64." },
+			platform: { ...str, pattern: /^(linux\/)?[a-z0-9]+(\/v[0-9]+)?$/, hint: "a platform like amd64, arm64 or linux/arm/v7", doc: "Which image of a multi-platform image to run (default: the box's arch; others run emulated through qemu-user)." },
 			color: { ...str, pattern: /^#[0-9a-fA-F]{6}$/, hint: 'a quoted #rrggbb colour, like "#1971c2"', doc: "Window and label colour." },
 			memoryMiB: { ...int(64, 4096), doc: "Guest RAM (default 256)." },
 			nics: { type: "list", of: { type: "map", required: ["net", "ip"], map: {

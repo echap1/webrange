@@ -4,7 +4,7 @@
 //             memory, Nix packages, startup script
 //   Networks  add / remove networks and set their subnets
 //   Config    the whole range as a YAML file (config.js), in a code editor
-//   Storage   where the shared Nix store lives, keeping it, clearing it
+//   Storage   where the shared Nix store and container images live, keeping and clearing them
 //
 // The form tabs edit `draft` (a spec); the Config tab edits `yaml` (text).
 // They stay in step: form changes are written into the YAML in place
@@ -268,6 +268,9 @@ export class Settings {
 				h("small", {}, nics.length > 1
 					? "eth0 is the box's own card; eth1 and up are TAP cards. Other boxes reach these networks through routing boxes automatically."
 					: "One card per network. Add a second to make this box a router between networks.")),
+			field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
+				oninput: (e) => { b.image = e.target.value.trim() || undefined; }, onchange: rerender }),
+				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. arm64 images run natively; images with only amd64 (or platform: amd64 in the config) run through qemu-user."),
 			field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
 				MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
 			field("Nix packages", h("div", { className: "pkgfield" },
@@ -357,6 +360,20 @@ export class Settings {
 					this.render();
 					this.app.onStoreChanged?.();
 				} }, "Clear Nix store"),
+				h("h3", {}, "Container images"),
+				h("p", { className: "muted" }, this.app.images?.mode === "opfs"
+					? "Image layers are kept in the origin private file system, by digest; a tag is asked of the registry once, then pinned in this browser until you refresh it."
+					: "Memory only: images download again next visit."),
+				h("div", { className: "row" },
+					h("button", { onclick: async () => {
+						await this.app.images.forgetTags();
+						alert("Tags will be looked up again the next time the range starts (Apply and restart, or reload). Unchanged layers aren't downloaded again.");
+					} }, "Look up image tags again"),
+					h("button", { onclick: async () => {
+						if (!confirm("Delete every container image kept in this browser? Running image boxes may lose files until the range restarts.")) return;
+						await this.app.images.clear();
+						this.render();
+					} }, "Clear images")),
 			);
 		});
 		return out;
