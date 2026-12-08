@@ -11,6 +11,7 @@
 // the page with the new spec. Either way the range link is updated.
 
 import { fill, h, mb } from "./dom.js";
+import { PackageSearch } from "./package-search.js";
 import { PALETTE, nextFreeIp, parseSubnet, rangeProblems } from "../range.js";
 
 const MEMORY = [128, 256, 512, 1024, 2048];
@@ -29,6 +30,9 @@ export class Settings {
 		document.body.append(this.dialog);
 		this.section = "boxes";
 		this.boxIdx = 0;
+		this.picker = new PackageSearch({ pins: () => this.app.store.pinnedPackages(), onChange: () => this.render() });
+		/** package spec -> Promise of why no box can fetch it (null: fine or unknown). */
+		this.problems = new Map();
 	}
 
 	/** Open on a box (by name) or a section ("boxes" | "networks" | "storage"). */
@@ -38,7 +42,7 @@ export class Settings {
 		this.section = section;
 		const i = this.draft.boxes.findIndex((b) => b.name === boxName);
 		this.boxIdx = i >= 0 ? i : Math.min(this.boxIdx, Math.max(0, this.draft.boxes.length - 1));
-		this.pins = await this.app.store.pinnedNames();
+		this.pins = await this.app.store.pinnedPackages();
 		this.render();
 		this.dialog.showModal();
 	}
@@ -128,15 +132,6 @@ export class Settings {
 				rerender();
 			},
 		}, h("option", { value: "" }, "(no network)"), this.draft.networks.map((n) => h("option", { value: n.name, selected: nic?.net === n.name }, `${n.name} · ${n.subnet}`)));
-		const pkgInput = h("input", { placeholder: "e.g. python3, curl@8.5.0, /nix/store/…", spellcheck: false, list: "pkg-suggest" });
-		pkgInput.setAttribute("list", "pkg-suggest");
-		const addPkg = () => {
-			const v = pkgInput.value.trim();
-			if (v && !(b.packages ?? []).includes(v)) b.packages = [...(b.packages ?? []), v];
-			rerender();
-			this.dialog.querySelector(".pkgadd input")?.focus();
-		};
-		pkgInput.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), addPkg()));
 		return h("div", { className: "form", style: { "--vm": b.color } },
 			h("div", { className: "row" },
 				field("Name", h("input", { value: b.name, spellcheck: false, oninput: (e) => { b.name = e.target.value.trim(); }, onchange: rerender })),
@@ -153,17 +148,29 @@ export class Settings {
 				field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
 					MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
 			),
-			field("Nix packages", h("div", { className: "chips" },
-				(b.packages ?? []).map((p) => h("span", { className: "chip" }, p,
-					h("button", { title: `Remove ${p}`, onclick: () => { b.packages = b.packages.filter((x) => x !== p); rerender(); } }, "×"))),
-				h("span", { className: "pkgadd" }, pkgInput, h("button", { onclick: addPkg }, "Add")),
-				h("datalist", { id: "pkg-suggest" }, this.pins.map((n) => h("option", { value: n }))),
-			), "aarch64-linux builds from cache.nixos.org. Suggested names are pinned by this site; others resolve through the nixpkgs-multiverse index."),
+			field("Nix packages", h("div", { className: "pkgfield" },
+				h("div", { className: "chips" },
+					(b.packages ?? []).map((p) => this.chip(b, p)),
+					!(b.packages ?? []).length && h("span", { className: "muted" }, "No packages yet.")),
+				this.picker.setBox(b),
+			), "Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); boxes fetch aarch64-linux builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs."),
 			field("Startup script", h("textarea", { rows: 4, spellcheck: false, value: b.init ?? "", oninput: (e) => { b.init = e.target.value || undefined; }, onchange: rerender }),
 				"Runs as root once the network is up, detached (services it starts keep running)."),
 			h("div", { className: "danger" },
 				h("button", { onclick: () => { this.draft.boxes.splice(this.boxIdx, 1); rerender(); } }, `Remove ${b.name || "box"}`)),
 		);
+	}
+
+	chip(b, p) {
+		const el = h("span", { className: "chip" }, p,
+			h("button", { title: `Remove ${p}`, onclick: () => { b.packages = b.packages.filter((x) => x !== p); this.render(); } }, "×"));
+		if (!this.problems.has(p)) this.problems.set(p, PackageSearch.problem(p, this.pins));
+		this.problems.get(p).then((why) => {
+			if (!why) return;
+			el.classList.add("bad");
+			el.title = why;
+		});
+		return el;
 	}
 
 	// --- Networks -----------------------------------------------------------

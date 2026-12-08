@@ -189,8 +189,13 @@ export class NixStore {
 
 	/** Package names the site pins (vendor/pins.json), for suggestions. */
 	async pinnedNames() {
+		return Object.keys(await this.pinnedPackages());
+	}
+
+	/** attr -> store path, for the names this site pins (vendor/pins.json). */
+	async pinnedPackages() {
 		this.pins ??= fetch(new URL("../vendor/pins.json", import.meta.url)).then((r) => (r.ok ? r.json() : { packages: {} })).catch(() => ({ packages: {} }));
-		return Object.keys((await this.pins).packages);
+		return (await this.pins).packages;
 	}
 }
 
