@@ -173,6 +173,54 @@
 		return null;
 	};
 
+	// --- script requests to absolute URLs ------------------------------------
+	// http://host/... from a script would be mixed content on an HTTPS WebRange
+	// before the worker could map it: map it here (page URLs and data: stay).
+	var abs = function (u) {
+		var s = String(u);
+		if (!/^(https?:)?\/\//i.test(s.trim())) return u;
+		var v = toView(s);
+		return v || u;
+	};
+	var origFetch = window.fetch;
+	window.fetch = function (input, init) {
+		if (typeof input === "string" || input instanceof URL) input = abs(input);
+		else if (input && input.url && abs(input.url) !== input.url) input = new Request(abs(input.url), input);
+		return origFetch.call(this, input, init);
+	};
+	var xopen = XMLHttpRequest.prototype.open;
+	XMLHttpRequest.prototype.open = function (method, url) {
+		var args = Array.prototype.slice.call(arguments);
+		args[1] = abs(url);
+		return xopen.apply(this, args);
+	};
+	if (window.EventSource) {
+		var ES = window.EventSource;
+		window.EventSource = function (url, init) { return new ES(abs(url), init); };
+		window.EventSource.prototype = ES.prototype;
+		["CONNECTING", "OPEN", "CLOSED"].forEach(function (k) { window.EventSource[k] = ES[k]; });
+	}
+	// Elements given absolute URLs by script.
+	var URL_PROPS = { HTMLImageElement: ["src"], HTMLScriptElement: ["src"], HTMLLinkElement: ["href"], HTMLIFrameElement: ["src"],
+		HTMLSourceElement: ["src"], HTMLMediaElement: ["src"], HTMLEmbedElement: ["src"], HTMLObjectElement: ["data"], HTMLTrackElement: ["src"],
+		HTMLInputElement: ["src"] };
+	Object.keys(URL_PROPS).forEach(function (cls) {
+		var C = window[cls];
+		if (!C) return;
+		URL_PROPS[cls].forEach(function (prop) {
+			var d = Object.getOwnPropertyDescriptor(C.prototype, prop);
+			if (!d || !d.set) return;
+			Object.defineProperty(C.prototype, prop, { configurable: true, enumerable: d.enumerable, get: d.get,
+				set: function (v) { d.set.call(this, abs(v)); } });
+		});
+	});
+	var setAttr = Element.prototype.setAttribute;
+	Element.prototype.setAttribute = function (name, value) {
+		var n = String(name).toLowerCase();
+		if ((n === "src" || n === "href" || n === "data" || n === "poster" || n === "action") && !(this instanceof HTMLAnchorElement)) value = abs(value);
+		return setAttr.call(this, name, value);
+	};
+
 	// --- document.cookie --------------------------------------------------
 	// The jar's cookies for this page's host (not HttpOnly), kept fresh by the window.
 	var jar = cfg.cookies || [];

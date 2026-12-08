@@ -56,10 +56,16 @@ ws.onmessage = (e) => {
 };
 ws.onclose = (e) => { document.getElementById("ws").textContent = out.join(" ") + " closed " + e.code + " " + e.wasClean; };
 </script>`,
+	"/abs.html": `<!doctype html><title>Abs</title><link rel="stylesheet" href="http://web/abs.css">
+<img id="i" src="http://web/pic.png" srcset="http://web/pic.png 1x, //web/pic.png 2x"><div id="bg" style="background:url('http://web/pic.png')">bg</div>
+<p id="t">see http://web/ here</p><p id="f"></p><img id="j">
+<script>fetch("http://web/whoami").then((r) => r.text()).then((t) => { document.getElementById("f").textContent = t.trim(); });
+document.getElementById("j").src = "http://web/pic.png";</script>`,
+	"/abs.css": "#t { color: rgb(4, 5, 6); } #bg { background-image: url(http://web/pic.png); }",
 	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
 };
 const serverPy = `
-import gzip, http.server, json
+import base64, gzip, http.server, json
 PAGES = json.loads(${JSON.stringify(JSON.stringify(pages))})
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -74,6 +80,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path
         if p in PAGES: return self.send(200, PAGES[p], "text/css" if p.endswith(".css") else "text/html")
+        if p == "/pic.png": return self.send(200, base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="), "image/png")
         if p == "/whoami": return self.send(200, "remote=" + self.client_address[0])
         if p == "/cookie": return self.send(200, "cookie=" + (self.headers.get("Cookie") or ""), extra=[("Set-Cookie", "visit=yes; Path=/")])
         if p == "/redir": return self.send(302, "", extra=[("Location", "/page2.html")])
@@ -227,6 +234,23 @@ await go("web/ws.html");
 const ws = await settle(async () => { const t = await text("#ws"); return /closed/.test(t) && t; }, "websocket");
 check("WebSocket echo through the box", ws === "hello bin1,2,3 long70000 closed 1000 true", ws);
 
+// Absolute http:// URLs in pages, style sheets and scripts go through the view (no mixed content on an HTTPS WebRange).
+await go("web/abs.html");
+await settle(async () => (await text("#f")) === "remote=10.1.0.10", "abs page");
+const abs = await frame().evaluate(() => {
+	const v = (sel, a) => document.querySelector(sel).getAttribute(a);
+	return { src: v("#i", "src"), srcset: v("#i", "srcset"), style: v("#bg", "style"), text: document.getElementById("t").textContent,
+		color: getComputedStyle(document.getElementById("t")).color, loaded: document.getElementById("i").naturalWidth,
+		setByScript: document.getElementById("j").getAttribute("src"), origin: location.origin,
+		bg: getComputedStyle(document.getElementById("bg")).backgroundImage };
+});
+const inView = (u) => typeof u === "string" && u.startsWith(abs.origin + "/src/browse/view/");
+check("img src and srcset rewritten into the view", inView(abs.src) && abs.srcset.split(",").every((p) => inView(p.trim().split(" ")[0])) && abs.loaded === 1, `${abs.src} | ${abs.srcset}`);
+check("style attribute and style sheet url() rewritten", /src\/browse\/view\//.test(abs.style) && abs.bg.includes("/src/browse/view/"), `${abs.style} | ${abs.bg}`);
+check("absolute style sheet loads", abs.color === "rgb(4, 5, 6)", abs.color);
+check("page text keeps its URLs", abs.text === "see http://web/ here", abs.text);
+check("script-set img.src and fetch('http://web/...') go through the view", inView(abs.setByScript), abs.setByScript);
+
 // Script navigations stay in the view (the runtime), and the page can't reach the WebRange tab.
 const nav = async (btn, want, label) => {
 	await go("web/nav.html");
@@ -246,8 +270,15 @@ await settle(async () => (await text("#nav")) === "nav page", "nav page");
 check("the page runs on its own origin", new URL(frame().url()).origin !== new URL(page.url()).origin, new URL(frame().url()).origin);
 await frame().click("#top");
 check("the page can't script the WebRange tab", await settle(async () => /^blocked/.test(await page.textContent(".win.browser .titlebar .title")), "blocked"), await page.textContent(".win.browser .titlebar .title"));
-const other = await frame().evaluate(async () => (await fetch(location.href.replace("/client/http/", "/web/http/"))).status);
-check("a page can't load as another box sees it", other === 403, String(other));
+// (innerHTML skips the runtime's wrappers, as a page's own tricks might.)
+const other = await frame().evaluate(() => new Promise((resolve) => {
+	const d = document.createElement("div");
+	d.innerHTML = `<iframe src="${location.href.replace("/client/http/", "/web/http/").replace("nav.html", "whoami")}"></iframe>`;
+	const f = d.firstChild;
+	f.onload = () => resolve(f.contentDocument?.body?.textContent ?? "");
+	document.body.append(d);
+}));
+check("a page can't load as another box sees it", /can't load addresses as web sees them/.test(other), other.slice(0, 100));
 await go("web/csp");
 check("a page with a strict CSP still runs the runtime", await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "CSP page", "csp title"));
 

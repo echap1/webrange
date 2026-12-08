@@ -23,6 +23,7 @@
 // runtime (runtime.js) inserted first thing in <head>.
 
 const VIEW = new URL("view/", self.location).href;
+importScripts("rewrite.js"); // htmlRewriter, cssRewriter: absolute URLs into the view
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
@@ -165,10 +166,23 @@ async function proxy(e, view) {
 	if (nullBody) a.stream.cancel().catch(() => {});
 	const ok = status >= 200 && status <= 599;
 	let out = nullBody ? null : a.stream;
-	const html = /^\s*(text\/html|application\/xhtml\+xml)/i.test(headers.get("content-type") ?? "");
+	const type = headers.get("content-type") ?? "";
+	const html = /^\s*(text\/html|application\/xhtml\+xml)/i.test(type);
 	const rt = html && out && request.mode === "navigate" ? await getRuntime() : null;
+	// Absolute URLs in pages and style sheets become view URLs (rewrite.js: mixed content on HTTPS sites).
+	const toView = (abs) => {
+		try {
+			const u = new URL(abs);
+			return u.protocol === "http:" || u.protocol === "https:" ? viewOf(view, u) : null;
+		} catch {
+			return null;
+		}
+	};
 	if (rt) {
-		out = out.pipeThrough(injector(scriptTag(rt, view, appOrigin, a.head.cookies)));
+		out = out.pipeThrough(htmlRewriter(toView)).pipeThrough(injector(scriptTag(rt, view, appOrigin, a.head.cookies)));
+		headers.delete("content-length");
+	} else if (out && /^\s*text\/css/i.test(type)) {
+		out = out.pipeThrough(cssRewriter(toView));
 		headers.delete("content-length");
 	}
 	for (const [k, v] of csp) headers.append(k, rt ? allowRuntime(v, rt.hash) : v);
