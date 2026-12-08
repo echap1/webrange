@@ -14,6 +14,8 @@ import { DEFAULT_CONFIG, configFromSpec, decodeConfig, encodeConfig, parseConfig
 import { $, fill, h } from "./ui/dom.js";
 import { Sidebar } from "./ui/sidebar.js";
 import { TermWindow } from "./ui/term-window.js";
+import { BrowserWindow } from "./ui/browser-window.js";
+import { BrowseService } from "./browse/client.js";
 import { Settings } from "./ui/settings.js";
 import { showMenu } from "./ui/menu.js";
 
@@ -35,6 +37,9 @@ class App {
 		/** Open terminal windows, and each box's last focused one. */
 		this.windows = new Set();
 		this.lastWindow = new Map();
+		/** Open web browser windows (browser-window.js), and the service that sends their requests from boxes. */
+		this.browsers = new Set();
+		this.browse = new BrowseService(this);
 		this.desktop = $("#desktop");
 		this.generation = 0;
 		this.ready = false;
@@ -124,6 +129,7 @@ class App {
 	async restart(spec, config) {
 		this.generation++;
 		for (const w of [...this.windows]) w.close();
+		for (const w of [...this.browsers]) w.close();
 		for (const b of this.boxes.values()) b.stop();
 		this.windows.clear();
 		this.lastWindow.clear();
@@ -207,7 +213,22 @@ class App {
 		this.settings?.blur();
 	}
 
-	/** A GUI app's window (gui.js) took focus. */
+	/** A web browser window for a box (browser-window.js), at `url` or its start page. */
+	newBrowser(box, url = null) {
+		const W = this.desktop.clientWidth || 1200, H = this.desktop.clientHeight || 700;
+		const n = this.browsers.size;
+		const w = Math.min(820, W - 32), hh = Math.min(580, H - 32);
+		const geo = { x: Math.min(48 + n * 28, Math.max(16, W - w - 16)), y: Math.min(32 + n * 28, Math.max(16, H - hh - 16)), w, h: hh };
+		const win = new BrowserWindow(box, this, { url, geo });
+		this.browsers.add(win);
+		return win;
+	}
+
+	browserClosed(win) {
+		this.browsers.delete(win);
+	}
+
+	/** A GUI app's window (gui.js) or a web browser window took focus. */
 	focusGui(frame) {
 		for (const el of this.desktop.querySelectorAll(".win.focused")) el.classList.toggle("focused", el === frame.el);
 		frame.el.classList.add("focused");
@@ -238,6 +259,7 @@ class App {
 		return [
 			{ label: "New Window", action: () => this.newWindow(box) },
 			{ label: win ? "New Tab" : "New Tab in Current Window", disabled: !win && !this.lastWindow.get(box), action: () => (win ? win.addTab() : this.newTab(box)) },
+			{ label: "New Web Browser", action: () => this.newBrowser(box) },
 			"-",
 			...(box.spec.nics ?? []).map((n, i) => ({ label: `Copy ${n.ip} (eth${i}, ${n.net})`, action: () => copy(n.ip) })),
 			!(box.spec.nics ?? []).length && { label: "No network", disabled: true },
@@ -251,6 +273,7 @@ class App {
 		const boxes = [...this.boxes.values()];
 		return [
 			{ label: "New Window", disabled: !boxes.length, items: boxes.map((b) => ({ label: b.name, color: b.color, action: () => this.newWindow(b) })) },
+			{ label: "New Web Browser", disabled: !boxes.length, items: boxes.map((b) => ({ label: b.name, color: b.color, action: () => this.newBrowser(b) })) },
 			"-",
 			{ label: "Tile Windows", disabled: !this.windows.size, action: () => this.tileWindows() },
 			{ label: "Close All Windows", disabled: !this.windows.size, action: () => [...this.windows].forEach((w) => w.close()) },

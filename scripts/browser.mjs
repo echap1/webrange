@@ -1,0 +1,181 @@
+// Headless check of web browser windows (src/browse/, src/ui/browser-window.js):
+// a page loads in a window on the page as one box would load it. Three
+// boxes on two networks, so requests must leave from the client box and
+// cross a router:
+//
+//   client (dmz 10.1.0.10) ── r (router) ── web (far 10.3.0.10, busybox httpd)
+//
+// Checks: the page and its stylesheet load, the server sees the client's
+// address, names resolve from the box's /etc/hosts, absolute-path links,
+// redirects, cookies kept per box, a form POST, gzip, back/forward, and an
+// error page for a closed port. X86=1 makes the client an amd64 (QEMU) box,
+// whose connections go through wragent instead of tcpvsock.
+//
+//   node scripts/browser.mjs [site-root]
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { encodeRange } from "../src/range.js";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
+const port = 18000 + Math.floor(Math.random() * 1000);
+const server = spawn(process.execPath, [fileURLToPath(new URL("serve.mjs", import.meta.url)), ...process.argv.slice(2)],
+	{ env: { ...process.env, PORT: String(port) }, stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((r) => server.stdout.once("data", r));
+process.on("exit", () => server.kill());
+
+const x86 = !!process.env.X86;
+// The web box's site: a small Python server (Nix python3).
+const pages = {
+	"/": `<!doctype html><html><head><title>Web box</title><link rel="stylesheet" href="/style.css"></head>
+<body><h1 id="hello">hello from web</h1><p><a id="abs" href="/page2.html">page two</a></p>
+<form id="f" method="post" action="/echo"><input name="q" value="a b&c"><button>send</button></form></body></html>`,
+	"/style.css": "h1 { color: rgb(1, 2, 3); }",
+	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
+};
+const serverPy = `
+import gzip, http.server, json
+PAGES = json.loads(${JSON.stringify(JSON.stringify(pages))})
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def send(self, code, body, ctype="text/plain", extra=()):
+        body = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in extra: self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        p = self.path
+        if p in PAGES: return self.send(200, PAGES[p], "text/css" if p.endswith(".css") else "text/html")
+        if p == "/whoami": return self.send(200, "remote=" + self.client_address[0])
+        if p == "/cookie": return self.send(200, "cookie=" + (self.headers.get("Cookie") or ""), extra=[("Set-Cookie", "visit=yes; Path=/")])
+        if p == "/redir": return self.send(302, "", extra=[("Location", "/page2.html")])
+        if p == "/gz": return self.send(200, gzip.compress(b"zipped hello"), extra=[("Content-Encoding", "gzip")])
+        if p == "/chunked":
+            self.send_response(200); self.send_header("Content-Type", "text/plain"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for part in (b"one ", b"two ", b"three"): self.wfile.write(b"%x\\r\\n%s\\r\\n" % (len(part), part))
+            self.wfile.write(b"0\\r\\n\\r\\n"); return
+        self.send(404, "not found")
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        self.send(200, "method=POST body=" + self.rfile.read(n).decode())
+http.server.ThreadingHTTPServer(("", 80), H).serve_forever()
+`;
+const init = `cat > /srv.py <<'PYEOF'\n${serverPy}\nPYEOF\nsetsid python3 /srv.py </dev/null >/var/log/srv.log 2>&1 &`;
+
+const spec = {
+	v: 1,
+	networks: [{ name: "dmz", subnet: "10.1.0.0/24" }, { name: "far", subnet: "10.3.0.0/24" }],
+	boxes: [
+		{ name: "client", distro: "alpine", color: "#d9480f", nics: [{ net: "dmz", ip: "10.1.0.10" }], ...(x86 ? { arch: "amd64", memoryMiB: 512 } : {}) },
+		{ name: "r", distro: "alpine", color: "#1971c2", nics: [{ net: "dmz", ip: "10.1.0.1" }, { net: "far", ip: "10.3.0.1" }] },
+		{ name: "web", distro: "alpine", color: "#2f9e44", nics: [{ net: "far", ip: "10.3.0.10" }], packages: ["python3"], init },
+	],
+};
+
+const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "chromium", headless: true });
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+page.on("console", (m) => m.type() === "error" && console.log("[page]", m.text()));
+page.on("pageerror", (e) => console.log("[pageerror]", e.message));
+
+let ok = true;
+const check = (label, cond, extra = "") => {
+	console.log(`${cond ? "ok  " : "FAIL"} ${label}${extra ? `: ${extra}` : ""}`);
+	ok &&= !!cond;
+};
+
+const t0 = Date.now();
+await page.goto(`http://localhost:${port}/#${await encodeRange(spec)}`);
+await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 300_000 });
+check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, true);
+const httpd = await page.evaluate(async () => (await window.webrange.boxes.get("web").vm.exec("sh", ["-c", "for i in $(seq 100); do netstat -ltn | grep -q ':80 ' && break; sleep 0.2; done; netstat -ltn"], { user: "root" })).stdout);
+check("web serves :80", /:80 /.test(httpd), httpd.split("\n").find((l) => /:80 /.test(l)) ?? httpd);
+if (!/:80 /.test(httpd)) console.log(await page.evaluate(async () => (await window.webrange.boxes.get("web").vm.exec("sh", ["-c", "cat /var/log/webrange-init.log /var/log/srv.log"], { user: "root" })).stdout));
+
+// The window's frame, and its target address (the address bar).
+const frame = () => page.frames().find((f) => f.url().includes("/src/browse/view/"));
+const addr = () => page.inputValue(".win.browser .addr");
+async function settle(pred, what, timeout = 30_000) {
+	const end = Date.now() + timeout;
+	let last;
+	while (Date.now() < end) {
+		try {
+			last = await pred();
+			if (last) return last;
+		} catch (e) {
+			last = e.message;
+		}
+		await page.waitForTimeout(150);
+	}
+	console.log(`  (timed out waiting for ${what}; last: ${JSON.stringify(last)?.slice(0, 200)})`);
+	return null;
+}
+const text = async (sel) => (await frame()?.textContent(sel).catch(() => null))?.trim();
+
+// The sidebar's button opens a window on its start page, which lists the range's addresses.
+await page.click(".boxtab:has-text('client')");
+await page.click("#sidebar .actions button:has-text('Web browser')");
+await page.waitForSelector(".win.browser .start .hosts button");
+check("start page lists web's address", (await page.textContent(".win.browser .start")).includes("http://10.3.0.10/"));
+await page.fill(".win.browser .addr", "web");
+await page.press(".win.browser .addr", "Enter");
+
+const t1 = Date.now();
+check("page loads by name, through the router", await settle(async () => (await text("#hello")) === "hello from web", "index"), `${Date.now() - t1} ms`);
+check("its stylesheet applies", await settle(async () => (await frame().evaluate(() => getComputedStyle(document.querySelector("h1")).color)) === "rgb(1, 2, 3)", "css"));
+check("address bar", (await addr()) === "http://web/", await addr());
+check("window title is the page's", await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "Web box", "title"));
+await page.screenshot({ path: `${process.env.SHOT ?? "/tmp/"}browser-window.png` });
+
+await frame().click("#abs");
+check("absolute-path link stays in the box's view", await settle(async () => (await text("#p2")) === "this is page two", "page2"), await addr());
+check("address follows the link", (await settle(async () => (await addr()) === "http://web/page2.html", "addr")) != null, await addr());
+await frame().click("#up");
+check("http://<name>/ link stays in the view", await settle(async () => (await text("#hello")) === "hello from web", "index again"));
+await page.click(".win.browser .nav[aria-label=Back]");
+check("Back", await settle(async () => (await text("#p2")) === "this is page two", "back"), await addr());
+await page.click(".win.browser .nav[aria-label=Forward]");
+check("Forward", await settle(async () => (await text("#hello")) === "hello from web", "forward"), await addr());
+
+const go = async (url) => {
+	await page.fill(".win.browser .addr", url);
+	await page.press(".win.browser .addr", "Enter");
+};
+const body = () => text("body");
+await go("http://10.3.0.10/whoami");
+const who = await settle(async () => /remote=/.test(await body()) && (await body()), "whoami");
+check("the server sees the client box's address", who === `remote=10.1.0.10`, who);
+
+await go("http://web/cookie");
+check("first visit has no cookie", (await settle(async () => /cookie=/.test(await body()) && (await body()), "cookie 1")) === "cookie=");
+await page.click(".win.browser .nav[aria-label=Reload]");
+check("the box's cookie goes back", await settle(async () => (await body()) === "cookie=visit=yes", "cookie 2"), await body());
+
+await go("web/redir");
+check("redirect lands in the view", await settle(async () => (await text("#p2")) === "this is page two", "redirect"));
+check("address shows where it landed", (await settle(async () => (await addr()) === "http://web/page2.html", "addr")) != null, await addr());
+
+await go("web/");
+await settle(async () => (await text("#hello")) === "hello from web", "index");
+await frame().click("#f button");
+check("form POST", await settle(async () => (await body()) === "method=POST body=q=a+b%26c", "post"), await body());
+
+await go("web/gz");
+check("gzip body decoded", await settle(async () => (await body()) === "zipped hello", "gzip"), await body());
+
+await go("web/chunked");
+check("chunked body", await settle(async () => (await body()) === "one two three", "chunked"), await body());
+
+await go("web:81/");
+check("closed port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "error page"), (await body())?.slice(0, 120));
+
+// fetch() from the framed page's own script goes out from the box too.
+await go("web/");
+await settle(async () => (await text("#hello")) === "hello from web", "index");
+const viaFetch = await frame().evaluate(async () => (await (await fetch("/whoami")).text()).trim());
+check("page script fetch() goes through the box", viaFetch === "remote=10.1.0.10", viaFetch);
+
+await browser.close();
+console.log(ok ? "\nPASS" : "\nFAIL");
+process.exit(ok ? 0 : 1);

@@ -43,6 +43,7 @@ export class RemoteVm {
 		this.log = log ?? (() => {});
 		this.onGui = onGui ?? null;
 		this.guis = new Map(); // id -> ReadableStream controller
+		this.tcps = new Map(); // id -> { opened, ctl }
 		let resolveExit;
 		this.exited = new Promise((r) => (resolveExit = r));
 		this.booted = new Promise((resolve, reject) => {
@@ -60,6 +61,9 @@ export class RemoteVm {
 					case "spawned": return this.settle(m.id, m.error, m.pid);
 					case "pty-out": return this.ptys.get(m.id)?.push(new Uint8Array(m.data));
 					case "pty-end": return this.ptys.get(m.id)?.end(m.end);
+					case "tcp-opened": return this.tcpOpened(m.id, m.error);
+					case "tcp-data": return this.tcps.get(m.id)?.ctl.enqueue(new Uint8Array(m.data));
+					case "tcp-end": return this.tcpEnded(m.id);
 					case "gui-open": return this.openGui(m.id);
 					case "gui-data": return this.guis.get(m.id)?.enqueue(new Uint8Array(m.data));
 					case "gui-end": {
@@ -103,6 +107,57 @@ export class RemoteVm {
 			abort: close,
 		});
 		this.onGui({ readable, writable, close });
+	}
+
+	/**
+	 * A TCP connection from inside the box (its addresses, routes, /etc/hosts
+	 * and resolver) to `host`:`port`: arm64 boxes through tcpvsock, amd64
+	 * boxes through wragent. Rejects with the box's error (an Error with
+	 * `code` "ECONNREFUSED" when the arm64 helper isn't running yet).
+	 * `shut()` ends the sending side (the box half-closes), `close()` both.
+	 * @returns {Promise<{ readable: ReadableStream<Uint8Array>, write(bytes: Uint8Array): void, shut(): void, close(): void }>}
+	 */
+	openTcp(host, port) {
+		const id = this.nextId++;
+		let ctl;
+		const readable = new ReadableStream({ start: (c) => (ctl = c), cancel: () => close() });
+		const close = () => {
+			if (!this.tcps.delete(id)) return;
+			try { ctl.close(); } catch {}
+			this.worker.postMessage({ t: "tcp-close", id });
+		};
+		const conn = {
+			readable,
+			write: (bytes) => {
+				const b = bytes.slice();
+				this.worker.postMessage({ t: "tcp-send", id, data: b.buffer }, [b.buffer]);
+			},
+			shut: () => this.worker.postMessage({ t: "tcp-shut", id }),
+			close,
+		};
+		return new Promise((resolve, reject) => {
+			this.tcps.set(id, { ctl, opened: (error) => {
+				if (!error) return resolve(conn);
+				this.tcps.delete(id);
+				reject(Object.assign(new Error(error), error === "ECONNREFUSED" ? { code: error } : {}));
+			} });
+			this.worker.postMessage({ t: "tcp-open", id, host, port });
+		});
+	}
+
+	tcpOpened(id, error) {
+		const c = this.tcps.get(id);
+		const f = c?.opened;
+		if (c) c.opened = null;
+		f?.(error);
+	}
+
+	tcpEnded(id) {
+		const c = this.tcps.get(id);
+		if (!c) return;
+		this.tcps.delete(id);
+		if (c.opened) return void c.opened("connection closed");
+		try { c.ctl.close(); } catch {}
 	}
 
 	call(msg) {
@@ -174,6 +229,7 @@ export class RemoteVm {
 	terminate() {
 		this.worker.terminate();
 		for (const pty of [...this.ptys.values()]) pty.end({ type: "terminated" });
+		for (const id of [...this.tcps.keys()]) this.tcpEnded(id);
 		for (const p of this.pending.values()) p.reject(new Error(`${this.name} was stopped`));
 		this.pending.clear();
 	}

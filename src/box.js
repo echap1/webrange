@@ -5,13 +5,14 @@
 import { RemoteVm } from "./remote-vm.js";
 import { ARCHES, normalizeArch } from "./arch.js";
 import { OciFs } from "./oci-fs.js";
-import { GUI_PORT, NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
+import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
 const TOOLS = {
 	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
+	tcpvsock: new URL("../vendor/tcpvsock/tcpvsock", import.meta.url).href,
 	enter: new URL("../vendor/enter/enter", import.meta.url).href,
 	wlandr: new URL("../vendor/wland/wlandr-arm64", import.meta.url).href,
 	"kwvk-x86_64.so": new URL("../vendor/kwvk-x86_64/libvulkan_kw.so", import.meta.url).href,
@@ -477,6 +478,31 @@ export class Box {
 	 * and dials the page only when the first app connects. X11 apps go
 	 * through xwayland-satellite on :0 when it is installed (with Xwayland).
 	 */
+	/**
+	 * A TCP connection from this box to host:port (remote-vm.js openTcp), for
+	 * the page's web browser windows. arm64 boxes connect through tcpvsock,
+	 * which starts the first time it's needed (an idle box runs nothing).
+	 */
+	async openTcp(host, port) {
+		if (this.state !== "running" && this.state !== "installing") throw new Error(`${this.name} is not running`);
+		try {
+			return await this.vm.openTcp(host, port);
+		} catch (e) {
+			if (e.code !== "ECONNREFUSED") throw e;
+		}
+		this.tcpHelper ??= this.sh(`pgrep -x tcpvsock >/dev/null || setsid /opt/webrange/tcpvsock ${TCP_PORT} </dev/null >>/var/log/webrange-tcpvsock.log 2>&1 &`)
+			.finally(() => (this.tcpHelper = null));
+		await this.tcpHelper;
+		for (let i = 0; ; i++) {
+			try {
+				return await this.vm.openTcp(host, port);
+			} catch (e) {
+				if (e.code !== "ECONNREFUSED" || i >= 20) throw e;
+				await new Promise((r) => setTimeout(r, 100));
+			}
+		}
+	}
+
 	async startGui() {
 		const env = Object.entries(this.guiEnv).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n");
 		const X = GUI_ENV.XDG_RUNTIME_DIR;

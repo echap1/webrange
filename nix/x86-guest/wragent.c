@@ -13,7 +13,12 @@
 //     'E' exec            "user\0file\0arg\0..."
 //     'I' pty input       bytes
 //     'R' pty resize      "cols\0rows\0"
-//     'C' close pty       (hangs it up)
+//     'C' close pty       (hangs it up; a TCP connection: closes it)
+//     'T' TCP connect     "host\0port\0": a connection from the box (the
+//                         page's web browser windows); 'P' once connected,
+//                         then 'I' sends, 'O' receives, 'W' half-closes
+//                         (shutdown SHUT_WR), and 'X' when the peer ends it
+//     'W' TCP half-close
 //   guest -> page
 //     'H' hello           "WRAGENT1" (once, at start; id 0)
 //     'P' started         "pid"
@@ -25,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pty.h>
 #include <pwd.h>
@@ -34,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -46,6 +53,7 @@ struct job {
 	pid_t pid;
 	int out, err; /* pty master (out only), or exec's stdout/stderr pipes; -1 once closed */
 	int pty;
+	int sock, connecting; /* a TCP connection ('T'): pid is -1, out is the socket */
 	int exited, status;
 };
 
@@ -211,6 +219,28 @@ static void spawn_exec(uint32_t id, char *p, uint32_t len) {
 	send_str('P', id, buf);
 }
 
+/* 'T': a non-blocking connect from the box; finished in main's loop (POLLOUT). */
+static void tcp_connect(uint32_t id, char *p, uint32_t len) {
+	char *f[2];
+	struct job *j = slot(id);
+	if (fields(p, len, f, 2) < 2 || !j) return send_str('F', id, j ? "bad connect request" : "too many processes");
+	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res;
+	int g = getaddrinfo(f[0], f[1], &hints, &res);
+	if (g) return send_str('F', id, g == EAI_SYSTEM ? strerror(errno) : gai_strerror(g));
+	int fd = socket(res->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0 || (connect(fd, res->ai_addr, res->ai_addrlen) < 0 && errno != EINPROGRESS)) {
+		int e = errno;
+		if (fd >= 0) close(fd);
+		freeaddrinfo(res);
+		return send_str('F', id, strerror(e));
+	}
+	freeaddrinfo(res);
+	j->pid = -1;
+	j->sock = j->connecting = 1;
+	j->exited = 1; /* nothing to reap: finished once the socket is closed */
+	j->out = fd;
+}
+
 /* Once a job has exited and its output is drained, report it and free the slot. */
 static void maybe_finish(struct job *j) {
 	if (!j->exited || j->out >= 0 || j->err >= 0) return;
@@ -260,8 +290,12 @@ static void handle(char type, uint32_t id, char *p, uint32_t len) {
 	switch (type) {
 	case 'S': spawn_pty(id, p, len); break;
 	case 'E': spawn_exec(id, p, len); break;
+	case 'T': tcp_connect(id, p, len); break;
+	case 'W':
+		if ((j = find(id)) && j->sock && j->out >= 0) shutdown(j->out, SHUT_WR);
+		break;
 	case 'I':
-		if ((j = find(id)) && j->pty && j->out >= 0) {
+		if ((j = find(id)) && (j->pty || (j->sock && !j->connecting)) && j->out >= 0) {
 			while (len) {
 				ssize_t w = write(j->out, p, len);
 				if (w < 0 && errno == EAGAIN) { struct pollfd pf = { j->out, POLLOUT, 0 }; poll(&pf, 1, 50); continue; }
@@ -281,7 +315,10 @@ static void handle(char type, uint32_t id, char *p, uint32_t len) {
 		}
 		break;
 	case 'C':
-		if ((j = find(id)) && !j->exited) kill(-j->pid, SIGHUP), kill(j->pid, SIGHUP);
+		if ((j = find(id)) && j->sock) {
+			if (j->out >= 0) close(j->out), j->out = -1;
+			maybe_finish(j);
+		} else if (j && !j->exited) kill(-j->pid, SIGHUP), kill(j->pid, SIGHUP);
 		break;
 	}
 }
@@ -309,7 +346,7 @@ int main(int argc, char **argv) {
 		pf[n++] = (struct pollfd){ chan, POLLIN, 0 };
 		for (int i = 0; i < MAXJOBS; i++) {
 			if (!jobs[i].pid) continue;
-			if (jobs[i].out >= 0) who[n] = (typeof(who[0])){ &jobs[i], 0 }, pf[n++] = (struct pollfd){ jobs[i].out, POLLIN, 0 };
+			if (jobs[i].out >= 0) who[n] = (typeof(who[0])){ &jobs[i], 0 }, pf[n++] = (struct pollfd){ jobs[i].out, jobs[i].connecting ? POLLOUT : POLLIN, 0 };
 			if (jobs[i].err >= 0) who[n] = (typeof(who[0])){ &jobs[i], 1 }, pf[n++] = (struct pollfd){ jobs[i].err, POLLIN, 0 };
 		}
 		/* Short timeout: SIGCHLD is not wired to poll, so exits are noticed here. */
@@ -343,8 +380,23 @@ int main(int argc, char **argv) {
 			have -= off;
 		}
 		for (int k = 1; k < n; k++) {
-			if (!(pf[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 			struct job *j = who[k].j;
+			if (j->connecting && j->out >= 0) {
+				if (!(pf[k].revents & (POLLOUT | POLLHUP | POLLERR))) continue;
+				int err = 0;
+				socklen_t elen = sizeof err;
+				getsockopt(j->out, SOL_SOCKET, SO_ERROR, &err, &elen);
+				if (err) {
+					close(j->out);
+					send_str('F', j->id, strerror(err));
+					j->pid = 0;
+				} else {
+					j->connecting = 0;
+					send_str('P', j->id, "0");
+				}
+				continue;
+			}
+			if (!(pf[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
 			if (who[k].err) { if (j->err >= 0) drain(j, &j->err, 'e'); }
 			else if (j->out >= 0) drain(j, &j->out, 'O');
 			if (!j->pty) maybe_finish(j);
