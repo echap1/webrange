@@ -1,0 +1,6 @@
+#!/bin/sh
+# /usr/lib/kw/net wait: block until eth0's boot-time DHCP has finished
+# (src/box.js calls this on every box, arm64 or x86).
+case "$1" in
+wait) for i in $(seq 300); do [ -e /run/webrange-dhcp ] && exit 0; sleep 0.1; done; exit 1 ;;
+esac

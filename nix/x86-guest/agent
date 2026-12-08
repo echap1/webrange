@@ -1,0 +1,10 @@
+#!/bin/sh
+# Find the virtio-serial port the page named "webrange" and serve it (wragent.c).
+for p in /sys/class/virtio-ports/*; do
+	if [ "$(cat "$p/name" 2>/dev/null)" = webrange ]; then
+		case " $(cat /proc/cmdline) " in *" webrange.debug "*) echo "webrange: agent on /dev/${p##*/}" >/dev/console; exec 2>/dev/console; export WRAGENT_DEBUG=1; (while sleep 10; do grep -i virtio /proc/interrupts >/dev/console; done) & ;; esac
+		exec /usr/lib/webrange/wragent "/dev/${p##*/}"
+	fi
+done
+echo "webrange: no control port: $(ls /sys/class/virtio-ports 2>&1)" >/dev/console
+sleep 5

@@ -1,19 +1,25 @@
-// The page side of a box running in box-worker.js: boots it, wires its
-// NIC to a switch port, and offers the slice of unkernel's KernelInstance
-// API the range uses (exec, spawn on a pty, exited).
+// The page side of a box running in a worker: box-worker.js (arm64,
+// unkernel) or qemu-worker.js (amd64, QEMU), which speak the same messages.
+// Boots it, wires its NICs to switch ports, and offers the slice of
+// unkernel's KernelInstance API the range uses (exec, spawn on a pty,
+// exited).
 
-const WORKER_URL = new URL("./box-worker.js", import.meta.url);
+import { ARCHES, DEFAULT_ARCH } from "./arch.js";
+
 const SDK_URL = new URL("../vendor/unkernel/web.mjs", import.meta.url).href;
 
 export class RemoteVm {
 	/**
 	 * @param {object} opts
 	 * @param {string} opts.name
-	 * @param {string} opts.distro absolute URL of the distro image
+	 * @param {string} [opts.arch] "arm64" (default) or "amd64" (arch.js)
+	 * @param {string} [opts.distro] absolute URL of the distro image (arm64)
 	 * @param {number} [opts.memoryMiB]
 	 * @param {string} [opts.mac] eth0's MAC
+	 * @param {string[]} [opts.macs] every NIC's MAC (amd64)
 	 * @param {import("./switch.js").SwitchPort[]} [opts.ports] switch port per NIC (eth0, eth1, ...)
 	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
+	 * @param {{ entries: object[] }} [opts.image] amd64: a root file system shared at /webrange/image (qemu-worker.js writeImage)
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
 	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js)
 	 * @param {(msg: string) => void} [opts.log]
@@ -24,9 +30,11 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, distro, memoryMiB, mac, ports = [], tools, segment, image, log }) {
+	constructor({ name, arch = DEFAULT_ARCH, distro, memoryMiB, mac, macs, ports = [], tools, segment, image, log }) {
 		this.name = name;
-		this.worker = new Worker(WORKER_URL, { type: "module", name: `box:${name}` });
+		this.arch = arch;
+		const a = ARCHES[arch];
+		this.worker = new Worker(a.worker, { type: "module", name: `box:${name}` });
 		this.nextId = 1;
 		this.pending = new Map(); // id -> {resolve, reject}
 		this.ptys = new Map(); // id -> RemotePty
@@ -54,7 +62,10 @@ export class RemoteVm {
 			const buf = frame.buffer.byteLength === frame.byteLength ? frame.buffer : frame.slice().buffer;
 			this.worker.postMessage({ t: "frame", nic, buf }, [buf]);
 		} }));
-		this.worker.postMessage({ t: "boot", opts: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image } });
+		const opts = a.engine === "qemu"
+			? { name, engine: a.engineUrl, guest: a.guestUrl, memoryMiB, macs: macs ?? [mac], nics: ports.length, image, bootTimeoutMs: 240000, debug: !!globalThis.WEBRANGE_DEBUG }
+			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image };
+		this.worker.postMessage({ t: "boot", opts });
 	}
 
 	call(msg) {
@@ -96,6 +107,16 @@ export class RemoteVm {
 	/** A store path the page kept in memory (no OPFS): give this box its own copy. */
 	addStorePath(path) {
 		this.worker.postMessage({ t: "store-add", path });
+	}
+
+	/**
+	 * Make store paths (basenames) visible in this box's /nix/store. arm64
+	 * boxes read the whole shared store already; amd64 boxes copy each path
+	 * into QEMU's memory, so they are told which ones they use.
+	 */
+	syncStore(basenames) {
+		if (ARCHES[this.arch].engine !== "qemu") return Promise.resolve();
+		return this.call({ t: "store-sync", paths: basenames })[1];
 	}
 
 	/** The page installed paths into OPFS: drop cached "not there" answers. */

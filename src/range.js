@@ -5,11 +5,12 @@
 //     v: 1,
 //     networks: [{ name, subnet }],
 //     boxes: [{ name, distro, color, memoryMiB?,
+//               arch?: "arm64" | "amd64",     // default arm64 (unkernel); amd64 runs under QEMU (arch.js)
 //               nics: [{ net, ip }],          // eth0, eth1, ... one per network (at most MAX_NICS)
 //               router?: bool,                // forward between its networks (default: when it has 2+ NICs)
 //               init?: "shell script run as root once the network is up",
 //               packages?: ["nmap", "python3@3.12.4", "/nix/store/<hash>-name"],
-//                 // Nix packages for aarch64-linux, from the shared store (nix-store.js)
+//                 // Nix packages for the box's arch, from the shared store (nix-store.js)
 //               image?: "nginx:alpine",       // run a container image as the box (oci.js, box.js)
 //               env?: { KEY: "value" },        // for the image's command, terminals and init
 //               command?: ["arg", ...] | "sh -c string",   // instead of the image's CMD
@@ -18,6 +19,8 @@
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
 // fragment falls back to DEFAULT_RANGE.
+
+import { normalizeArch } from "./arch.js";
 
 export const DEFAULT_RANGE = {
 	v: 1,
@@ -169,6 +172,7 @@ export function rangeProblems(spec) {
 			ips.add(key);
 		}
 		if (b.memoryMiB != null && !(b.memoryMiB >= 64 && b.memoryMiB <= 4096)) out.push(`${b.name}: memory must be 64–4096 MiB`);
+		if (!normalizeArch(b.arch)) out.push(`${b.name}: arch ${JSON.stringify(b.arch)} is not arm64 or amd64`);
 		if (b.image != null && !/^[^\s]+$/.test(b.image)) out.push(`${b.name}: image ${JSON.stringify(b.image)} is not an image reference`);
 		for (const k of Object.keys(b.env ?? {})) if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) out.push(`${b.name}: env name ${JSON.stringify(k)} isn't a variable name`);
 	}

@@ -1,0 +1,5 @@
+# x86 boxes (QEMU): boot script, then the page's control agent.
+::sysinit:/usr/lib/webrange/rc
+::respawn:/usr/lib/webrange/agent
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r

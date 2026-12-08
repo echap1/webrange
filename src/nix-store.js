@@ -13,13 +13,37 @@ import { digestOf, walkClosure } from "../vendor/trynix/closure.js";
 import { readSubstituters, verify } from "../vendor/trynix/substituters.js";
 import { parseNar } from "../vendor/trynix/nar.js";
 import { verifyHash } from "../vendor/trynix/hash.js";
-import { bootable, versionsOf } from "../vendor/trynix/multiverse.js";
+import { bootable, indexFile, mergeVersions, shardOf } from "../vendor/trynix/multiverse.js";
+import { MULTIVERSE_URL } from "../vendor/trynix/config.js";
 import { XzReadableStream, zstdDecompress } from "../vendor/deps/dist/deps.mjs";
 import { MANIFEST, fileName, openStoreDir, toManifest } from "./store-layout.js";
 
 const STORE_PREFIX = "/nix/store/";
 const NAR_CONCURRENCY = 4;
 const basenameOf = (storePath) => storePath.slice(STORE_PREFIX.length).split("/")[0];
+const DEFAULT_SYSTEM = "aarch64-linux";
+
+const metaShards = new Map();
+/**
+ * Every version of `attr` Hydra built for `system`, newest first: Trynix's
+ * versionsOf, for a system other than the one its config.js names
+ * (amd64 boxes want x86_64-linux).
+ */
+export async function versionsFor(attr, system = DEFAULT_SYSTEM) {
+	const key = `meta-${system}/${shardOf(attr)}`;
+	const meta = await indexFile(metaShards, key, `${MULTIVERSE_URL}/${key}.json`, { missing: { attrs: {} } });
+	return mergeVersions(attr, undefined, meta.attrs?.[attr]).filter(bootable);
+}
+
+/** Trynix's versionRowsOf for `system`: every version nixpkgs shipped, those without a build for `system` storePath-less. */
+export async function versionRowsFor(attr, system = DEFAULT_SYSTEM) {
+	const shard = shardOf(attr);
+	const [meta, all] = await Promise.all([
+		indexFile(metaShards, `meta-${system}/${shard}`, `${MULTIVERSE_URL}/meta-${system}/${shard}.json`, { missing: { attrs: {} } }),
+		indexFile(metaShards, `versions/${shard}`, `${MULTIVERSE_URL}/versions/${shard}.json`, { missing: { attrs: {} } }),
+	]);
+	return mergeVersions(attr, all.attrs?.[attr], meta.attrs?.[attr]);
+}
 
 export class NixStore {
 	/** Open the store: OPFS when the browser gives it, memory otherwise. */
@@ -73,23 +97,23 @@ export class NixStore {
 	}
 
 	/**
-	 * Resolve a package spec to a store path: "/nix/store/<hash>-<name>" as
-	 * is; "attr" from the site's pins (vendor/pins.json, the flake's
-	 * nixpkgs), else the newest aarch64-linux build in the nixpkgs-multiverse
-	 * index; "attr@version" through the multiverse.
+	 * Resolve a package spec to a store path for `system` (a box's Nix
+	 * system, arch.js): "/nix/store/<hash>-<name>" as is; "attr" from the
+	 * site's pins (vendor/pins.json, the flake's nixpkgs), else the newest
+	 * build for `system` in the nixpkgs-multiverse index; "attr@version"
+	 * through the multiverse.
 	 */
-	async resolve(spec) {
+	async resolve(spec, system = DEFAULT_SYSTEM) {
 		if (spec.startsWith(STORE_PREFIX)) return STORE_PREFIX + basenameOf(spec);
 		const [attr, version] = spec.split("@");
 		// Names pinned by the site's own nixpkgs (flake.nix) need no index lookup.
 		if (!version) {
-			this.pins ??= fetch(new URL("../vendor/pins.json", import.meta.url)).then((r) => (r.ok ? r.json() : { packages: {} })).catch(() => ({ packages: {} }));
-			const pinned = (await this.pins).packages[attr];
+			const pinned = (await this.pinnedPackages(system))[attr];
 			if (pinned) return pinned;
 		}
-		const versions = (await versionsOf(attr)).filter(bootable);
+		const versions = await versionsFor(attr, system);
 		const hit = version ? versions.find((v) => v.version === version) : versions[0];
-		if (!hit) throw new Error(`${spec}: no aarch64-linux build in the nixpkgs multiverse`);
+		if (!hit) throw new Error(`${spec}: no ${system} build in the nixpkgs multiverse`);
 		return hit.storePath;
 	}
 
@@ -192,10 +216,12 @@ export class NixStore {
 		return Object.keys(await this.pinnedPackages());
 	}
 
-	/** attr -> store path, for the names this site pins (vendor/pins.json). */
-	async pinnedPackages() {
+	/** attr -> store path for `system`, for the names this site pins (vendor/pins.json). */
+	async pinnedPackages(system = DEFAULT_SYSTEM) {
 		this.pins ??= fetch(new URL("../vendor/pins.json", import.meta.url)).then((r) => (r.ok ? r.json() : { packages: {} })).catch(() => ({ packages: {} }));
-		return (await this.pins).packages;
+		const pins = await this.pins;
+		if (system === (pins.system ?? DEFAULT_SYSTEM)) return pins.packages ?? {};
+		return pins.bySystem?.[system] ?? {};
 	}
 }
 

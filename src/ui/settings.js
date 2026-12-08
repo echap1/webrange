@@ -4,7 +4,7 @@
 // range stays visible and usable while it is open.
 //
 //   Boxes     add / remove boxes; per box: name, colour, network, address,
-//             memory, Nix packages, startup script
+//             CPU (arm64 or amd64), memory, Nix packages, startup script
 //   Networks  add / remove networks and set their subnets
 //   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store and container images live, keeping and clearing them
@@ -24,6 +24,7 @@ import { PackageSearch } from "./package-search.js";
 import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet } from "../range.js";
 import { SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
+import { ARCHES, normalizeArch } from "../arch.js";
 
 const MEMORY = [128, 256, 512, 1024, 2048];
 const strip = (spec) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
@@ -60,7 +61,7 @@ export class Settings {
 		this.placed = false;
 		this.section = "boxes";
 		this.boxIdx = 0;
-		this.picker = new PackageSearch({ pins: () => this.app.store.pinnedPackages(), onChange: () => this.render() });
+		this.picker = new PackageSearch({ pins: (system) => this.app.store.pinnedPackages(system), onChange: () => this.render() });
 		/** package spec -> Promise of why no box can fetch it (null: fine or unknown). */
 		this.problems = new Map();
 	}
@@ -89,7 +90,8 @@ export class Settings {
 		this.section = section;
 		const i = this.draft.boxes.findIndex((b) => b.name === boxName);
 		this.boxIdx = i >= 0 ? i : Math.min(this.boxIdx, Math.max(0, this.draft.boxes.length - 1));
-		this.pins = await this.app.store.pinnedPackages();
+		this.pins = {};
+		for (const a of Object.values(ARCHES)) this.pins[a.nixSystem] = await this.app.store.pinnedPackages(a.nixSystem);
 		// It lives on the desktop with the terminals (a restart empties the desktop: put it back).
 		if (!this.dialog.isConnected) this.app.desktop.append(this.dialog);
 		this.render();
@@ -336,19 +338,25 @@ export class Settings {
 						h("input", { type: "checkbox", checked: isRouter(b), onchange: (e) => { b.router = e.target.checked ? undefined : false; rerender(); } }),
 						"Route between its networks"))),
 				h("small", {}, nics.length > 1
-					? "eth0 is the box's own card; eth1 and up are TAP cards. Other boxes reach these networks through routing boxes automatically."
+					? "Other boxes reach these networks through routing boxes automatically."
 					: "One card per network. Add a second to make this box a router between networks.")),
 			field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
 				oninput: (e) => { b.image = e.target.value.trim() || undefined; }, onchange: rerender }),
 				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. arm64 images run natively; images with only amd64 (or platform: amd64 in the config) run through qemu-user."),
-			field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
-				MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
+			h("div", { className: "row" },
+				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value === "arm64" ? undefined : e.target.value; rerender(); } },
+					Object.entries(ARCHES).map(([a, info]) => h("option", { value: a, selected: (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
+					normalizeArch(b.arch) === "amd64"
+						? "An emulated x86-64 PC (QEMU): runs x86 programs and x86_64-linux Nix packages, but takes about a minute to boot and runs several times slower."
+						: "ARM64 Linux compiled to WebAssembly: boots in seconds. Choose x86-64 for programs only built for Intel/AMD."),
+				field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
+					MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`))))),
 			field("Nix packages", h("div", { className: "pkgfield" },
 				h("div", { className: "chips" },
 					(b.packages ?? []).map((p) => this.chip(b, p)),
 					!(b.packages ?? []).length && h("span", { className: "muted" }, "No packages yet.")),
 				this.picker.setBox(b),
-			), "Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); boxes fetch aarch64-linux builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs."),
+			), `Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); this box fetches ${ARCHES[normalizeArch(b.arch) ?? "arm64"].nixSystem} builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs.`),
 			field("Startup script", h("textarea", { rows: 4, spellcheck: false, value: b.init ?? "", oninput: (e) => { b.init = e.target.value || undefined; }, onchange: rerender }),
 				"Runs as root once the network is up, detached (services it starts keep running)."),
 			h("div", { className: "danger" },
@@ -359,8 +367,10 @@ export class Settings {
 	chip(b, p) {
 		const el = h("span", { className: "chip" }, p,
 			h("button", { title: `Remove ${p}`, onclick: () => { b.packages = b.packages.filter((x) => x !== p); this.render(); } }, "×"));
-		if (!this.problems.has(p)) this.problems.set(p, PackageSearch.problem(p, this.pins));
-		this.problems.get(p).then((why) => {
+		const system = ARCHES[normalizeArch(b.arch) ?? "arm64"].nixSystem;
+		const key = `${system} ${p}`;
+		if (!this.problems.has(key)) this.problems.set(key, PackageSearch.problem(p, this.pins[system] ?? {}, system));
+		this.problems.get(key).then((why) => {
 			if (!why) return;
 			el.classList.add("bad");
 			el.title = why;
