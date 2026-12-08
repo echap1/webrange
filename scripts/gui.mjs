@@ -62,6 +62,7 @@ const ctx = process.env.PROFILE
 	? await chromium.launchPersistentContext(process.env.PROFILE, opts)
 	: await (await chromium.launch(opts)).newContext({ viewport: opts.viewport });
 const page = ctx.pages()[0] ?? (await ctx.newPage());
+if (process.env.WEBGL) await page.addInitScript((m) => { globalThis.WEBRANGE_WEBGL = m; }, process.env.WEBGL);
 let nars = 0;
 page.on("request", (r) => /\/nar\//.test(r.url()) && nars++);
 page.on("console", (m) => m.type() === "error" && console.log("[page]", m.text()));
@@ -120,7 +121,27 @@ const after = await pixels();
 await shot("2-capturing");
 check("Wireshark captures the pings", icmp > 0, `${icmp} ICMP packets in its capture file`);
 check("window repaints as packets arrive", before !== after);
+// Not just changing but drawn: most of a Wireshark window is light (a black window is the failure Ethan saw).
+const lit = await page.evaluate(async (b64) => {
+	const bmp = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+	const c = new OffscreenCanvas(bmp.width, bmp.height), g = c.getContext("2d");
+	g.drawImage(bmp, 0, 0);
+	const d = g.getImageData(0, 0, bmp.width, bmp.height).data;
+	let n = 0;
+	for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 300) n++;
+	return n / (d.length / 4);
+}, after);
+check("window shows Wireshark, not a black rectangle", lit > 0.3, `${Math.round(lit * 100)}% light pixels${process.env.WEBGL ? `, WebGL present ${process.env.WEBGL}` : ""}`);
 await run("analyst", "pkill ping; true");
+
+// Right-click in the packet list: Wireshark's own menu (a popup window), not the page's.
+const w0 = await page.evaluate(() => document.querySelectorAll("canvas").length);
+await page.mouse.click(box.x + box.width / 2, box.y + box.height * 0.3, { button: "right" });
+const popup = await page.waitForFunction((n) => document.querySelectorAll("canvas").length > n, w0, { timeout: 60_000, polling: 500 }).then(() => true, () => false);
+await shot("2b-rightclick");
+check("right-click opens the app's menu, not the page's", popup && !(await page.locator("ul.menu").count()), `page menus: ${await page.locator("ul.menu").count()}`);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(1000);
 
 // Input: a click into the window, then Ctrl+E (Capture > Stop): the title drops "Capturing".
 const title0 = await guiTitle();
