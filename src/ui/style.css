@@ -219,8 +219,36 @@ dialog.settings .problems { margin: 0; padding-left: 18px; color: var(--bad); }
 .chip { display: inline-flex; align-items: center; gap: 2px; background: var(--raised); border: 1px solid var(--line); border-radius: 999px; padding: 1px 2px 1px 9px; font: 12px ui-monospace, monospace; }
 .chip button { background: none; border: none; padding: 0 6px; color: var(--dim); }
 .chip button:hover { color: var(--bad); }
-.pkgadd { display: inline-flex; gap: 4px; flex: 1; min-width: 220px; }
-.pkgadd input { flex: 1; border: none; background: none; font: 12px ui-monospace, monospace; }
+.chip.bad { border-color: var(--bad); color: var(--bad); }
+.pkgfield { display: flex; flex-direction: column; gap: 6px; }
+.pkgfield .chips:empty { display: none; }
+.muted { color: var(--dim); }
+.warn { color: var(--warn); }
+.pkgsearch { border: 1px solid var(--line); border-radius: 6px; background: #0e1116; }
+.pkgsearch:focus-within { border-color: var(--accent); }
+.pkgadd { display: flex; gap: 4px; padding: 4px; }
+.pkgadd input { flex: 1; border: none; background: none; font: 12px ui-monospace, monospace; outline: none; }
+.pkgresults { border-top: 1px solid var(--line); max-height: 260px; overflow-y: auto; padding: 4px; }
+.pkgresults p { margin: 6px; font-size: 12px; }
+.pkgrow { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 5px; cursor: pointer; font-size: 12px; }
+.pkgrow:hover, .pkgrow.sel { background: var(--raised); }
+.pkgrow.sel { outline: 1px solid var(--accent); }
+.pkgrow .name { font: 12.5px ui-monospace, monospace; }
+.pkgrow mark { background: none; color: var(--accent); font-weight: 600; }
+.pkgrow .spacer { flex: 1; }
+.pkgrow .badge { font-size: 10px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--ok); color: var(--ok); }
+.pkgrow .vers { font-size: 11px; padding: 1px 7px; color: var(--dim); background: none; }
+.pkgrow .vers:hover { color: var(--text); border-color: var(--dim); }
+.pkgrow .act { width: 58px; text-align: right; color: var(--accent); }
+.pkgrow.added .act { color: var(--ok); }
+.vhead { display: flex; align-items: center; gap: 10px; padding: 4px; font-size: 12px; }
+.vhead .name { font: 600 13px ui-monospace, monospace; color: var(--text); }
+.pills { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px; }
+.pill { display: inline-flex; gap: 6px; align-items: baseline; padding: 2px 9px; border-radius: 999px; font: 12px ui-monospace, monospace; }
+.pill small { color: var(--dim); font-size: 10.5px; }
+.pill.on { background: color-mix(in srgb, var(--accent) 30%, transparent); border-color: var(--accent); }
+.pill:disabled b { text-decoration: line-through; color: var(--dim); }
+.pill:disabled { cursor: not-allowed; opacity: .7; }
 .danger { border-top: 1px solid var(--line); padding-top: 10px; }
 .danger button { color: var(--bad); }
 table.nets { width: 100%; border-collapse: collapse; margin: 8px 0 12px; }
