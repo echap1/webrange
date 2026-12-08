@@ -30,6 +30,7 @@ const pages = {
 <body><h1 id="hello">hello from web</h1><p><a id="abs" href="/page2.html">page two</a></p>
 <form id="f" method="post" action="/echo"><input name="q" value="a b&c"><button>send</button></form></body></html>`,
 	"/style.css": "h1 { color: rgb(1, 2, 3); }",
+	"/dark.html": `<!doctype html><style>html { color-scheme: light dark; }</style><h1 id="d">both schemes</h1>`,
 	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
 };
 const serverPy = `
@@ -169,6 +170,34 @@ check("chunked body", await settle(async () => (await body()) === "one two three
 
 await go("web:81/");
 check("closed port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "error page"), (await body())?.slice(0, 120));
+
+// Rendering: a page with no colour scheme is black on white; one that supports dark
+// (nginx's default page) draws on its own dark canvas when dark is preferred, not light text on white.
+async function pixel() {
+	const box = await page.locator(".win.browser .bbody").boundingBox();
+	const png = await page.screenshot({ clip: { x: box.x + 4, y: box.y + box.height - 8, width: 2, height: 2 } });
+	return page.evaluate(async (b64) => {
+		const bm = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+		const c = new OffscreenCanvas(bm.width, bm.height).getContext("2d");
+		c.drawImage(bm, 0, 0);
+		return [...c.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+	}, png.toString("base64"));
+}
+const bright = (p) => p.reduce((a, b) => a + b, 0) / 3;
+await go("web/page2.html");
+await settle(async () => (await text("#p2")) === "this is page two", "page2");
+check("plain page: white canvas", bright(await pixel()) > 240, JSON.stringify(await pixel()));
+await page.emulateMedia({ colorScheme: "dark" });
+await go("web/dark.html");
+await settle(async () => (await text("#d")) === "both schemes", "dark page");
+const textColor = await frame().evaluate(() => getComputedStyle(document.querySelector("h1")).color);
+check("light-dark page, dark preferred: dark canvas under its light text", bright(await pixel()) < 60 && /rgb\((2[0-9]{2}|1[5-9][0-9])/.test(textColor), `${JSON.stringify(await pixel())} text ${textColor}`);
+await page.emulateMedia({ colorScheme: "light" });
+await page.click(".win.browser .nav[aria-label=Reload]");
+await settle(async () => (await text("#d")) === "both schemes", "dark page reload");
+await page.waitForTimeout(300);
+check("light-dark page, light preferred: white canvas", bright(await pixel()) > 240, JSON.stringify(await pixel()));
+await page.screenshot({ path: `${process.env.SHOT ?? "/tmp/"}browser-light-dark.png` });
 
 // fetch() from the framed page's own script goes out from the box too.
 await go("web/");
