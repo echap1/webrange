@@ -82,6 +82,13 @@ export function registryProxy() {
 }
 
 const hexOf = (digest) => digest.replace(/^sha256:/, "");
+const hexOfBytes = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** Layers downloaded at once. */
+const LAYER_CONCURRENCY = 4;
+/** Bytes per OPFS write (each write() has a fixed cost; decompression yields ~64 KB chunks). */
+const WRITE_BATCH = 4 << 20;
+/** Layers up to this size are hashed at the end with SubtleCrypto; bigger ones as they stream. */
+const HASH_IN_MEMORY = 512 << 20;
 
 /** Registry API v2 over the proxy, with anonymous bearer tokens. */
 export class RegistryClient {
@@ -307,11 +314,24 @@ export class ImageStore {
 		const totalBytes = missing.reduce((n, l) => n + (l.size || 0), 0);
 		let done = 0, bytes = 0;
 		onProgress({ done, total: missing.length, bytes, totalBytes });
-		for (const l of missing) {
-			await this.fetchLayer(client, l, (n) => onProgress({ done, total: missing.length, bytes: bytes + n, totalBytes }));
-			bytes += l.size || 0;
-			onProgress({ done: ++done, total: missing.length, bytes, totalBytes });
-		}
+		// A few layers at a time: one stream rarely fills the link, and each
+		// layer's decompression and writes overlap the others' downloads.
+		const inFlight = new Map(); // digest -> bytes so far
+		const report = () => onProgress({ done, total: missing.length, bytes: bytes + [...inFlight.values()].reduce((a, b) => a + b, 0), totalBytes });
+		const queue = [...missing];
+		await Promise.all(Array.from({ length: Math.min(LAYER_CONCURRENCY, queue.length) }, async () => {
+			for (let l; (l = queue.shift());) {
+				inFlight.set(l.digest, 0);
+				await this.fetchLayer(client, l, (n) => {
+					inFlight.set(l.digest, n);
+					report();
+				});
+				inFlight.delete(l.digest);
+				bytes += l.size || 0;
+				done++;
+				report();
+			}
+		}));
 		const image = {
 			v: 1,
 			ref,
@@ -346,11 +366,17 @@ export class ImageStore {
 
 	async fetchLayerOnce(client, layer, hex, onBytes) {
 		const res = await client.blob(layer.digest);
-		const sha = new Sha256();
+		// The compressed bytes are kept to hash at the end with SubtleCrypto,
+		// which is ~20x faster than hashing as they stream in JavaScript;
+		// layers past HASH_IN_MEMORY are hashed as they stream instead.
+		const big = (layer.size ?? 0) > HASH_IN_MEMORY;
+		const sha = big ? new Sha256() : null;
+		const compressed = big ? null : [];
 		let seen = 0;
 		const hashed = res.body.pipeThrough(new TransformStream({
 			transform(chunk, ctl) {
-				sha.update(chunk);
+				if (sha) sha.update(chunk);
+				else compressed.push(chunk);
 				seen += chunk.length;
 				onBytes(seen);
 				ctl.enqueue(chunk);
@@ -371,6 +397,26 @@ export class ImageStore {
 			}
 		}
 		if (!writer) chunks = [];
+		// OPFS writes cost per call, and decompression hands out small
+		// chunks: write them in batches of WRITE_BATCH bytes.
+		let batch = [], batched = 0;
+		const flush = async () => {
+			if (!batched) return;
+			const blob = new Blob(batch);
+			batch = [];
+			batched = 0;
+			try {
+				await writer.write(blob);
+			} catch (e) {
+				// Out of quota mid-layer: keep this layer (and the rest) in memory.
+				this.log(`[oci] OPFS write failed (${e?.name ?? e}); keeping image layers in memory from here on`);
+				await writer.abort?.().catch(() => {});
+				writer = null;
+				this.layersDir = this.imagesDir = null;
+				this.mode = "memory";
+				throw Object.assign(new Error("retry in memory"), { retryInMemory: true });
+			}
+		};
 		const reader = decompress(hashed, layer.mediaType ?? "").getReader();
 		try {
 			for (;;) {
@@ -378,25 +424,19 @@ export class ImageStore {
 				if (done) break;
 				indexer.push(value);
 				if (writer) {
-					try {
-						await writer.write(value);
-					} catch (e) {
-						// Out of quota mid-layer: keep this layer (and the rest) in memory.
-						this.log(`[oci] OPFS write failed (${e?.name ?? e}); keeping image layers in memory from here on`);
-						await writer.abort?.().catch(() => {});
-						writer = null;
-						this.layersDir = this.imagesDir = null;
-						this.mode = "memory";
-						throw Object.assign(new Error("retry in memory"), { retryInMemory: true });
-					}
+					batch.push(value);
+					batched += value.length;
+					if (batched >= WRITE_BATCH) await flush();
 				} else chunks.push(value);
 			}
+			if (writer) await flush();
 		} catch (e) {
 			if (e.retryInMemory) return this.fetchLayerOnce(client, layer, hex, onBytes);
 			await writer?.abort?.().catch(() => {});
 			throw e;
 		}
-		if (sha.hex() !== hex) {
+		const got = sha ? sha.hex() : hexOfBytes(await crypto.subtle.digest("SHA-256", await new Blob(compressed).arrayBuffer()));
+		if (got !== hex) {
 			await writer?.abort?.().catch(() => {});
 			if (dir) await this.layersDir.removeEntry(hex, { recursive: true }).catch(() => {});
 			throw new Error(`layer ${hex.slice(0, 12)}: digest mismatch`);
@@ -409,12 +449,7 @@ export class ImageStore {
 			await w.close();
 			return;
 		}
-		const tar = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-		let off = 0;
-		for (const c of chunks) {
-			tar.set(c, off);
-			off += c.length;
-		}
+		const tar = new Uint8Array(await new Blob(chunks).arrayBuffer());
 		this.memory.set(hex, { manifest, tar });
 	}
 
