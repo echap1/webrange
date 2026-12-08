@@ -1,9 +1,21 @@
 # WebRange
 
 A serverless cyber range that runs entirely in the browser. Every box is a
-real Linux kernel ([unkernel](https://github.com/pithings/unkernel), Linux
-compiled to WebAssembly) booted in the page, and the boxes are joined by a
-virtual Ethernet switch written in JavaScript. There is no backend: the
+real Linux kernel booted in the page, and the boxes are joined by a virtual
+Ethernet switch written in JavaScript. A box is one of two CPU
+architectures, set per box with `arch:` in the range config:
+
+- **`arm64`** (the default): [unkernel](https://github.com/pithings/unkernel),
+  Linux compiled to WebAssembly running an aarch64 Alpine userland. Boots
+  in a second or two.
+- **`amd64`**: an emulated x86-64 PC, [qemu-wasm](https://github.com/ktock/qemu-wasm)
+  (QEMU compiled to WebAssembly, as [Trynix](https://github.com/fzakaria/trynix)
+  builds it) running an x86_64 Alpine of the same release. Takes about a
+  minute to boot and runs several times slower, but runs x86 programs and
+  x86_64-linux Nix packages.
+
+Both kinds sit on the same switches, take the same Nix packages (built for
+their own architecture) and open the same terminal windows. There is no backend: the
 page is static files, and the range itself is encoded in the URL fragment.
 
 The default range: two Alpine boxes, `attacker` (10.10.0.10, with `nmap`
@@ -26,12 +38,18 @@ nix develop                         # dev shell: links vendor/ into the tree, se
 node scripts/serve.mjs              #   serve the working tree
 node scripts/smoke.mjs [root]       #   headless smoke test (default root: the working tree)
 node scripts/picker.mjs [root]      #   package picker test (fakes nixmultiverse.com, runs offline)
+node scripts/x86.mjs [root]         #   amd64 (QEMU) boxes beside arm64 ones (takes a few minutes)
 ```
 
 Deploy by copying `result/` to any static host (it must answer HTTP range
 requests, which every common one does). Needs a browser with JSPI:
-Chrome/Edge 137+, Firefox 153+ or Safari 27+. Single-CPU boxes need no
-cross-origin isolation headers, so GitHub Pages works.
+Chrome/Edge 137+, Firefox 153+ or Safari 27+. amd64 boxes need the page
+cross-origin isolated (QEMU's threads use SharedArrayBuffer): serve it with
+`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp` (`scripts/serve.mjs` does).
+On hosts that can't set headers, such as GitHub Pages,
+`coi-serviceworker.js` beside `index.html` adds them from a service worker
+(one extra reload on the first visit), so GitHub Pages still works.
 
 To bump a pinned file, change its version in `flake.nix`, set its `hash`
 to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
@@ -41,6 +59,11 @@ resolves names, fetches `target`'s web page, pushes 8 MiB of TCP across
 the bridge, runs `nmap` from the Nix store against `target`, reloads to
 check the store came from OPFS (zero NAR downloads), and types into both
 terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
+
+`node scripts/x86.mjs` boots an amd64 box between two arm64 boxes on two
+networks and checks each box's CPU, ping and names both ways, bulk TCP both
+ways, routing through the x86 box, an x86_64 `nmap` from Nix scanning an
+arm64 box, and typing in the x86 box's terminal.
 
 `node scripts/multinet.mjs` checks boxes on several subnets: four boxes on
 three networks joined by two routers (`a — r1 — r2 — c`), with ping and
@@ -124,6 +147,27 @@ a network card in Settings.
   arrow keys and Enter to add, and a version list per package with
   aarch64-linux closure sizes, versions with no aarch64 build struck out.
   If the index can't be reached, pinned names still come up.
+- **amd64 boxes** (`src/arch.js`, `src/qemu-worker.js`, `nix/x86-guest`).
+  `arch.js` holds everything that differs per architecture (worker, Nix
+  system, how extra NICs are made); `RemoteVm` picks the worker, and both
+  workers speak the same messages, so `Box` and the UI don't care which
+  engine a box runs on. The amd64 worker runs Trynix's published qemu-wasm
+  build (`nix/qemu-engine.nix`, pinned by hash) booting nixpkgs' x86_64
+  kernel and an initramfs the flake packs from Alpine's x86_64
+  minirootfs, the few kernel modules the machine needs, and **wragent**
+  (`nix/x86-guest/wragent.c`, static, cross-built with `zig cc`). The
+  machine: each NIC is a virtio-net card on a QEMU socket netdev, which
+  emscripten turns into a WebSocket that the worker replaces with one
+  carrying frames straight to the box's switch ports (unkernel's TSO
+  frames and partial checksums are segmented and finished on the way in,
+  `src/segment.js`); a virtio-serial port on QEMU's stdio is the control
+  channel, where wragent serves `exec()` and pty sessions the way
+  unkernel's agent does for arm64; and the box's Nix closure is copied from
+  the shared store into QEMU's memory and shared read-only at `/nix` over
+  virtio-9p. A box can also be given a root file system
+  (`RemoteVm({ image: { entries } })`, e.g. a Docker image), shared at
+  `/webrange/image`. `WEBRANGE_DEBUG = 1` in the page before it loads
+  traces the guest's boot and the control channel to the console.
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
 ## Known limits / next steps
@@ -141,10 +185,21 @@ a network card in Settings.
   VLANs or a second device.
 - The store is written from the page with `createWritable()`, which Safari
   lacks on the main thread; Safari falls back to the in-memory store.
+- amd64 boxes cold-boot (BIOS, kernel, module probing): about a minute to a
+  shell in headless Chromium. Resuming a migration snapshot, as Trynix
+  does, would cut that to seconds, but needs a native build of the same
+  QEMU fork to take it. Under emulation they run several times slower than
+  arm64 boxes; TCP out of an amd64 box measured about 0.4 MiB/s (into it,
+  2 MiB/s). Each amd64 box keeps its own copy of the store paths it uses
+  in memory, and every amd64 box reserves QEMU's fixed 2.3 GB wasm heap
+  (virtual; the browser commits what the guest touches).
 - Not yet: lazy download-on-first-use (Trynix has it), GUI windows
   (Wayland via unkernel's display), Wireshark.
 
 ## Licences
 
 WebRange's own code is MIT. unkernel's SDK is MIT and its kernel
-GPL-2.0; wterm is Apache-2.0; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT. `vendor/` is built by Nix, not committed.
+GPL-2.0; wterm is Apache-2.0; tcpip.js, fzstd, xzwasm and the Trynix modules are MIT.
+qemu-wasm is QEMU (GPL-2.0), built by Trynix from its published sources and
+patches; SeaBIOS is LGPL-3.0; the x86 guest's Linux kernel is GPL-2.0 and
+Alpine's packages carry their own licences; coi-serviceworker is MIT. `vendor/` is built by Nix, not committed.

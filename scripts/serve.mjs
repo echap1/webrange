@@ -15,6 +15,8 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/ja
 createServer((req, res) => {
 	const path = normalize(decodeURIComponent(new URL(req.url, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
 	let file = join(root, path);
+	// The built site has the isolation shim beside index.html; a working tree has it in vendor/.
+	if (path === "/coi-serviceworker.js") try { statSync(file); } catch { file = join(root, "vendor", path); }
 	let st;
 	try {
 		st = statSync(file);
@@ -23,7 +25,9 @@ createServer((req, res) => {
 		res.writeHead(404).end("not found");
 		return;
 	}
-	const headers = { "content-type": types[extname(file)] ?? "application/octet-stream", "accept-ranges": "bytes", "cache-control": "no-cache" };
+	const headers = { "content-type": types[extname(file)] ?? "application/octet-stream", "accept-ranges": "bytes", "cache-control": "no-cache",
+		// Cross-origin isolation: SharedArrayBuffer, which amd64 (QEMU) boxes need.
+		"cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" };
 	const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
 	if (m) {
 		const start = m[1] ? Number(m[1]) : st.size - Number(m[2]);

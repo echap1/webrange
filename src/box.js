@@ -3,6 +3,7 @@
 // subscribe with box.listeners and read the fields below.
 
 import { RemoteVm } from "./remote-vm.js";
+import { ARCHES, normalizeArch } from "./arch.js";
 import { NIC_PORT_BASE, boxMac, isRouter, parseSubnet, routesFor } from "./range.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
@@ -23,6 +24,8 @@ export class Box {
 		this.name = spec.name;
 		this.color = spec.color ?? "#868e96";
 		this.mac = boxMac(index, 0);
+		/** "arm64" or "amd64" (arch.js); unknown names are config errors, so default here. */
+		this.arch = normalizeArch(spec.arch) ?? "arm64";
 		this.vm = null;
 		/** Switch port per NIC (eth0, eth1, ...). */
 		this.ports = [];
@@ -80,15 +83,23 @@ export class Box {
 		return this.ready;
 	}
 
+	get archInfo() {
+		return ARCHES[this.arch];
+	}
+
 	async boot() {
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
-		// The kernel runs in its own Web Worker (box-worker.js), with the
-		// shared Nix store mounted at /nix/store.
+		if (this.archInfo.needsIsolation && !self.crossOriginIsolated)
+			throw new Error("x86-64 boxes need the page served cross-origin isolated (COOP/COEP headers); reload, or see the README");
+		// The kernel runs in its own Web Worker (box-worker.js for arm64,
+		// qemu-worker.js for amd64), with the shared Nix store at /nix/store.
 		this.vm = new RemoteVm({
 			name: this.name,
+			arch: this.arch,
 			distro,
 			mac: this.ports.length ? this.mac : undefined,
+			macs: this.ports.map((_, n) => this.macOf(n)),
 			ports: this.ports,
 			tools: TOOLS,
 			segment: isRouter(this.spec),
@@ -127,13 +138,17 @@ export class Box {
 	 */
 	async configureNetwork() {
 		const lines = [];
+		const tapvsock = this.archInfo.extraNics === "tapvsock";
 		for (const [n, nic] of this.nics.entries()) {
 			if (n === 0) continue;
 			const sn = parseSubnet(this.range.spec.networks.find((x) => x.name === nic.net)?.subnet);
-			lines.push(
+			// amd64 boxes have real virtio-net cards for eth1+ (MAC set by QEMU).
+			if (tapvsock) lines.push(
 				`setsid /opt/webrange/tapvsock eth${n} ${NIC_PORT_BASE + n} </dev/null >>/var/log/webrange-eth${n}.log 2>&1 &`,
 				`for i in $(seq 50); do [ -e /sys/class/net/eth${n} ] && break; sleep 0.1; done`,
 				`ip link set dev eth${n} address ${this.macOf(n)}`,
+			);
+			lines.push(
 				`ip addr add ${nic.ip}/${sn.prefix} dev eth${n}`,
 				`ip link set dev eth${n} up`,
 			);
@@ -162,7 +177,7 @@ export class Box {
 		for (const p of specs) {
 			set(p, { state: "resolving", error: undefined });
 			try {
-				const storePath = await store.resolve(p);
+				const storePath = await store.resolve(p, this.archInfo.nixSystem);
 				set(p, { state: "downloading", storePath });
 				roots.push([p, storePath]);
 			} catch (e) {
@@ -171,11 +186,13 @@ export class Box {
 		}
 		if (!roots.length) return;
 		try {
-			await store.install(roots.map(([, r]) => r), (pr) => {
+			const closure = await store.install(roots.map(([, r]) => r), (pr) => {
 				if (pr.phase !== "fetch") return;
 				this.progress = pr;
 				this.changed();
 			});
+			// amd64 boxes copy what they use into QEMU's memory (qemu-worker.js).
+			await this.vm.syncStore(closure.map((p) => p.slice("/nix/store/".length)));
 		} catch (e) {
 			for (const [p] of roots) set(p, { state: "failed", error: e.message });
 			return;

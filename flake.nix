@@ -23,6 +23,12 @@
           hash = "sha256-gG7j4dkqldokGTveuwl7aWU8Sr18VbtaiSZKmotiOSA=";
         };
         # Distro images ship as unkernel GitHub release assets, same version as the SDK.
+        # Adds COOP/COEP from a service worker on hosts that can't send headers
+        # (GitHub Pages), so amd64 (QEMU) boxes get SharedArrayBuffer there too.
+        coi = pkgs.fetchurl {
+          url = "https://registry.npmjs.org/coi-serviceworker/-/coi-serviceworker-0.1.7.tgz";
+          sha256 = "05ln49m3gfi5x71azfbvmb0ww13ii2xmvkr3x46j45g2913nsm3a";
+        };
         alpine = pkgs.fetchurl {
           url = "https://github.com/pithings/unkernel/releases/download/v${unkernelVersion}/alpine.erofs";
           hash = "sha256-jtOrINDiEk9ed9UwxyaIxNK90OCS4f66wG4zed/1zCM=";
@@ -71,17 +77,27 @@
       '';
 
       # Package names a range can use without any index lookup: each name's
-      # aarch64-linux store path in the pinned nixpkgs (unkernel boxes run
-      # aarch64). Other names resolve through the nixpkgs-multiverse index.
+      # store path in the pinned nixpkgs, for aarch64-linux (arm64 boxes) and
+      # x86_64-linux (amd64 boxes). Other names resolve through the
+      # nixpkgs-multiverse index.
       pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" ];
+      # amd64 (QEMU) boxes get the same names built for x86_64-linux, under bySystem.
+      pinsOf = sys: let a = nixpkgs.legacyPackages.${sys}; in
+        nixpkgs.lib.genAttrs pinnedPackages (n:
+          let p = if n == "tshark" then a.wireshark-cli else a.${n}; in "${builtins.unsafeDiscardStringContext p.outPath}");
       pinsFor = pkgs:
-        let a = nixpkgs.legacyPackages.aarch64-linux; in
         pkgs.writeText "pins.json" (builtins.toJSON {
           system = "aarch64-linux";
           nixpkgs = nixpkgs.rev or "unknown";
-          packages = nixpkgs.lib.genAttrs pinnedPackages (n:
-            let p = if n == "tshark" then a.wireshark-cli else a.${n}; in "${builtins.unsafeDiscardStringContext p.outPath}");
+          packages = pinsOf "aarch64-linux";
+          bySystem."x86_64-linux" = pinsOf "x86_64-linux";
         });
+
+      # amd64 boxes: QEMU-wasm (nix/qemu-engine.nix) booting an x86_64
+      # Alpine guest (nix/x86-guest). Both are fetches and repacks, so any
+      # host builds them; the x86 kernel comes from cache.nixos.org.
+      qemuFor = pkgs: import ./nix/qemu-engine.nix { inherit pkgs; };
+      x86GuestFor = pkgs: import ./nix/x86-guest { inherit pkgs; x86 = nixpkgs.legacyPackages.x86_64-linux; };
 
       vendorFor = pkgs:
         let s = sources pkgs; in
@@ -92,15 +108,20 @@
           rm -f $out/unkernel/*.d.mts $out/unkernel/_chunks/*.d.mts \
                 $out/unkernel/node.mjs $out/unkernel/cli.mjs $out/unkernel/_chunks/cli-imports.mjs
           cp ${s.alpine} $out/distros/alpine.erofs
+          tar -xzf ${s.coi} -C work package/coi-serviceworker.js && cp work/package/coi-serviceworker.js $out/coi-serviceworker.js
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix
           cp ${pinsFor pkgs} $out/pins.json
           cp -r ${tapvsockFor pkgs} $out/tapvsock
+          cp -r ${qemuFor pkgs} $out/qemu
+          cp -r ${x86GuestFor pkgs} $out/x86
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
         mkdir -p $out
         cp ${./index.html} $out/index.html
+        # The isolation shim must sit beside index.html (a service worker's scope is its directory).
+        cp ${vendorFor pkgs}/coi-serviceworker.js $out/coi-serviceworker.js
         cp -r ${./src} $out/src
         cp -r ${vendorFor pkgs} $out/vendor
       '';
@@ -114,6 +135,8 @@
         vendor = vendorFor pkgs;
         deps = depsFor pkgs;
         tapvsock = tapvsockFor pkgs;
+        qemu = qemuFor pkgs;
+        x86-guest = x86GuestFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
         default = site;

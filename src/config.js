@@ -30,12 +30,13 @@ networks:
 boxes:
   - name: attacker
     distro: alpine
+    arch: arm64         # or amd64: an x86-64 PC under QEMU (slower to boot and run)
     color: "#d9480f"    # quote colours: a bare # starts a comment
     # Network interfaces (eth0, eth1, ...): up to 4, one per network.
     nics:
       - net: lan
         ip: 10.10.0.10
-    # Nix packages (aarch64-linux): name, name@version or /nix/store/<hash>-name
+    # Nix packages, built for the box's arch: name, name@version or /nix/store/<hash>-name
     packages:
       - nmap
       - tcpdump
@@ -76,6 +77,7 @@ export const SCHEMA = {
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Root filesystem image." },
+			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64", "x86"], doc: "CPU: arm64 (default: unkernel, boots in seconds) or amd64 (x86-64 under QEMU: slower, runs x86 binaries)." },
 			color: { ...str, pattern: /^#[0-9a-fA-F]{6}$/, hint: 'a quoted #rrggbb colour, like "#1971c2"', doc: "Window and label colour." },
 			memoryMiB: { ...int(64, 4096), doc: "Guest RAM (default 256)." },
 			nics: { type: "list", of: { type: "map", required: ["net", "ip"], map: {

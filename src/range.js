@@ -5,15 +5,18 @@
 //     v: 1,
 //     networks: [{ name, subnet }],
 //     boxes: [{ name, distro, color, memoryMiB?,
+//               arch?: "arm64" | "amd64",     // default arm64 (unkernel); amd64 runs under QEMU (arch.js)
 //               nics: [{ net, ip }],          // eth0, eth1, ... one per network (at most MAX_NICS)
 //               router?: bool,                // forward between its networks (default: when it has 2+ NICs)
 //               init?: "shell script run as root once the network is up",
 //               packages?: ["nmap", "python3@3.12.4", "/nix/store/<hash>-name"] }],
-//                 // Nix packages for aarch64-linux, from the shared store (nix-store.js)
+//                 // Nix packages for the box's arch, from the shared store (nix-store.js)
 //   }
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
 // fragment falls back to DEFAULT_RANGE.
+
+import { normalizeArch } from "./arch.js";
 
 export const DEFAULT_RANGE = {
 	v: 1,
@@ -165,6 +168,7 @@ export function rangeProblems(spec) {
 			ips.add(key);
 		}
 		if (b.memoryMiB != null && !(b.memoryMiB >= 64 && b.memoryMiB <= 4096)) out.push(`${b.name}: memory must be 64–4096 MiB`);
+		if (!normalizeArch(b.arch)) out.push(`${b.name}: arch ${JSON.stringify(b.arch)} is not arm64 or amd64`);
 	}
 	return out;
 }
