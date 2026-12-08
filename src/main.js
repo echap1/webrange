@@ -8,7 +8,8 @@ import { checkSupport } from "../vendor/unkernel/web.mjs";
 import { NixStore } from "./nix-store.js";
 import { VirtualSwitch } from "./switch.js";
 import { Box } from "./box.js";
-import { DEFAULT_RANGE, decodeRange, encodeRange, validateRange } from "./range.js";
+import { validateRange } from "./range.js";
+import { DEFAULT_CONFIG, configFromSpec, decodeConfig, encodeConfig, parseConfig } from "./config.js";
 import { $, fill, h } from "./ui/dom.js";
 import { Sidebar } from "./ui/sidebar.js";
 import { TermWindow } from "./ui/term-window.js";
@@ -25,6 +26,8 @@ const status = (msg, kind = "") => {
 class App {
 	constructor() {
 		this.spec = null;
+		/** The range config file (YAML text, comments kept): what the link carries. */
+		this.config = null;
 		this.store = null;
 		this.switches = new Map();
 		this.boxes = new Map();
@@ -42,12 +45,17 @@ class App {
 			status(`This browser can't run unkernel: ${support.problems.join(", ")}. Use Chrome/Edge 137+, Firefox 153+ or Safari 27+.`, "error");
 			return;
 		}
-		let spec;
+		let config, spec;
 		try {
-			spec = (await decodeRange(location.hash)) ?? structuredClone(DEFAULT_RANGE);
+			config = (await decodeConfig(location.hash)) ?? DEFAULT_CONFIG;
+			const { spec: s, problems } = parseConfig(config);
+			const bad = problems.find((p) => p.severity === "error");
+			if (bad) throw new Error(`line ${bad.line}: ${bad.message}`);
+			spec = s;
 		} catch (e) {
 			status(`The range in this link is invalid (${e.message}); loaded the default range.`, "warn");
-			spec = structuredClone(DEFAULT_RANGE);
+			config = DEFAULT_CONFIG;
+			spec = parseConfig(config).spec;
 		}
 		this.store = await NixStore.open({ log: (m) => console.warn(m) });
 		this.store.onMemoryPath = (p) => { for (const b of this.boxes.values()) b.vm?.addStorePath(p); };
@@ -74,17 +82,20 @@ class App {
 		this.desktop.contextItems = () => this.desktopMenu();
 		$("#bar").contextItems = () => this.desktopMenu();
 		window.addEventListener("hashchange", async () => {
-			const next = await decodeRange(location.hash).catch(() => null);
-			if (next && JSON.stringify(next) !== JSON.stringify(this.spec)) this.restart(next);
+			const text = await decodeConfig(location.hash).catch(() => null);
+			if (text == null || text === this.config) return;
+			const { spec: next, problems } = parseConfig(text);
+			if (next && !problems.some((p) => p.severity === "error")) this.restart(next, text);
 		});
-		await this.start(spec);
+		await this.start(spec, config);
 	}
 
-	/** Boot a spec: networks, then boxes, then a window per box. */
-	async start(spec) {
+	/** Boot a spec (and its config text; by default, the current one updated to match). */
+	async start(spec, config = configFromSpec(spec, this.config)) {
 		const gen = ++this.generation;
 		this.ready = false;
 		this.spec = validateRange(spec);
+		this.config = config;
 		await this.save();
 		for (const n of spec.networks) this.switches.set(n.name, await VirtualSwitch.create(n));
 		const boxes = spec.boxes.map((b, i) => new Box(b, i, this));
@@ -106,7 +117,7 @@ class App {
 	}
 
 	/** Stop everything and boot `spec` instead (in this page; the Nix store stays). */
-	async restart(spec) {
+	async restart(spec, config) {
 		this.generation++;
 		for (const w of [...this.windows]) w.close();
 		for (const b of this.boxes.values()) b.stop();
@@ -115,11 +126,11 @@ class App {
 		this.boxes.clear();
 		this.switches.clear();
 		fill(this.desktop);
-		await this.start(spec);
+		await this.start(spec, config);
 	}
 
 	/** Apply a draft that differs only in packages: install/remove in the running boxes. */
-	async applyPackages(draft) {
+	async applyPackages(draft, config = configFromSpec(draft, this.config)) {
 		const jobs = [];
 		for (const bspec of draft.boxes) {
 			const box = this.boxes.get(bspec.name);
@@ -127,14 +138,23 @@ class App {
 			const want = new Set(bspec.packages ?? []);
 			for (const p of [...box.packages.keys()]) if (!want.has(p)) jobs.push(box.removePackage(p));
 			for (const p of want) if (!box.packages.has(p)) jobs.push(box.addPackage(p));
+			if (bspec.packages) box.spec.packages = [...want]; // the config's order
+			else delete box.spec.packages;
 		}
+		// The jobs' saves are queued behind this one, so they all see the new config.
+		this.config = config;
+		await this.save();
 		await Promise.allSettled(jobs);
 	}
 
-	/** Write the spec into the URL fragment: the link is the range. */
-	async save() {
-		const frag = "#" + (await encodeRange(this.spec));
-		if (location.hash !== frag) history.replaceState(null, "", frag);
+	/** Write the config into the URL fragment: the link is the range. Package changes made outside Settings land in it too. */
+	save() {
+		this.saving = (this.saving ?? Promise.resolve()).then(async () => {
+			this.config = configFromSpec(this.spec, this.config);
+			const frag = "#" + (await encodeConfig(this.config));
+			if (location.hash !== frag) history.replaceState(null, "", frag);
+		}).catch((e) => console.error("saving the range link:", e));
+		return this.saving;
 	}
 
 	/** Where the i-th of the range's first windows goes: two columns, later rows cascade. */

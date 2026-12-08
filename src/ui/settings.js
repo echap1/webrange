@@ -3,23 +3,31 @@
 //   Boxes     add / remove boxes; per box: name, colour, network, address,
 //             memory, Nix packages, startup script
 //   Networks  add / remove networks and set their subnets
+//   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store lives, keeping it, clearing it
 //
-// Apply checks the draft (rangeProblems) and then either applies package
+// The form tabs edit `draft` (a spec); the Config tab edits `yaml` (text).
+// They stay in step: form changes are written into the YAML in place
+// (comments kept), and YAML that parses replaces the draft. While the
+// YAML has syntax or type errors, the form tabs wait for it to be fixed.
+//
+// Apply checks the config (parseConfig) and then either applies package
 // changes to the running boxes in place, or, when anything else changed
 // (boxes, addresses, networks, memory, scripts), restarts the range in
 // the page with the new spec. Either way the range link is updated.
 
 import { fill, h, mb } from "./dom.js";
 import { PackageSearch } from "./package-search.js";
-import { PALETTE, nextFreeIp, parseSubnet, rangeProblems } from "../range.js";
+import { MAX_NICS, PALETTE, isRouter, nextFreeIp, parseSubnet } from "../range.js";
+import { SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
+import { ConfigEditor } from "./config-editor.js";
 
 const MEMORY = [128, 256, 512, 1024, 2048];
 const strip = (spec) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
 
 export class Settings {
 	/**
-	 * @param {object} app { spec, store, applyPackages(draft), restart(draft) }
+	 * @param {object} app { spec, config, store, applyPackages(draft, yaml), restart(draft, yaml) }
 	 */
 	constructor(app) {
 		this.app = app;
@@ -35,10 +43,16 @@ export class Settings {
 		this.problems = new Map();
 	}
 
-	/** Open on a box (by name) or a section ("boxes" | "networks" | "storage"). */
+	/** Open on a box (by name) or a section ("boxes" | "networks" | "config" | "storage"). */
 	async open(boxName = null, section = "boxes") {
 		this.draft = structuredClone(this.app.spec);
 		this.original = JSON.stringify(this.app.spec);
+		this.originalYaml = this.app.config;
+		this.yaml = this.app.config;
+		this.yamlSpec = structuredClone(this.app.spec);
+		this.parsed = parseConfig(this.yaml);
+		this.editor?.destroy();
+		this.editor = null;
 		this.section = section;
 		const i = this.draft.boxes.findIndex((b) => b.name === boxName);
 		this.boxIdx = i >= 0 ? i : Math.min(this.boxIdx, Math.max(0, this.draft.boxes.length - 1));
@@ -48,33 +62,82 @@ export class Settings {
 	}
 
 	dirty() {
-		return this.draft && JSON.stringify(this.draft) !== this.original;
+		return this.draft != null && (this.yaml !== this.originalYaml || JSON.stringify(this.draft) !== this.original);
 	}
 
 	onClosed() {
 		this.draft = null;
+		this.editor?.destroy();
+		this.editor = null;
+	}
+
+	/** Write form edits (draft) into the YAML, keeping its comments. */
+	syncYaml() {
+		if (!this.parsed.spec || sameSpec(this.draft, this.yamlSpec)) return;
+		this.yaml = configFromSpec(this.draft, this.yaml);
+		this.yamlSpec = structuredClone(this.draft);
+		this.parsed = parseConfig(this.yaml);
+	}
+
+	/** The Config tab's text changed: re-check it and, if usable, make it the draft. */
+	onYamlInput(text) {
+		if (!this.draft || text === this.yaml) return;
+		this.yaml = text;
+		this.parsed = parseConfig(text);
+		if (this.parsed.spec) {
+			this.draft = structuredClone(this.parsed.spec);
+			this.yamlSpec = structuredClone(this.parsed.spec);
+		}
+		this.renderChrome();
 	}
 
 	render() {
-		const nav = (id, label) => h("button", { className: this.section === id ? "on" : "", onclick: () => { this.section = id; this.render(); } }, label);
-		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView() : this.storageView();
-		const problems = rangeProblems(this.draft);
-		const structural = strip(this.draft) !== strip(JSON.parse(this.original));
-		fill(this.dialog, 
+		this.syncYaml();
+		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
+			: this.section === "config" ? this.configView() : this.storageView();
+		this.navEl = h("nav", {});
+		this.footEl = h("footer", {});
+		fill(this.dialog,
 			h("header", {}, h("h2", {}, "Range settings"), h("button", { className: "ctl", title: "Close", onclick: () => this.close() }, "×")),
-			h("div", { className: "shell" },
-				h("nav", {}, nav("boxes", `Boxes (${this.draft.boxes.length})`), nav("networks", `Networks (${this.draft.networks.length})`), nav("storage", "Storage")),
-				h("div", { className: "body" }, body),
-			),
-			h("footer", {},
-				problems.length
-					? h("ul", { className: "problems" }, problems.slice(0, 3).map((p) => h("li", {}, p)), problems.length > 3 && h("li", {}, `and ${problems.length - 3} more`))
-					: h("span", { className: "note" }, !this.dirty() ? "No changes." : structural ? "Applying restarts every box (Nix packages stay cached)." : "Package changes apply to the running boxes."),
-				h("span", { className: "spacer" }),
-				h("button", { onclick: () => this.close() }, "Cancel"),
-				h("button", { className: "primary", disabled: !this.dirty() || problems.length > 0, onclick: () => this.apply(structural) }, structural ? "Apply and restart" : "Apply"),
-			),
+			h("div", { className: "shell" }, this.navEl, h("div", { className: `body${this.section === "config" ? " full" : ""}` }, body)),
+			this.footEl,
 		);
+		this.renderChrome();
+		if (this.section === "config") this.editor.mounted();
+	}
+
+	/** Nav counts and footer (problems, Apply): redrawn on every YAML keystroke without touching the editor. */
+	renderChrome() {
+		const nav = (id, label) => h("button", { className: this.section === id ? "on" : "", dataset: { section: id }, onclick: () => { this.section = id; this.render(); } }, label);
+		const broken = !this.parsed.spec;
+		fill(this.navEl,
+			nav("boxes", `Boxes (${this.draft.boxes.length})`),
+			nav("networks", `Networks (${this.draft.networks.length})`),
+			nav("config", h("span", {}, "Config file", broken && h("span", { className: "badge bad", title: "Has errors" }, "!"))),
+			nav("storage", "Storage"),
+		);
+		const errors = this.parsed.problems.filter((p) => p.severity === "error");
+		const warnings = this.parsed.problems.filter((p) => p.severity !== "error");
+		const structural = strip(this.draft) !== strip(JSON.parse(this.original));
+		const where = (p) => h("button", { className: "link", title: "Show in the config file", onclick: () => this.showProblem(p) }, `line ${p.line}`);
+		fill(this.footEl,
+			errors.length
+				? h("ul", { className: "problems" }, errors.slice(0, 3).map((p) => h("li", {}, where(p), " ", p.message)), errors.length > 3 && h("li", {}, `and ${errors.length - 3} more`))
+				: h("span", { className: "note" },
+					!this.dirty() ? "No changes." : structural ? "Applying restarts every box (Nix packages stay cached)." : "Package changes apply to the running boxes.",
+					warnings.length > 0 && h("span", { className: "warn" }, ` ${warnings.length} warning${warnings.length > 1 ? "s" : ""} in the config file (`, where(warnings[0]), ").")),
+			h("span", { className: "spacer" }),
+			h("button", { onclick: () => this.close() }, "Cancel"),
+			h("button", { className: "primary", disabled: !this.dirty() || errors.length > 0, onclick: () => this.apply(structural) }, structural ? "Apply and restart" : "Apply"),
+		);
+	}
+
+	showProblem(p) {
+		if (this.section !== "config") {
+			this.section = "config";
+			this.render();
+		}
+		this.editor.select(p.from, p.to);
 	}
 
 	close() {
@@ -83,21 +146,55 @@ export class Settings {
 	}
 
 	async apply(structural) {
-		const draft = this.draft;
+		this.syncYaml();
+		const { draft, yaml } = this;
 		this.dialog.close();
-		if (structural) await this.app.restart(draft);
-		else await this.app.applyPackages(draft);
+		if (structural) await this.app.restart(draft, yaml);
+		else await this.app.applyPackages(draft, yaml);
+	}
+
+	/** A form tab while the YAML doesn't parse: point at the Config tab instead of editing a stale draft. */
+	blocked() {
+		return h("div", { className: "blocked" },
+			h("p", {}, "The config file has errors, so this form can't show it. Fix them in the config file first."),
+			h("button", { className: "primary", onclick: () => { this.section = "config"; this.render(); } }, "Open the config file"));
+	}
+
+	// --- Config file --------------------------------------------------------
+
+	configView() {
+		this.editor ??= new ConfigEditor({
+			text: this.yaml,
+			lint: () => (this.parsed.problems ?? []),
+			onChange: (text) => this.onYamlInput(text),
+		});
+		this.editor.setText(this.yaml);
+		const file = h("input", { type: "file", accept: ".yaml,.yml,text/yaml,text/plain", hidden: true, onchange: async (e) => {
+			const f = e.target.files[0];
+			if (f) this.editor.setText(await f.text(), true);
+		} });
+		return h("div", { className: "configview" },
+			h("div", { className: "toolbar" },
+				h("span", { className: "hint" }, "The whole range as YAML. Comments are kept and travel in the link."),
+				h("span", { className: "spacer" }),
+				h("button", { title: "Load a .yaml file into the editor", onclick: () => file.click() }, "Open file…"),
+				h("button", { title: "Save the config as range.yaml", onclick: () => download("range.yaml", this.yaml) }, "Download"),
+				h("button", { className: this.showRef ? "on" : "", onclick: () => { this.showRef = !this.showRef; this.render(); } }, "Reference"),
+				file),
+			h("div", { className: "editorrow" }, this.editor.dom, this.showRef && reference()),
+		);
 	}
 
 	// --- Boxes --------------------------------------------------------------
 
 	boxesView() {
+		if (!this.parsed.spec) return this.blocked();
 		const boxes = this.draft.boxes;
 		this.boxIdx = Math.min(this.boxIdx, boxes.length - 1);
 		const list = h("ul", { className: "list" },
 			boxes.map((b, i) => h("li", {},
 				h("button", { className: i === this.boxIdx ? "on" : "", style: { "--vm": b.color }, onclick: () => { this.boxIdx = i; this.render(); } },
-					h("span", { className: "swatch" }), h("span", {}, b.name || "(unnamed)"), h("small", {}, b.nics?.[0]?.ip ?? "")))),
+					h("span", { className: "swatch" }), h("span", {}, b.name || "(unnamed)"), h("small", {}, (b.nics ?? []).map((c) => c.ip).join(", "))))),
 			h("li", {}, h("button", { className: "add", onclick: () => this.addBox() }, "+ Add box")),
 		);
 		const b = boxes[this.boxIdx];
@@ -127,15 +224,31 @@ export class Settings {
 		// (clicking near the package chips used to press the first chip's ×).
 		const field = (label, input, hint) => h(/^(INPUT|SELECT|TEXTAREA)$/.test(input.tagName) ? "label" : "div", { className: "field" },
 			h("span", {}, label), input, hint && h("small", {}, hint));
-		const nic = b.nics?.[0];
-		const sn = nic && parseSubnet(this.draft.networks.find((n) => n.name === nic.net)?.subnet);
-		const netSelect = h("select", {
-			onchange: (e) => {
-				const v = e.target.value;
-				b.nics = v ? [{ net: v, ip: nextFreeIp({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) }, v) }] : [];
-				rerender();
-			},
-		}, h("option", { value: "" }, "(no network)"), this.draft.networks.map((n) => h("option", { value: n.name, selected: nic?.net === n.name }, `${n.name} · ${n.subnet}`)));
+		const others = () => ({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) });
+		const nics = (b.nics ??= []);
+		const unused = this.draft.networks.filter((n) => !nics.some((c) => c.net === n.name));
+		// One row per network card: eth<i>, its network, its address.
+		const nicRow = (nic, i) => {
+			const sn = parseSubnet(this.draft.networks.find((n) => n.name === nic.net)?.subnet);
+			return h("div", { className: "nicrow" },
+				h("span", { className: "mono dev" }, `eth${i}`),
+				h("select", {
+					title: "Network",
+					onchange: (e) => { nic.net = e.target.value; nic.ip = nextFreeIp(others(), nic.net); rerender(); },
+				}, this.draft.networks.filter((n) => n.name === nic.net || !nics.some((c) => c.net === n.name))
+					.map((n) => h("option", { value: n.name, selected: nic.net === n.name }, `${n.name} · ${n.subnet}`))),
+				h("div", { className: "inline" },
+					h("input", { value: nic.ip ?? "", className: "mono", spellcheck: false, title: sn ? `usable ${ip(sn.first)} – ${ip(sn.last)}` : "", oninput: (e) => { nic.ip = e.target.value.trim(); }, onchange: rerender }),
+					h("button", { title: "Pick the next free address", onclick: () => { nic.ip = nextFreeIp(others(), nic.net); rerender(); } }, "Auto")),
+				h("button", { className: "x", title: `Remove eth${i}`, onclick: () => { nics.splice(i, 1); rerender(); } }, "×"),
+			);
+		};
+		const addNic = () => {
+			const net = unused[0]?.name;
+			if (!net) return;
+			nics.push({ net, ip: nextFreeIp(others(), net) });
+			rerender();
+		};
 		return h("div", { className: "form", style: { "--vm": b.color } },
 			h("div", { className: "row" },
 				field("Name", h("input", { value: b.name, spellcheck: false, oninput: (e) => { b.name = e.target.value.trim(); }, onchange: rerender })),
@@ -143,15 +256,20 @@ export class Settings {
 					PALETTE.map((c) => h("button", { className: `sw${b.color === c ? " on" : ""}`, style: { "--c": c }, title: c, onclick: () => { b.color = c; rerender(); } })),
 					h("input", { type: "color", value: b.color, onchange: (e) => { b.color = e.target.value; rerender(); } }))),
 			),
-			h("div", { className: "row" },
-				field("Network", netSelect),
-				field("Address", h("div", { className: "inline" },
-					h("input", { value: nic?.ip ?? "", disabled: !nic, className: "mono", spellcheck: false, oninput: (e) => { nic.ip = e.target.value.trim(); }, onchange: rerender }),
-					h("button", { disabled: !nic, title: "Pick the next free address", onclick: () => { nic.ip = nextFreeIp({ ...this.draft, boxes: this.draft.boxes.filter((x) => x !== b) }, nic.net); rerender(); } }, "Auto")),
-					sn ? `usable ${ip(sn.first)} – ${ip(sn.last)}` : null),
-				field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
-					MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
-			),
+			// A div, not field()'s label: it holds several controls.
+			h("div", { className: "field" }, h("span", {}, "Network cards"), h("div", { className: "nics" },
+				nics.map(nicRow),
+				h("div", { className: "nicfoot" },
+					h("button", { disabled: !unused.length || nics.length >= MAX_NICS, onclick: addNic,
+						title: nics.length >= MAX_NICS ? `At most ${MAX_NICS} cards` : unused.length ? "" : "Already on every network" }, "+ Add network card"),
+					nics.length > 1 && h("label", { className: "check" },
+						h("input", { type: "checkbox", checked: isRouter(b), onchange: (e) => { b.router = e.target.checked ? undefined : false; rerender(); } }),
+						"Route between its networks"))),
+				h("small", {}, nics.length > 1
+					? "eth0 is the box's own card; eth1 and up are TAP cards. Other boxes reach these networks through routing boxes automatically."
+					: "One card per network. Add a second to make this box a router between networks.")),
+			field("Memory", h("select", { onchange: (e) => { b.memoryMiB = Number(e.target.value); rerender(); } },
+				MEMORY.map((m) => h("option", { value: m, selected: (b.memoryMiB ?? 256) === m }, `${m} MiB`)))),
 			field("Nix packages", h("div", { className: "pkgfield" },
 				h("div", { className: "chips" },
 					(b.packages ?? []).map((p) => this.chip(b, p)),
@@ -180,6 +298,7 @@ export class Settings {
 	// --- Networks -----------------------------------------------------------
 
 	networksView() {
+		if (!this.parsed.spec) return this.blocked();
 		const d = this.draft;
 		const rerender = () => this.render();
 		return h("div", {},
@@ -242,6 +361,30 @@ export class Settings {
 		});
 		return out;
 	}
+}
+
+/** Every config key, from SCHEMA, as a compact reference beside the editor. */
+function reference() {
+	const rows = [];
+	const walk = (schema, depth) => {
+		for (const [k, sub] of Object.entries(schema.map)) {
+			const list = sub.type === "list";
+			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.enum ? sub.enum.join(" | ") : sub.type;
+			rows.push(h("div", { className: "ref", style: { paddingLeft: `${depth * 12}px` } },
+				h("code", {}, `${k}:`), " ", h("small", {}, type),
+				(schema.required ?? []).includes(k) && h("small", { className: "req" }, " required"),
+				sub.doc && h("div", { className: "doc" }, sub.doc)));
+			if (list && sub.of.type === "map") walk(sub.of, depth + 1);
+		}
+	};
+	walk(SCHEMA, 0);
+	return h("aside", { className: "reference" }, h("h3", {}, "Settings"), rows);
+}
+
+function download(name, text) {
+	const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "text/yaml" })), download: name });
+	a.click();
+	setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 const ip = (n) => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;

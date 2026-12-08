@@ -9,15 +9,23 @@
 //
 // The shared Nix store is mounted read-only at /nix/store (store-fs.js).
 //
-// Messages in:  {t:"boot", opts} {t:"frame", buf} {t:"exec", id, file, args, options}
+// Extra NICs (eth1, eth2, ...): kwnet is the kernel's only network driver,
+// so each further card is a TAP device made in the guest by tapvsock
+// (nix/tapvsock, served read-only at /opt/webrange), which connects to
+// vsock port NIC_PORT_BASE + n here and carries frames framed by a 4-byte
+// big-endian length. Frames for NIC n cross to the page tagged with n.
+//
+// Messages in:  {t:"boot", opts} {t:"frame", nic, buf} {t:"exec", id, file, args, options}
 //               {t:"store-add", path} {t:"store-refresh"}
 //               {t:"spawn", id, file, args, options} {t:"pty-in", id, data}
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
-// Messages out: {t:"booted"} {t:"boot-error", message} {t:"frame", buf}
+// Messages out: {t:"booted"} {t:"boot-error", message} {t:"frame", nic, buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
 
 import { StoreFs } from "./store-fs.js";
+import { NIC_PORT_BASE } from "./range.js";
+import { segmentTcp } from "./segment.js";
 
 let vm = null;
 let store = null;
@@ -34,23 +42,89 @@ const port = {
 	},
 	send(frame) {
 		const buf = frame.slice().buffer;
-		post({ t: "frame", buf }, [buf]);
+		post({ t: "frame", nic: 0, buf }, [buf]);
 	},
 };
 
+/** An extra NIC: frames over a vsock stream to tapvsock in the guest. */
+class VsockNic {
+	constructor(n) {
+		this.n = n;
+		this.writer = null;
+		this.queued = 0;
+	}
+	listen(vm) {
+		vm.vsock.listen(NIC_PORT_BASE + this.n, (conn) => this.accept(conn));
+	}
+	async accept(conn) {
+		// A reconnect (tapvsock restarted) replaces the old stream.
+		this.writer?.close().catch(() => {});
+		const writer = (this.writer = conn.writable.getWriter());
+		const reader = conn.readable.getReader();
+		let buf = new Uint8Array(0);
+		for (;;) {
+			const { value, done } = await reader.read().catch(() => ({ done: true }));
+			if (done) break;
+			buf = buf.length ? concat(buf, value) : value;
+			let off = 0;
+			while (buf.length - off >= 4) {
+				const len = ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+				if (buf.length - off - 4 < len) break;
+				const frame = buf.slice(off + 4, off + 4 + len);
+				post({ t: "frame", nic: this.n, buf: frame.buffer }, [frame.buffer]);
+				off += 4 + len;
+			}
+			buf = buf.subarray(off);
+		}
+		if (this.writer === writer) this.writer = null;
+	}
+	/** A frame from the page: dropped while tapvsock is not connected, or far behind (like a full NIC ring). */
+	receiveFrame(frame) {
+		if (!this.writer || this.queued > 4 << 20 || frame.length > 65550) return;
+		const out = new Uint8Array(frame.length + 4);
+		new DataView(out.buffer).setUint32(0, frame.length);
+		out.set(frame, 4);
+		this.queued += out.length;
+		this.writer.write(out).catch(() => {}).finally(() => (this.queued -= out.length));
+	}
+}
+
+function concat(a, b) {
+	const out = new Uint8Array(a.length + b.length);
+	out.set(a);
+	out.set(b, a.length);
+	return out;
+}
+
+/** NIC n's device: kwnet's port for 0, a VsockNic after. */
+const nics = [port];
+
 async function boot(opts) {
-	const { createKernel, FsError } = await import(opts.sdk);
+	const { createKernel, FsError, MemoryFs } = await import(opts.sdk);
+	port.segment = !!opts.segment;
 	if (opts.mac) port.mac = Uint8Array.from(opts.mac.split(":"), (h) => parseInt(h, 16));
 	store = await StoreFs.open((code) => new FsError(code));
 	for (const p of pendingStore.splice(0)) store.addMemoryPath(p);
+	// WebRange's own guest helpers, read-only at /opt/webrange.
+	const tools = new MemoryFs();
+	for (const [name, url] of Object.entries(opts.tools ?? {})) {
+		const r = await fetch(url);
+		if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+		tools.writeFile(`/${name}`, new Uint8Array(await r.arrayBuffer()), { mode: 0o755 });
+	}
+	for (let n = 1; n < (opts.nics ?? 1); n++) nics[n] = new VsockNic(n);
 	vm = await createKernel({
 		distro: opts.distro,
 		net: opts.mac ? port : undefined,
 		memoryMiB: opts.memoryMiB,
 		// A lookup may wait on nothing slow (the page installs before linking), but never time out.
-		mounts: { "/nix/store": { fs: store, readOnly: true, requestTimeout: 0 } },
+		mounts: {
+			"/nix/store": { fs: store, readOnly: true, requestTimeout: 0 },
+			"/opt/webrange": { fs: tools, readOnly: true },
+		},
 		log: (msg) => post({ t: "log", msg }),
 	});
+	for (const nic of nics.slice(1)) nic.listen(vm);
 	vm.exited.then((exit) => post({ t: "exited", exit: { code: exit.code, reason: exit.reason, kind: exit.kind } }));
 }
 
@@ -89,7 +163,14 @@ self.onmessage = async ({ data: m }) => {
 			store?.refresh();
 			break;
 		case "frame":
-			port.kernel?.receiveFrame(new Uint8Array(m.buf));
+			if (m.nic) nics[m.nic]?.receiveFrame(new Uint8Array(m.buf));
+			else if (port.kernel) {
+				// A router's eth0 gets MTU-sized TCP segments, as a real NIC would (segment.js).
+				const frame = new Uint8Array(m.buf);
+				const segs = port.segment ? segmentTcp(frame) : null;
+				if (segs) for (const s of segs) port.kernel.receiveFrame(s);
+				else port.kernel.receiveFrame(frame);
+			}
 			break;
 		case "exec":
 			try {

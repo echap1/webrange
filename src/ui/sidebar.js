@@ -4,6 +4,7 @@
 // Settings; this panel shows what is running.
 
 import { fill, h, mb } from "./dom.js";
+import { isRouter } from "../range.js";
 
 const BOX_STATE = {
 	booting: "booting",
@@ -46,7 +47,7 @@ export class Sidebar {
 		for (const box of boxes) {
 			const tab = {
 				state: h("span", { className: "pill" }),
-				ip: h("small", {}, box.nic ? box.nic.ip : "offline"),
+				ip: h("small", { title: box.nics.map((c, i) => `eth${i} ${c.ip} (${c.net})`).join("\n") }, box.nic ? box.nic.ip + (box.nics.length > 1 ? ` +${box.nics.length - 1}` : "") : "offline"),
 			};
 			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => this.select(box), ondblclick: () => this.app.newWindow(box) },
 				h("span", { className: "swatch" }),
@@ -89,7 +90,6 @@ export class Sidebar {
 	renderDetail() {
 		const box = this.selected;
 		if (!box) return void fill(this.detailEl, );
-		const nic = box.nic;
 		const p = box.progress;
 		const pct = p ? (p.totalBytes ? (100 * p.bytes) / p.totalBytes : p.total ? (100 * p.done) / p.total : 100) : 0;
 		const pkgs = [...box.packages];
@@ -100,9 +100,11 @@ export class Sidebar {
 			),
 			box.error && h("p", { className: "err" }, box.error),
 			h("dl", {},
-				h("dt", {}, "Network"), h("dd", {}, nic ? nic.net : "none"),
-				h("dt", {}, "Address"), h("dd", { className: "mono" }, nic ? nic.ip : "–"),
-				h("dt", {}, "MAC"), h("dd", { className: "mono" }, box.mac),
+				...(box.nics.length ? box.nics.flatMap((c, i) => [
+					h("dt", { className: "mono" }, `eth${i}`),
+					h("dd", { title: box.macOf(i) }, h("span", { className: "mono" }, c.ip), ` on ${c.net}`),
+				]) : [h("dt", {}, "Network"), h("dd", {}, "none")]),
+				box.nics.length > 1 && h("dt", {}, "Routing"), box.nics.length > 1 && h("dd", {}, isRouter(box.spec) ? "forwards between its networks" : "off"),
 				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
 			),
 			h("div", { className: "actions" },

@@ -51,6 +51,15 @@
         '';
       };
 
+      # tapvsock (nix/tapvsock): the guest helper behind eth1, eth2, ... A
+      # static aarch64 binary (the boxes' userland), cross-built with zig cc
+      # on any host; the page serves it to each box at /opt/webrange.
+      tapvsockFor = pkgs: pkgs.runCommand "webrange-tapvsock" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tapvsock ${./nix/tapvsock/tapvsock.c}
+      '';
+
       # The Trynix modules WebRange reuses, unmodified, beside our config.js.
       trynixModules = [ "cache.js" "closure.js" "hash.js" "multiverse.js" "nar.js" "substituters.js" ];
       trynixFor = pkgs: pkgs.runCommand "webrange-trynix" { } ''
@@ -86,6 +95,7 @@
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix
           cp ${pinsFor pkgs} $out/pins.json
+          cp -r ${tapvsockFor pkgs} $out/tapvsock
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -103,6 +113,7 @@
       packages = forAll (pkgs: rec {
         vendor = vendorFor pkgs;
         deps = depsFor pkgs;
+        tapvsock = tapvsockFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
         default = site;

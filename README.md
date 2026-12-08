@@ -42,6 +42,11 @@ the bridge, runs `nmap` from the Nix store against `target`, reloads to
 check the store came from OPFS (zero NAR downloads), and types into both
 terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
 
+`node scripts/multinet.mjs` checks boxes on several subnets: four boxes on
+three networks joined by two routers (`a — r1 — r2 — c`), with ping and
+4 MiB of TCP end to end both ways, TCP over a router's `eth1`, and adding
+a network card in Settings.
+
 ## How it fits together
 
 ```
@@ -63,9 +68,26 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   address and serves DHCP from it, so the guests' normal boot configures
   `eth0`. The same lwIP stack can later route, NAT and open TCP connections
   into boxes from the page.
-- **Range spec** (`src/range.js`): networks, boxes, IPs, colours and an
-  init script per box. Stored in the fragment as
-  `#r=base64url(deflate-raw(JSON))`; "Copy range link" shares it.
+- **More than one network per box.** kwnet is the kernel's only network
+  driver, so a box's `eth1`, `eth2`, ... (up to 4 cards) are TAP devices
+  made in the guest by `tapvsock` (`nix/tapvsock`, a ~10 KB static aarch64
+  binary cross-built by the flake with `zig cc`, served read-only at
+  `/opt/webrange`). It relays frames over vsock to the box's worker, which
+  hands them to that network's bridge like eth0's. A box with two or more
+  cards forwards between them (`router: false` turns that off), and every
+  box gets static routes, through routers, to each network it is not on
+  (`routesFor` in `src/range.js`). tapvsock finishes the partial checksums
+  kwnet senders leave (tun has no "already checked" flag) and hands big TSO
+  frames in as GSO; a router's eth0 gets TSO frames split into MTU-sized
+  segments (`src/segment.js`), since Linux can't forward a 64 KiB packet
+  out of a 1500-byte link.
+- **Range config** (`src/config.js`, `src/range.js`): networks, boxes, IPs,
+  colours, memory, Nix packages and an init script per box, as one
+  commented YAML file that maps 1:1 onto the range spec. The YAML text
+  itself, comments included, is the fragment:
+  `#c=base64url(deflate-raw(YAML))`; "Copy range link" shares it. Older
+  `#r=` (JSON) links still open. New spec fields only need an entry in
+  `SCHEMA` in `config.js` (unknown keys warn but never block).
 - **Nix packages** (`src/nix-store.js`, `src/store-fs.js`). A box's
   `packages` (names, `name@version`, or store paths) are aarch64-linux
   store paths fetched straight from cache.nixos.org (it serves CORS) by the
@@ -88,8 +110,11 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   on a new pty, `×` closes it; closing the window closes its terminals and
   the sidebar reopens it. **Settings** edits the range on a draft: boxes
   (add/remove, name, colour, network, address, memory, Nix packages,
-  startup script), networks (add/remove, subnets) and storage (where the
-  store lives, asking to keep it, clearing it). Package-only changes apply
+  startup script), networks (add/remove, subnets), the **config file**
+  (the whole range as YAML in a CodeMirror editor, two-way synced with the
+  form tabs, comments kept, errors and typos marked inline by line; open
+  or download a `.yaml`) and storage (where the store lives, asking to
+  keep it, clearing it). Package-only changes apply
   to the running boxes; anything else restarts the range in the page (the
   Nix store stays). The link always holds the current range.
   Packages are picked with a search-as-you-type picker
@@ -105,7 +130,8 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
 
 - kwnet uses checksum offload and TSO, so frames on the switch carry
   partial checksums and up to 64 KiB TCP segments. Guests accept them; a
-  packet capture will need the tap to segment and fix checksums.
+  packet capture will need the tap to segment and fix checksums
+  (`src/segment.js` does the TCP part).
 - Each box's kernel runs in its own Web Worker (unkernel inline inside our
   worker, because unkernel's built-in worker mode only takes network specs
   that wrap its NAT). Frames, exec and pty traffic cross via postMessage
