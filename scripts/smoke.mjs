@@ -145,6 +145,53 @@ check(`new box3 at ${auto} reachable`, (await run("attacker", "ping -c 2 -W 2 bo
 check("target kept hello across restart", (await run("target", "hello")).out === "Hello, world!");
 await shot("4-three-boxes");
 
+// Config file: the YAML is in the link, edits in it and in the form stay in step, comments are kept
+check("link carries the YAML config", /^#c=/.test(await page.evaluate(() => location.hash)));
+const editorText = () => page.evaluate(() => window.webrange.settings.editor.text);
+await page.click("#settings");
+await page.click("dialog nav [data-section=config]");
+await page.waitForSelector("dialog .cm-content");
+let yaml = await editorText();
+check("config file shows the range, comments kept", yaml.includes("# quote colours") && yaml.includes("name: box3") && yaml.includes("- hello"));
+await page.click("dialog .cm-content");
+await page.keyboard.press("Control+Home");
+await page.keyboard.type("# smoke-note: kept in the link\n");
+await page.waitForTimeout(500);
+check("comment-only edit enables Apply", !(await page.locator("dialog footer .primary").isDisabled()));
+await page.click("dialog nav [data-section=boxes]");
+await page.click("dialog .list button:has-text('target')");
+await page.selectOption("dialog .form select >> nth=1", "512");
+await page.click("dialog nav [data-section=config]");
+yaml = await editorText();
+check("form edit lands in the YAML beside the comment", /name: target[\s\S]*memoryMiB: 512/.test(yaml) && yaml.includes("# smoke-note"));
+await page.click("dialog .cm-content");
+await page.keyboard.press("Control+End");
+await page.keyboard.type("\nnetworks: [");
+await page.waitForTimeout(800);
+check("broken YAML blocks Apply", await page.locator("dialog footer .primary").isDisabled(), (await page.textContent("dialog footer")).slice(0, 120));
+check("broken YAML is marked in the editor", (await page.locator("dialog .cm-lint-marker-error").count()) > 0);
+await page.click("dialog nav [data-section=boxes]");
+check("form waits for the YAML to be fixed", (await page.locator("dialog .blocked").count()) === 1);
+await page.click("dialog .blocked button");
+await page.click("dialog .cm-content");
+await page.keyboard.press("Control+End");
+for (let i = 0; i < 13; i++) await page.keyboard.press("Backspace"); // "\nnetworks: []" (CodeMirror closed the bracket)
+await page.waitForTimeout(800);
+const typo = await page.textContent("dialog footer");
+check("YAML fixed: Apply again", !(await page.locator("dialog footer .primary").isDisabled()), typo.slice(0, 120));
+await page.click("dialog .cm-content");
+await page.keyboard.press("Control+End");
+await page.keyboard.type("colr: x\n");
+await page.waitForTimeout(800);
+check("unknown key warns, doesn't block", /did you mean color|unknown setting/.test(await page.textContent("dialog footer")) || /warning/.test(await page.textContent("dialog footer")));
+for (let i = 0; i < 8; i++) await page.keyboard.press("Backspace");
+await page.waitForTimeout(500);
+await shot("5-config-file");
+await page.click("dialog footer .primary");
+await page.waitForTimeout(500);
+await ready();
+check("target restarted with 512 MiB", (await page.evaluate(() => window.webrange.spec.boxes.find((b) => b.name === "target").memoryMiB)) === 512);
+
 // Reload: the link rebuilds the same range; the store comes from OPFS
 if (!process.env.NO_OPFS) {
 	nars = 0;
@@ -152,7 +199,17 @@ if (!process.env.NO_OPFS) {
 	await ready();
 	check("reload rebuilds 3 boxes from the link", (await page.locator(".boxtab").count()) === 3);
 	check("reload: zero NAR downloads", nars === 0, `${nars}`);
+	check("reload keeps the config's comments", (await page.evaluate(() => window.webrange.config)).includes("# smoke-note: kept in the link"));
 }
+
+// Older JSON links (#r=) still open, as YAML
+const legacy = await page.evaluate(async () => {
+	const { encodeRange, DEFAULT_RANGE } = await import("/src/range.js");
+	const { decodeConfig, parseConfig } = await import("/src/config.js");
+	const text = await decodeConfig("#" + (await encodeRange(DEFAULT_RANGE)));
+	return parseConfig(text).spec?.boxes.map((b) => b.name).join(",");
+});
+check("older #r= links convert to YAML", legacy === "attacker,target", legacy);
 
 await browser.close();
 console.log(ok ? "\nPASS" : "\nFAIL");

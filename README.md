@@ -63,9 +63,13 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   address and serves DHCP from it, so the guests' normal boot configures
   `eth0`. The same lwIP stack can later route, NAT and open TCP connections
   into boxes from the page.
-- **Range spec** (`src/range.js`): networks, boxes, IPs, colours and an
-  init script per box. Stored in the fragment as
-  `#r=base64url(deflate-raw(JSON))`; "Copy range link" shares it.
+- **Range config** (`src/config.js`, `src/range.js`): networks, boxes, IPs,
+  colours, memory, Nix packages and an init script per box, as one
+  commented YAML file that maps 1:1 onto the range spec. The YAML text
+  itself, comments included, is the fragment:
+  `#c=base64url(deflate-raw(YAML))`; "Copy range link" shares it. Older
+  `#r=` (JSON) links still open. New spec fields only need an entry in
+  `SCHEMA` in `config.js` (unknown keys warn but never block).
 - **Nix packages** (`src/nix-store.js`, `src/store-fs.js`). A box's
   `packages` (names, `name@version`, or store paths) are aarch64-linux
   store paths fetched straight from cache.nixos.org (it serves CORS) by the
@@ -88,8 +92,11 @@ terminal windows. `NO_OPFS=1` runs it as a browser that denies OPFS.
   on a new pty, `×` closes it; closing the window closes its terminals and
   the sidebar reopens it. **Settings** edits the range on a draft: boxes
   (add/remove, name, colour, network, address, memory, Nix packages,
-  startup script), networks (add/remove, subnets) and storage (where the
-  store lives, asking to keep it, clearing it). Package-only changes apply
+  startup script), networks (add/remove, subnets), the **config file**
+  (the whole range as YAML in a CodeMirror editor, two-way synced with the
+  form tabs, comments kept, errors and typos marked inline by line; open
+  or download a `.yaml`) and storage (where the store lives, asking to
+  keep it, clearing it). Package-only changes apply
   to the running boxes; anything else restarts the range in the page (the
   Nix store stays). The link always holds the current range.
   Packages are picked with a search-as-you-type picker
