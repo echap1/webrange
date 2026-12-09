@@ -78,9 +78,15 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
-        p = self.path
+        p = self.path.split("?", 1)[0]
         if p in PAGES: return self.send(200, PAGES[p], "text/css" if p.endswith(".css") else "text/html")
         if p == "/pic.png": return self.send(200, base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="), "image/png")
+        if p == "/port": return self.send(200, str(self.client_address[1]))
+        if p in ("/secret", "/other/secret"):
+            users = {"/secret": "admin:pw", "/other/secret": "bob:x"}
+            got = self.headers.get("Authorization", "")
+            if got == "Basic " + base64.b64encode(users[p].encode()).decode(): return self.send(200, "welcome " + users[p].split(":")[0])
+            return self.send(401, "who are you", extra=[("WWW-Authenticate", 'Basic realm="Lab"')])
         if p == "/whoami": return self.send(200, "remote=" + self.client_address[0])
         if p == "/cookie": return self.send(200, "cookie=" + (self.headers.get("Cookie") or ""), extra=[("Set-Cookie", "visit=yes; Path=/")])
         if p == "/redir": return self.send(302, "", extra=[("Location", "/page2.html")])
@@ -250,6 +256,30 @@ check("style attribute and style sheet url() rewritten", /src\/browse\/view\//.t
 check("absolute style sheet loads", abs.color === "rgb(4, 5, 6)", abs.color);
 check("page text keeps its URLs", abs.text === "see http://web/ here", abs.text);
 check("script-set img.src and fetch('http://web/...') go through the view", inView(abs.setByScript), abs.setByScript);
+
+// Kept-alive connections: two requests in a row use one connection from the box.
+await go("web/page2.html");
+await settle(async () => (await text("#p2")) === "this is page two", "page2");
+const ports = await frame().evaluate(async () => [await (await fetch("/port")).text(), await (await fetch("/port")).text()]);
+check("requests reuse a kept-alive connection", ports[0] === ports[1], ports.join(" "));
+
+// HTTP Basic auth: the window asks, a wrong password asks again, user:pass@ in the address works.
+await go("web/secret");
+await page.waitForSelector(".win.browser form.auth", { timeout: 20_000 });
+await page.fill(".win.browser form.auth input[type=text]", "admin");
+await page.fill(".win.browser form.auth input[type=password]", "nope");
+await page.click(".win.browser form.auth button.primary");
+await page.waitForSelector(".win.browser form.auth .err", { timeout: 20_000 });
+check("a wrong password asks again", true);
+await page.fill(".win.browser form.auth input[type=text]", "admin");
+await page.fill(".win.browser form.auth input[type=password]", "pw");
+await page.click(".win.browser form.auth button.primary");
+check("Basic auth sign-in", await settle(async () => (await body()) === "welcome admin", "auth"), await body());
+await go("web/secret?again");
+check("credentials sent again without asking", await settle(async () => (await addr()) === "http://web/secret?again" && (await body()) === "welcome admin", "auth again") && !(await page.$(".win.browser form.auth")), await body());
+await go("bob:x@web/other/secret");
+check("user:password@host in the address", await settle(async () => (await body()) === "welcome bob", "userinfo"), await body());
+check("the address hides the password", !(await addr()).includes("x@"), await addr());
 
 // Script navigations stay in the view (the runtime), and the page can't reach the WebRange tab.
 const nav = async (btn, want, label) => {
