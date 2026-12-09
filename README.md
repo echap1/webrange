@@ -33,7 +33,8 @@ What a range can have:
   stored as SHA-256 hashes), hints, unlocks and a score.
 - **Importers** for other CTF and range formats: CTFd/ctfcli, kCTF, rCDS,
   OpenChallSpec, docker-compose, KYPO/CyberRangeCZ, Vagrant, containerlab,
-  plain Dockerfiles and CTFd exports.
+  plain Dockerfiles and CTFd exports, and a **challenge library** to pick
+  ready-made challenges from public GitHub repositories in one click.
 - Terminal windows per box (tabs, copy/paste, find, zoom), a status
   sidebar, and a Settings window with a form editor and a YAML editor.
 
@@ -525,6 +526,26 @@ unless the source has one, challenge downloads go in its home folder, and
 everything that couldn't carry over is listed above the editor and as
 comments at the top of the config. Check it, then Apply.
 
+**Browse challenges…** (beside Import, or from the CTF tab) does the same
+for ready-made challenges on GitHub, without downloading anything
+yourself. Pick a repository (Google CTF, Google's kCTF templates,
+redpwnCTF 2021, TJCTF 2024, the CyberRangeCZ KYPO library, CTF Archives)
+or paste any `owner/repo` or github.com folder link, and its challenge
+folders are listed (any folder with a `challenge.yml`, compose file,
+`topology.yml`, `Vagrantfile`, `*.clab.yml`, or else a `Dockerfile`), with
+a filter, or folder by folder for repositories too big to list at once.
+Click one and its folder is fetched and imported. The catalog is
+`src/import/library.js`.
+
+Listing a repository is one GitHub API call; files come from
+`raw.githubusercontent.com`, which isn't counted. Both send CORS headers,
+so the page asks GitHub directly, and each visitor has their own
+allowance (60 listings an hour; a GitHub token, kept in the browser and
+sent only to GitHub, raises it to 5,000). When GitHub can't be reached
+directly or the allowance is spent, requests go through the registry
+proxy, which relays `api.github.com`, `raw.githubusercontent.com` and
+`codeload.github.com` too.
+
 | Format | Files | What carries over |
 | --- | --- | --- |
 | CTFd / ctfcli | `challenge.yml` | Name, category, description, value, static and regex flags (case-insensitive), hints, requirements, files, `connection_info`; `image: .` builds from the Dockerfile beside it, a registry image runs as it is, a `docker-compose.yml` beside it is imported. |
@@ -677,6 +698,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
+| `node scripts/library.mjs` | Challenge library: a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
 | `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology and training, Vagrant, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
