@@ -117,6 +117,11 @@ export class BrowserWindow {
 			return this.fail(`"${text}" isn't an address.`);
 		}
 		if (target.protocol !== "http:" && target.protocol !== "https:") return this.fail(`${target.protocol} addresses can't be opened here: only http://.`);
+		// user:password@host: Basic credentials for that site, sent up front (and kept out of the address).
+		if (target.username || target.password) {
+			this.browse.setAuth(this.box.name, target, null, decodeURIComponent(target.username), decodeURIComponent(target.password));
+			target.username = target.password = "";
+		}
 		this.navigate(target.href, true);
 	}
 
@@ -181,6 +186,40 @@ export class BrowserWindow {
 			const t = this.targetOf(m.url);
 			if (t) this.navigate(t, true);
 		}
+	}
+
+	/**
+	 * A site asks for HTTP Basic credentials (client.js): a sign-in form over
+	 * the page, as a browser would show. Resolves { user, pass } or null.
+	 */
+	askAuth(url, realm, failed) {
+		this.authDone?.(null);
+		return new Promise((resolve) => {
+			const user = h("input", { type: "text", autocomplete: "off", spellcheck: false, "aria-label": "User name" });
+			const pass = h("input", { type: "password", autocomplete: "off", "aria-label": "Password" });
+			const finish = (v) => {
+				if (this.authDone !== finish) return;
+				this.authDone = null;
+				form.remove();
+				resolve(v);
+			};
+			this.authDone = finish;
+			const form = h("form", { className: "auth", onsubmit: (e) => { e.preventDefault(); finish({ user: user.value, pass: pass.value }); } },
+				h("h3", {}, "Sign in"),
+				h("p", {}, h("span", { className: "mono" }, url.origin), realm ? ` asks for a user name and password for "${realm}".` : " asks for a user name and password."),
+				failed ? h("p", { className: "err" }, "Those didn't work. Try again.") : null,
+				h("label", {}, "User name", user),
+				h("label", {}, "Password", pass),
+				h("p", { className: "muted" }, `Sent from ${this.box.name} as HTTP Basic authentication (not encrypted over http://).`),
+				h("div", { className: "btns" },
+					h("button", { type: "button", onclick: () => finish(null) }, "Cancel"),
+					h("button", { type: "submit", className: "primary" }, "Sign in")),
+			);
+			form.addEventListener("keydown", (e) => e.key === "Escape" && finish(null));
+			this.setStatus(null);
+			$(".bbody", this.el).append(form);
+			user.focus();
+		});
 	}
 
 	/** Whether `url` is on the origin this window shows (what a page may speak for). */
@@ -276,6 +315,7 @@ export class BrowserWindow {
 	close() {
 		if (this.closed) return;
 		this.closed = true;
+		this.authDone?.(null);
 		window.removeEventListener("message", this.onMessage);
 		this.browse.removeWindow(this.id);
 		this.frame.src = "about:blank";

@@ -12,10 +12,12 @@
 // another origin. Empty, or an origin that doesn't answer, means views on
 // this origin (not isolated; the start page says so).
 
-import { request } from "./http.js";
+import { HttpConnection, StaleConnection, request } from "./http.js";
 import { runWebSocket } from "./ws.js";
 
 const COOKIE_KEY = "webrange-cookies-v1";
+/** How long a kept-alive connection to a server may sit unused. */
+const IDLE_MS = 30_000;
 
 
 /** The site's base URL on the view origin, from the meta tag, or null for this origin. */
@@ -44,6 +46,10 @@ export class BrowseService {
 		this.jars = new Map();
 		/** window id -> BrowserWindow */
 		this.windows = new Map();
+		/** Idle kept-alive connections: "box|tls|host|port" -> [{ hc, timer }] */
+		this.idle = new Map();
+		/** box name -> Basic credentials [{ origin, path, realm, header }] (this tab's session only) */
+		this.auth = new Map();
 		this.nextWin = 1;
 		this.appId = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
 		this.readyP = null;
@@ -183,11 +189,11 @@ export class BrowseService {
 
 	/** One request from the worker: send it from the box, stream the answer back on `port`. */
 	async serve(m, port) {
-		let cancelled = false, conn = null;
+		let cancelled = false, res = null;
 		port.onmessage = ({ data }) => {
 			if (data.t === "cancel") {
 				cancelled = true;
-				conn?.close();
+				res?.body.cancel().catch(() => {});
 			}
 		};
 		try {
@@ -196,17 +202,29 @@ export class BrowseService {
 			const url = new URL(m.url);
 			const jar = this.jar(m.box);
 			const headers = m.headers.filter(([k]) => !/^(origin|referer|cookie)$/i.test(k));
-			const cookie = jar.header(url);
-			if (cookie) headers.push(["Cookie", cookie]);
 			if (m.referrer) headers.push(["Referer", m.referrer]);
 			if (m.referrer && !["GET", "HEAD"].includes(m.method)) headers.push(["Origin", new URL(m.referrer).origin]);
-			try {
-				conn = await box.openTcp(url.hostname.replace(/^\[|\]$/g, ""), Number(url.port || 80));
-			} catch (e) {
-				throw new Error(`${m.box} couldn't connect to ${url.host}: ${e.message}`);
+			const body = m.body ? new Uint8Array(m.body) : null;
+			const ownAuth = headers.some(([k]) => k.toLowerCase() === "authorization");
+			for (let tries = 0; ; tries++) {
+				const h = [...headers];
+				const cookie = jar.header(url);
+				if (cookie) h.push(["Cookie", cookie]);
+				const auth = !ownAuth && this.authFor(m.box, url);
+				if (auth) h.push(["Authorization", auth.header]);
+				res = await this.fetchFrom(box, url, { method: m.method, url, headers: h, body });
+				for (const [k, v] of res.headers) if (k.toLowerCase() === "set-cookie") jar.set(url, v);
+				// HTTP Basic auth for a page: the window asks for a user name and password, as a browser would.
+				const challenge = res.status === 401 && !ownAuth && m.navigate && tries < 3 &&
+					res.headers.find(([k, v]) => k.toLowerCase() === "www-authenticate" && /^\s*basic\b/i.test(v))?.[1];
+				const win = challenge && this.windows.get(m.win);
+				if (!win || cancelled) break;
+				const realm = /realm\s*=\s*"([^"]*)"/i.exec(challenge)?.[1] ?? /realm\s*=\s*([^\s,]+)/i.exec(challenge)?.[1] ?? "";
+				const creds = await win.askAuth(url, realm, !!auth);
+				if (!creds || cancelled) break;
+				res.body.cancel().catch(() => {});
+				this.setAuth(m.box, url, realm, creds.user, creds.pass);
 			}
-			const res = await request(conn, { method: m.method, url, headers, body: m.body ? new Uint8Array(m.body) : null });
-			for (const [k, v] of res.headers) if (k.toLowerCase() === "set-cookie") jar.set(url, v);
 			// A page's runtime starts with the cookies its document.cookie shows.
 			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers, cookies: m.navigate ? jar.scriptList(url) : undefined });
 			// A page without the runtime (not HTML) can't say where its window is: say it here.
@@ -223,9 +241,79 @@ export class BrowseService {
 			if (cancelled) reader.cancel().catch(() => {});
 			port.postMessage({ t: "end" });
 		} catch (e) {
-			conn?.close();
+			res?.body.cancel().catch(() => {});
 			if (!cancelled) port.postMessage({ t: "error", message: e?.message ?? String(e) });
 		}
+	}
+
+	/**
+	 * One request from the box, on a kept-alive connection to the server
+	 * where one is free (else a new one): browsers reuse connections, and a
+	 * new TCP connection from a box costs a round trip through its kernel.
+	 * A reused connection the server has closed meanwhile is retried on a new one.
+	 */
+	async fetchFrom(box, url, req) {
+		const host = url.hostname.replace(/^\[|\]$/g, "");
+		const tls = url.protocol === "https:";
+		const port = Number(url.port || (tls ? 443 : 80));
+		const key = `${box.name}|${tls ? "s" : ""}|${host}|${port}`;
+		for (let fresh = false; ; fresh = true) {
+			let hc = fresh ? null : this.takeIdle(key, box);
+			if (!hc) {
+				try {
+					hc = new HttpConnection(await box.openTcp(host, port, { tls, servername: host }));
+				} catch (e) {
+					throw new Error(`${box.name} couldn't connect to ${url.host}: ${e.message}`);
+				}
+				hc.box = box;
+			}
+			try {
+				return await request(hc, req, (reusable) => reusable && this.putIdle(key, hc));
+			} catch (e) {
+				if (!(e instanceof StaleConnection) || fresh) throw e;
+			}
+		}
+	}
+
+	takeIdle(key, box) {
+		const list = this.idle.get(key);
+		while (list?.length) {
+			const { hc, timer } = list.pop();
+			clearTimeout(timer);
+			if (!hc.closed && hc.box === box) return hc;
+			hc.close();
+		}
+		return null;
+	}
+
+	putIdle(key, hc) {
+		let list = this.idle.get(key);
+		if (!list) this.idle.set(key, (list = []));
+		if (list.length >= 6) return hc.close();
+		// Idle connections close after a while, as a browser's do.
+		const entry = { hc, timer: setTimeout(() => {
+			const i = list.indexOf(entry);
+			if (i >= 0) list.splice(i, 1);
+			hc.close();
+		}, IDLE_MS) };
+		list.push(entry);
+	}
+
+	/** Saved Basic credentials for a request to `url` from `boxName` (sent up front in the same directory, as browsers do). */
+	authFor(boxName, url) {
+		const list = this.auth.get(boxName) ?? [];
+		return list.filter((a) => a.origin === url.origin && url.pathname.startsWith(a.path)).sort((a, b) => b.path.length - a.path.length)[0] ?? null;
+	}
+
+	setAuth(boxName, url, realm, user, pass) {
+		let list = this.auth.get(boxName);
+		if (!list) this.auth.set(boxName, (list = []));
+		const path = url.pathname.slice(0, url.pathname.lastIndexOf("/") + 1) || "/";
+		const bytes = new TextEncoder().encode(`${user}:${pass}`);
+		const header = `Basic ${btoa(String.fromCharCode(...bytes))}`;
+		const i = list.findIndex((a) => a.origin === url.origin && ((realm != null && a.realm === realm) || a.path === path));
+		if (i >= 0) list.splice(i, 1);
+		list.push({ origin: url.origin, path, realm, header });
 	}
 }
 
