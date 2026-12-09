@@ -17,6 +17,7 @@ import { TermWindow } from "./ui/term-window.js";
 import { BrowserWindow } from "./ui/browser-window.js";
 import { BrowseService } from "./browse/client.js";
 import { Settings } from "./ui/settings.js";
+import { CtfWindow } from "./ui/ctf-window.js";
 import { showMenu } from "./ui/menu.js";
 import { HostNet, usesHelper } from "./hostnet.js";
 
@@ -70,6 +71,7 @@ class App {
 		this.sidebar = new Sidebar($("#sidebar"), this);
 		this.settings = new Settings(this);
 		$("#settings").onclick = () => this.openSettings();
+		$("#ctf").onclick = () => this.ctfWin?.toggle();
 		$("#share").onclick = async () => {
 			await this.save();
 			await navigator.clipboard.writeText(location.href).then(
@@ -127,12 +129,27 @@ class App {
 		for (const b of boxes) b.listeners.add(() => this.renderTitle());
 		status(boxes.length ? `Booting ${boxes.length} box${boxes.length > 1 ? "es" : ""}…` : "No boxes: add some in Settings.");
 		for (const b of boxes) b.start().catch(() => {});
+		// CTF mode: the Challenges window, open from the start on the right; the terminals tile beside it.
+		this.ctfWin?.destroy();
+		this.ctfWin = spec.ctf ? new CtfWindow(this) : null;
+		this.ctfWin?.listeners.add(() => this.renderCtf());
+		this.ctfWin?.show();
+		this.renderCtf();
 		boxes.forEach((b, i) => this.newWindow(b, { geo: this.tileGeo(i) }));
 		await Promise.allSettled(boxes.map((b) => b.ready));
 		if (gen !== this.generation) return;
 		const failed = boxes.filter((b) => b.state === "failed");
 		status(failed.length ? `${failed.map((b) => b.name).join(", ")} failed to start; see the sidebar.` : "", failed.length ? "error" : "");
 		this.ready = true;
+	}
+
+	/** The top bar's Challenges button: shown for a CTF range, with the score. */
+	renderCtf() {
+		const btn = $("#ctf");
+		btn.hidden = !this.ctfWin;
+		if (!this.ctfWin) return;
+		btn.textContent = `Challenges · ${this.ctfWin.summary()}`;
+		btn.classList.toggle("on", this.ctfWin.shown);
 	}
 
 	/** Stop everything and boot `spec` instead (in this page; the Nix store stays). */
@@ -181,7 +198,10 @@ class App {
 
 	/** Where the i-th of the range's first windows goes: two columns, later rows cascade. */
 	tileGeo(i) {
-		const W = this.desktop.clientWidth || 1200, H = this.desktop.clientHeight || 700;
+		let W = this.desktop.clientWidth || 1200;
+		const H = this.desktop.clientHeight || 700;
+		// Leave the Challenges window its column, if there's room.
+		if (this.ctfWin?.shown && W - this.ctfWin.el.offsetWidth - 16 >= 2 * 380 + 48) W -= this.ctfWin.el.offsetWidth + 16;
 		const w = Math.max(380, Math.min(720, Math.floor((W - 48) / 2)));
 		const hgt = Math.max(260, Math.min(460, Math.floor((H - 48) / 2)));
 		const col = i % 2, row = Math.floor(i / 2), extra = row > 1 ? (row - 1) * 30 : 0;
@@ -290,6 +310,7 @@ class App {
 			{ label: "Tile Windows", disabled: !this.windows.size, action: () => this.tileWindows() },
 			{ label: "Close All Windows", disabled: !this.windows.size, action: () => [...this.windows].forEach((w) => w.close()) },
 			"-",
+			this.ctfWin && { label: "Challenges", action: () => this.ctfWin.show() },
 			{ label: "Copy Range Link", action: () => $("#share").click() },
 			{ label: "Settings…", action: () => this.openSettings() },
 		];

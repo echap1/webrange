@@ -86,6 +86,22 @@ export const SCHEMA = {
 			box: { ...str, doc: "The box connections come out of." },
 			to: { type: "string", doc: "Where they go from that box: a port on the box itself (22), or host:port it can reach (10.10.0.30:80, db:5432)." },
 		} }, doc: "Port forwards from your computer into the range, through the local helper: ssh -p 2222 localhost reaches a box's port 22. Only programs on your computer can use them." },
+		ctf: { type: "map", map: {
+			title: { ...str, doc: "The CTF's name, shown on the Challenges window." },
+			description: { ...str, doc: "What the players are told before they start (use | for several lines)." },
+			challenges: { type: "list", of: { type: "map", required: ["name"], map: {
+				name: { ...str, doc: "The challenge's name (unique). requires: refers to it." },
+				category: { ...str, doc: "A group for it, e.g. web, pwn, recon." },
+				points: { ...int(0, 100000), doc: "What solving it scores (default 0)." },
+				description: { ...str, doc: "The task, shown to players." },
+				box: { ...str, doc: "The box it runs on: the Challenges window shows its address and opens a terminal or web browser there." },
+				connection: { ...str, doc: "How to reach it, e.g. nc target 1337 or http://target/." },
+				flags: { type: "list", of: str, doc: "Accepted answers: sha256:<hex> (the SHA-256 of the flag, so the link doesn't show it; Settings > CTF hashes a flag for you), regex:<pattern>, or the flag itself in plain text. Checked in the page: anyone who reads the boxes can still find them." },
+				caseInsensitive: { type: "boolean", doc: "Accept any letter case (a sha256: flag is then the hash of the lowercase flag)." },
+				hints: { type: "list", of: str, doc: "Hints the player can show one at a time." },
+				requires: { type: "list", of: str, doc: "Challenges to solve before this one opens (by name)." },
+			} }, doc: "The challenges, each with its flags." },
+		}, doc: "Makes the range a CTF: a Challenges window lists the challenges and checks the flags players submit. Progress is kept in this browser." },
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Base system (default alpine, the only one). Image boxes run their image on top of it." },
@@ -270,6 +286,7 @@ function toSpec(js) {
 			else if (sub.type === "args") v = Array.isArray(v) ? v.map(String) : String(v);
 			else if (sub.type === "lan") v = Array.isArray(v) ? v.map(String) : v;
 			else if (sub.type === "list") v = v.map((x) => (sub.of.type === "map" ? pick(x, sub.of) : String(x)));
+			else if (sub.type === "map") v = pick(v, sub);
 			out[k] = v;
 		}
 		return out;
@@ -309,6 +326,18 @@ function locate(doc, spec, message) {
 			const k = /unknown box/.test(message) ? "box" : /^forward \S+: to /.test(message) ? "to" : "port";
 			return span(f.get(k, true) ?? f);
 		}
+	}
+	if ((m = /^(?:two challenges are named|challenge) ("(?:[^"\\]|\\.)*")/.exec(message))) {
+		const ctf = doc.get("ctf", true);
+		const list = isMap(ctf) && isSeq(ctf.get("challenges", true)) ? ctf.get("challenges", true).items : [];
+		const name = JSON.parse(m[1]);
+		const items = list.filter((x) => isMap(x) && String(x.get("name") ?? "") === name);
+		const c = /^two/.test(message) ? items.at(-1) : items[0];
+		if (c) {
+			const k = /requires/.test(message) ? "requires" : /flag/.test(message) ? "flags" : /box/.test(message) ? "box" : /points/.test(message) ? "points" : "name";
+			return span(c.get(k, true) ?? c.get("name", true) ?? c);
+		}
+		return span(ctf);
 	}
 	if ((m = /^(box|network) name "(.*?)"/.exec(message))) return span(named(m[1] === "box" ? "boxes" : "networks", JSON.parse(`"${m[2]}"`)));
 	for (const b of seqItems("boxes")) {

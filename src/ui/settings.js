@@ -29,6 +29,8 @@ import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../conf
 import { ConfigEditor } from "./config-editor.js";
 import { DEFAULT_HELPER } from "../hostnet.js";
 import { ARCHES, normalizeArch } from "../arch.js";
+import { HASH_RE, hashFlag } from "../ctf.js";
+import { importFiles, readPicked } from "../import/index.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
 const DEFAULT_MEMORY = 256;
@@ -81,6 +83,7 @@ export class Settings {
 		if (this.draft && this.dialog.open && this.dialog.isConnected) {
 			const i = this.draft.boxes.findIndex((b) => b.name === boxName);
 			if (i >= 0) this.boxIdx = i;
+			if (this.section === "config") this.editor?.flush();
 			if (this.parsed.spec || section === "config") this.section = section;
 			this.render();
 			this.focus();
@@ -160,7 +163,8 @@ export class Settings {
 
 	/** The Config tab's text changed: re-check it and, if usable, make it the draft. */
 	onYamlInput(text) {
-		if (!this.draft || text === this.yaml) return;
+		// Only while the editor is showing: its linter can flush stale text after the form took over.
+		if (!this.draft || text === this.yaml || this.section !== "config") return;
 		this.yaml = text;
 		this.parsed = parseConfig(text);
 		if (this.parsed.spec) {
@@ -173,7 +177,7 @@ export class Settings {
 	render() {
 		this.syncYaml();
 		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
-			: this.section === "config" ? this.configView() : this.storageView();
+			: this.section === "ctf" ? this.ctfView() : this.section === "config" ? this.configView() : this.storageView();
 		this.navEl = h("nav", {});
 		this.footEl = h("footer", {});
 		fill(this.dialog,
@@ -187,11 +191,16 @@ export class Settings {
 
 	/** Nav counts and footer (problems, Apply): redrawn on every YAML keystroke without touching the editor. */
 	renderChrome() {
-		const nav = (id, label) => h("button", { className: this.section === id ? "on" : "", dataset: { section: id }, onclick: () => { this.section = id; this.render(); } }, label);
+		const nav = (id, label) => h("button", { className: this.section === id ? "on" : "", dataset: { section: id }, onclick: () => {
+			if (this.section === "config") this.editor?.flush();
+			this.section = id;
+			this.render();
+		} }, label);
 		const broken = !this.parsed.spec;
 		fill(this.navEl,
 			nav("boxes", `Boxes (${this.draft.boxes.length})`),
 			nav("networks", `Networks (${this.draft.networks.length})`),
+			nav("ctf", this.draft.ctf ? `CTF (${this.draft.ctf.challenges?.length ?? 0})` : "CTF"),
 			nav("config", h("span", {}, "Config file", broken && h("span", { className: "badge bad", title: "Has errors" }, "!"))),
 			nav("storage", "Storage"),
 		);
@@ -252,16 +261,49 @@ export class Settings {
 			const f = e.target.files[0];
 			if (f) this.editor.setText(await f.text(), true);
 		} });
-		return h("div", { className: "configview" },
+		const pickFiles = h("input", { type: "file", multiple: true, hidden: true, onchange: (e) => this.importPicked(e.target.files) });
+		const pickDir = h("input", { type: "file", webkitdirectory: true, hidden: true, onchange: (e) => this.importPicked(e.target.files) });
+		return h("div", { className: "configview", ondragover: (e) => e.preventDefault(), ondrop: (e) => {
+			if (!e.dataTransfer?.files?.length) return;
+			e.preventDefault();
+			this.importPicked(e.dataTransfer.files);
+		} },
 			h("div", { className: "toolbar" },
 				h("span", { className: "hint" }, "The whole range as YAML. Comments are kept and travel in the link."),
 				h("span", { className: "spacer" }),
 				h("button", { title: "Load a .yaml file into the editor", onclick: () => file.click() }, "Open file…"),
+				h("button", { title: "Import a CTF challenge or range from another format: challenge.yml (CTFd, rCDS, OpenChallSpec), kCTF, docker-compose, KYPO topology.yml and training.json, Vagrantfile, containerlab, a Dockerfile or a CTFd export; files or a .zip / .tar.gz", onclick: () => pickFiles.click() }, "Import…"),
+				h("button", { title: "Import a challenge folder (or a folder of challenges)", onclick: () => pickDir.click() }, "Import folder…"),
+				pickFiles, pickDir,
 				h("button", { title: "Save the config as range.yaml", onclick: () => download("range.yaml", this.yaml) }, "Download"),
 				h("button", { className: this.showRef ? "on" : "", onclick: () => { this.showRef = !this.showRef; this.render(); } }, "Reference"),
 				file),
+			this.imported && h("div", { className: `imported${this.imported.error ? " bad" : ""}` },
+				h("div", { className: "inline" },
+					h("strong", {}, this.imported.error ? `Couldn't import: ${this.imported.error}` : `Imported from ${this.imported.formats.join(", ")}. Check it, then Apply.`),
+					h("span", { className: "spacer" }),
+					h("button", { className: "x", title: "Dismiss", onclick: () => { this.imported = null; this.render(); } }, "×")),
+				this.imported.notes?.length > 0 && h("ul", {}, this.imported.notes.map((n) => h("li", {}, n)))),
 			h("div", { className: "editorrow" }, this.editor.dom, this.showRef && reference()),
 		);
+	}
+
+	/** Import files picked or dropped (import/index.js) into the config editor; the notes show above it. */
+	async importPicked(list) {
+		if (!list?.length) return;
+		try {
+			const files = await readPicked([...list]);
+			const r = await importFiles(files);
+			this.imported = { formats: r.formats, notes: r.notes };
+			this.section = "config";
+			this.render();
+			this.editor.setText(r.yaml, true);
+		} catch (e) {
+			console.error("import:", e);
+			this.imported = { error: e.message };
+			this.section = "config";
+			this.render();
+		}
 	}
 
 	// --- Boxes --------------------------------------------------------------
@@ -552,6 +594,130 @@ export class Settings {
 		return el;
 	}
 
+	// --- CTF ----------------------------------------------------------------
+
+	/** CTF mode (ctf.js): the ctf: section's title, description and challenges, every key of each. */
+	ctfView() {
+		if (!this.parsed.spec) return this.blocked();
+		const d = this.draft;
+		const rerender = () => this.render();
+		const toggle = h("label", { className: "check" },
+			h("input", { type: "checkbox", checked: !!d.ctf, onchange: (e) => {
+				if (e.target.checked) d.ctf = { challenges: [] };
+				else if (!d.ctf?.challenges?.length || confirm("Remove the CTF section and its challenges?")) delete d.ctf;
+				else e.target.checked = true;
+				rerender();
+			} }), " This range is a CTF");
+		const intro = h("p", { className: "hint" }, "A CTF range has a Challenges window where players read each challenge and submit its flag. Flags are checked in the page, kept as SHA-256 hashes so the link doesn't show them, and progress is kept in the player's browser. Import a CTFd, kCTF, rCDS, docker-compose, KYPO, Vagrant or containerlab challenge from Config file > Import.");
+		if (!d.ctf) return h("div", {}, intro, toggle);
+		const ctf = d.ctf;
+		const cs = (ctf.challenges ??= []);
+		const opt = (o, k, v) => {
+			if (v === "" || v == null || (Array.isArray(v) && !v.length)) delete o[k];
+			else o[k] = v;
+		};
+		this.chalIdx = Math.max(0, Math.min(this.chalIdx ?? 0, cs.length - 1));
+		const field = (label, input, hint) => h(/^(INPUT|SELECT|TEXTAREA)$/.test(input.tagName) ? "label" : "div", { className: "field" },
+			h("span", {}, label), input, hint && h("small", {}, hint));
+		const c = cs[this.chalIdx];
+		const form = c && h("div", { className: "form ctfform", style: { "--vm": "#e8590c" } },
+			h("div", { className: "row" },
+				field("Name", h("input", { value: c.name ?? "", oninput: (e) => {
+					const old = c.name;
+					c.name = e.target.value;
+					for (const x of cs) if (x.requires) x.requires = x.requires.map((r) => (r === old ? c.name : r));
+				}, onchange: rerender })),
+				field("Category", h("input", { value: c.category ?? "", placeholder: "web, pwn, recon…", list: "webrange-ctf-cats", onchange: (e) => { opt(c, "category", e.target.value.trim()); rerender(); } })),
+				field("Points", h("input", { type: "number", min: 0, step: 1, value: c.points ?? "", className: "mono", onchange: (e) => {
+					const n = e.target.valueAsNumber;
+					opt(c, "points", Number.isFinite(n) ? Math.max(0, Math.round(n)) : undefined);
+					rerender();
+				} })),
+			),
+			h("datalist", { id: "webrange-ctf-cats" }, [...new Set(cs.map((x) => x.category).filter(Boolean))].map((x) => h("option", { value: x }))),
+			field("Description", h("textarea", { rows: 4, value: c.description ?? "", oninput: (e) => opt(c, "description", e.target.value), onchange: rerender }), "The task, as players see it."),
+			h("div", { className: "row" },
+				field("Box", h("select", { onchange: (e) => { opt(c, "box", e.target.value); rerender(); } },
+					h("option", { value: "", selected: !c.box }, "None"),
+					[...new Set([...d.boxes.map((b) => b.name), c.box].filter(Boolean))].map((n) => h("option", { value: n, selected: c.box === n }, n))),
+					"Where it runs: players get its address and a terminal or web browser there."),
+				field("Connection", h("input", { value: c.connection ?? "", className: "mono", spellcheck: false, placeholder: "nc target 1337, http://target/", onchange: (e) => { opt(c, "connection", e.target.value.trim()); rerender(); } })),
+			),
+			this.flagsField(c, field),
+			field("Hints", h("div", { className: "hintlist" },
+				(c.hints ?? []).map((t, i) => h("div", { className: "inline" },
+					h("textarea", { rows: 1, value: t, "aria-label": `Hint ${i + 1}`, oninput: (e) => { c.hints[i] = e.target.value; }, onchange: rerender }),
+					h("button", { className: "x", title: "Remove hint", onclick: () => { c.hints.splice(i, 1); opt(c, "hints", c.hints); rerender(); } }, "×"))),
+				h("div", {}, h("button", { onclick: () => { c.hints = [...(c.hints ?? []), "Hint"]; rerender(); } }, "+ Add hint"))),
+				"Players show them one at a time."),
+			field("Requires", h("div", { className: "reqs" },
+				cs.filter((x) => x !== c).map((x) => h("label", { className: "check" },
+					h("input", { type: "checkbox", checked: (c.requires ?? []).includes(x.name), onchange: (e) => {
+						const set = new Set(c.requires ?? []);
+						if (e.target.checked) set.add(x.name);
+						else set.delete(x.name);
+						opt(c, "requires", cs.filter((y) => set.has(y.name)).map((y) => y.name));
+						rerender();
+					} }), " ", x.name)),
+				cs.length < 2 && h("span", { className: "muted" }, "No other challenges.")),
+				"It stays locked until these are solved."),
+			h("div", { className: "danger" },
+				h("button", { onclick: () => { cs.splice(this.chalIdx, 1); rerender(); } }, `Remove ${c.name || "challenge"}`)),
+		);
+		const list = h("ul", { className: "list" },
+			cs.map((x, i) => h("li", {},
+				h("button", { className: i === this.chalIdx ? "on" : "", style: { "--vm": "#e8590c" }, onclick: () => { this.chalIdx = i; rerender(); } },
+					h("span", { className: "swatch" }), h("span", {}, x.name || "(unnamed)"), h("small", {}, String(x.points ?? 0))))),
+			h("li", {}, h("button", { className: "add", onclick: () => {
+				let n = cs.length + 1;
+				while (cs.some((x) => x.name === `Challenge ${n}`)) n++;
+				cs.push({ name: `Challenge ${n}`, points: 100, flags: [] });
+				this.chalIdx = cs.length - 1;
+				rerender();
+			} }, "+ Add challenge")));
+		return h("div", { className: "ctfview" },
+			intro, toggle,
+			h("div", { className: "row" },
+				h("label", { className: "field" }, h("span", {}, "Title"), h("input", { value: ctf.title ?? "", placeholder: "Challenges", onchange: (e) => { opt(ctf, "title", e.target.value.trim()); rerender(); } }))),
+			h("label", { className: "field" }, h("span", {}, "Description"),
+				h("textarea", { rows: 3, value: ctf.description ?? "", placeholder: "What players are told before they start", oninput: (e) => opt(ctf, "description", e.target.value), onchange: rerender })),
+			h("h3", {}, "Challenges"),
+			h("div", { className: "split" }, list, form ?? h("p", { className: "empty" }, "No challenges yet.")));
+	}
+
+	/** A challenge's flags: each kept hashed (sha256:), as a regex: or in plain text; new ones are hashed unless asked not to. */
+	flagsField(c, field) {
+		const rerender = () => this.render();
+		const flags = c.flags ?? [];
+		const kind = (f) => (HASH_RE.test(f) ? "hashed" : String(f).startsWith("regex:") ? "regex" : "plain");
+		const input = h("input", { className: "mono", spellcheck: false, placeholder: "flag{…} or regex:<pattern>", "aria-label": "New flag",
+			onkeydown: (e) => { if (e.key === "Enter") add(); } });
+		const plain = h("input", { type: "checkbox" });
+		const add = () => {
+			const v = input.value.trim();
+			if (!v) return;
+			const f = v.startsWith("regex:") || v.startsWith("sha256:") || plain.checked ? v : hashFlag(v, !!c.caseInsensitive);
+			c.flags = [...new Set([...flags, f])];
+			rerender();
+		};
+		return field("Flags", h("div", { className: "flags" },
+			flags.map((f, i) => h("div", { className: "flagrow" },
+				h("code", { title: f }, f),
+				h("small", {}, kind(f)),
+				kind(f) === "plain" && h("button", { title: "Keep it as a hash, so the link doesn't show it", onclick: () => { c.flags[i] = hashFlag(f, !!c.caseInsensitive); rerender(); } }, "Hash"),
+				h("button", { className: "x", title: "Remove flag", onclick: () => { c.flags = flags.filter((_, j) => j !== i); rerender(); } }, "×"))),
+			!flags.length && h("span", { className: "bad" }, "No flags yet: players can't solve it."),
+			h("div", { className: "inline" }, input, h("button", { onclick: add }, "Add flag")),
+			h("label", { className: "check" }, plain, " Keep the new flag in plain text"),
+			h("label", { className: "check" },
+				h("input", { type: "checkbox", checked: !!c.caseInsensitive, onchange: (e) => {
+					if (e.target.checked) c.caseInsensitive = true;
+					else delete c.caseInsensitive;
+					rerender();
+				} }), " Any letter case (hash flags added after this)")),
+			"Flags are hashed with SHA-256 as you add them; a regex: flag must match the whole answer.");
+	}
+
 	// --- Networks -----------------------------------------------------------
 
 	networksView() {
@@ -729,13 +895,14 @@ function reference() {
 	const walk = (schema, depth) => {
 		for (const [k, sub] of Object.entries(schema.map)) {
 			const list = sub.type === "list";
-			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.enum ? [...new Set(sub.enum.map((a) => normalizeArch(a) ?? a))].join(" | ")
+			const type = list ? (sub.of.type === "map" ? "list" : `list of ${sub.of.type}s`) : sub.type === "map" && sub.map ? "section" : sub.enum ? [...new Set(sub.enum.map((a) => normalizeArch(a) ?? a))].join(" | ")
 				: sub.type === "args" ? "list or string" : sub.type === "lan" ? "true | false | list of CIDRs" : sub.type === "map" && sub.any ? "NAME: value lines" : sub.type === "integer" ? (sub.min === sub.max ? String(sub.min) : `${sub.min}–${sub.max}`) : sub.type;
 			rows.push(h("div", { className: "ref", style: { paddingLeft: `${depth * 12}px` } },
 				h("code", {}, `${k}:`), " ", h("small", {}, type),
 				(schema.required ?? []).includes(k) && h("small", { className: "req" }, " required"),
 				sub.doc && h("div", { className: "doc" }, sub.doc)));
 			if (list && sub.of.type === "map") walk(sub.of, depth + 1);
+			else if (sub.type === "map" && sub.map) walk(sub, depth + 1);
 		}
 	};
 	walk(SCHEMA, 0);
