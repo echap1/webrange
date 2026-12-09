@@ -133,6 +133,8 @@ async function proxy(e, view) {
 	bridge.postMessage({
 		t: "webrange-browse", win, box, url: target.href, method: request.method,
 		headers: [...request.headers], body, referrer, navigate: request.mode === "navigate",
+		// (A download, <a download> or the like, is a navigation to nowhere: no destination.)
+		download: request.mode === "navigate" && request.destination === "",
 	}, [ch.port2, ...(body ? [body] : [])]);
 	const a = await answer;
 	if (a.error) return errorPage(view, a.error, `The request went out from ${box}.`, 502, appOrigin);
@@ -168,7 +170,8 @@ async function proxy(e, view) {
 	let out = nullBody ? null : a.stream;
 	const type = headers.get("content-type") ?? "";
 	const html = /^\s*(text\/html|application\/xhtml\+xml)/i.test(type);
-	const rt = html && out && request.mode === "navigate" ? await getRuntime() : null;
+	const attachment = /^\s*attachment/i.test(headers.get("content-disposition") ?? "") || (request.mode === "navigate" && request.destination === "");
+	const rt = html && out && request.mode === "navigate" && !attachment ? await getRuntime() : null;
 	// Absolute URLs in pages and style sheets become view URLs (rewrite.js: mixed content on HTTPS sites).
 	const toView = (abs) => {
 		try {
@@ -181,7 +184,7 @@ async function proxy(e, view) {
 	if (rt) {
 		out = out.pipeThrough(htmlRewriter(toView)).pipeThrough(injector(scriptTag(rt, view, appOrigin, a.head.cookies)));
 		headers.delete("content-length");
-	} else if (out && /^\s*text\/css/i.test(type)) {
+	} else if (out && !attachment && /^\s*text\/css/i.test(type)) {
 		out = out.pipeThrough(cssRewriter(toView));
 		headers.delete("content-length");
 	}

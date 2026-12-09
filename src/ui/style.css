@@ -327,7 +327,18 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .win.browser .urlbar .lock { flex: none; font-size: 13px; padding: 0 2px; cursor: default; }
 .win.browser .urlbar .lock.warn { color: #f0a030; }
 .win.browser .urlbar .addr { flex: 1; min-width: 0; height: 24px; padding: 0 8px; border-radius: 12px; font: 12.5px ui-monospace, monospace; }
-.win.browser .bbody { position: relative; flex: 1; min-height: 0; background: #fff; }
+.win.browser .urlbar .addr::-webkit-calendar-picker-indicator { display: none !important; }
+.win.browser .urlbar .zoom { flex: none; font-size: 11px; padding: 1px 7px; border-radius: 10px; }
+.win.browser .urlbar .more { font-size: 17px; }
+.win.browser .tabbar { height: 28px; }
+.win.browser .tab .tlabel { font-size: 12px; }
+.win.browser .findbar { border-top: none; border-bottom: 1px solid #1b1e20; }
+.win.browser .findbar .count { font-size: 11.5px; color: var(--dim); min-width: 70px; text-align: right; }
+.win.browser .findbar .count.none { color: var(--bad); }
+.win.browser .bbody { position: relative; flex: 1; min-height: 0; background: #fff; overflow: hidden; }
+.win.browser .bpane { position: absolute; inset: 0; }
+.win.browser .bpane[hidden] { display: none; }
+.win.browser iframe[hidden], .win.browser .start[hidden] { display: none; }
 /* color-scheme: normal, as a top-level tab has: the WebRange page is dark, and a frame inherits
    that, so a page that supports both schemes (nginx's) would draw light text on a transparent
    canvas over our white. With the frame light, such a page gets its own opaque dark canvas. */
@@ -340,6 +351,30 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .win.browser .start .hosts button { display: inline-flex; align-items: center; gap: 6px; color: #eff0f1; padding: 4px 8px; border-radius: 4px; }
 .win.browser .start .hosts button:hover { background: #fff1; }
 .win.browser .start .hosts .swatch { width: 8px; height: 16px; border-radius: 2px; background: var(--vm); }
+.win.browser .start h3 { margin: 16px 0 4px; font-size: 13px; color: var(--dim); font-weight: 600; }
+.win.browser .start .note { color: var(--ok, #2ecc71); margin: 0 0 12px; }
+.win.browser .start .phead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.win.browser .start .phead h2 { margin: 0; flex: 1; }
+.win.browser .start .phead input { width: 220px; }
+.win.browser .start .visits { list-style: none; padding: 0; margin: 4px 0; display: flex; flex-direction: column; gap: 1px; }
+.win.browser .start .visits li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.win.browser .start .visits .when { flex: none; width: 92px; color: var(--dim); font-size: 11.5px; }
+.win.browser .start .visits .link { flex: 1; min-width: 0; text-align: left; color: #eff0f1; padding: 3px 6px; border-radius: 4px;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: none; border: none; }
+.win.browser .start .visits .link:hover { background: #fff1; }
+.win.browser .start .visits .mono, .win.browser .start .downloads .mono { color: var(--dim); font-size: 11.5px; }
+.win.browser .start .downloads li { flex-wrap: wrap; padding: 4px 0; border-bottom: 1px solid #fff1; }
+.win.browser .start .downloads .mono { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.win.browser .start .visits .x { background: none; border: none; color: var(--dim); opacity: .6; }
+.win.browser .start .visits .x:hover { opacity: 1; color: #fff; }
+.win.browser .start:has(> .source) { padding: 0; background: #fff; }
+.win.browser .source { padding: 8px 0; color: #1d2023; }
+.win.browser .source > p { margin: 0 12px 6px; color: #6c757d; font-size: 11.5px; }
+.win.browser pre.src { margin: 0; font: 12px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; counter-reset: ln; }
+.win.browser pre.src > span { display: block; padding-left: 56px; text-indent: -56px; }
+.win.browser pre.src > span::before { counter-increment: ln; content: counter(ln); display: inline-block; width: 44px; margin-right: 12px; text-align: right; color: #adb5bd; text-indent: 0; user-select: none; }
+::highlight(webrange-find) { background: #ffe066; color: #000; }
+::highlight(webrange-find-current) { background: #ff922b; color: #000; }
 .win.browser .bstatus { position: absolute; left: 0; bottom: 0; max-width: 80%; padding: 3px 10px; font-size: 11.5px; color: #eff0f1;
 	background: #1d2023e6; border-top-right-radius: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
 
@@ -410,3 +445,4 @@ table.fwds input[type=number] { width: 90px; }
 .win.browser .auth .err { color: var(--bad); }
 .win.browser .auth label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dim); }
 .win.browser .auth .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.win.browser .start:focus { outline: none; }
