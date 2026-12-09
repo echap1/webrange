@@ -158,7 +158,7 @@
       # store path in the pinned nixpkgs, for aarch64-linux (arm64 boxes) and
       # x86_64-linux (amd64 boxes). Other names resolve through the
       # nixpkgs-multiverse index.
-      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" "vulkan-tools" "wayland" ];
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" "vulkan-tools" "wayland" "ansible" ];
       # amd64 (QEMU) boxes get the same names built for x86_64-linux, under bySystem.
       pinsOf = sys: let a = nixpkgs.legacyPackages.${sys}; in
         nixpkgs.lib.genAttrs pinnedPackages (n:

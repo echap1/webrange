@@ -30,6 +30,8 @@ import { ConfigEditor } from "./config-editor.js";
 import { DEFAULT_HELPER } from "../hostnet.js";
 import { ARCHES, normalizeArch } from "../arch.js";
 import { HASH_RE, hashFlag } from "../ctf.js";
+import { netGroup, playbookOf, targetsOf } from "../ansible.js";
+import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { importFiles, readPicked } from "../import/index.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
@@ -177,7 +179,7 @@ export class Settings {
 	render() {
 		this.syncYaml();
 		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
-			: this.section === "ctf" ? this.ctfView() : this.section === "config" ? this.configView() : this.storageView();
+			: this.section === "ctf" ? this.ctfView() : this.section === "ansible" ? this.ansibleView() : this.section === "config" ? this.configView() : this.storageView();
 		this.navEl = h("nav", {});
 		this.footEl = h("footer", {});
 		fill(this.dialog,
@@ -201,6 +203,7 @@ export class Settings {
 			nav("boxes", `Boxes (${this.draft.boxes.length})`),
 			nav("networks", `Networks (${this.draft.networks.length})`),
 			nav("ctf", this.draft.ctf ? `CTF (${this.draft.ctf.challenges?.length ?? 0})` : "CTF"),
+			nav("ansible", this.draft.ansible ? `Ansible (${this.draft.ansible.files?.length ?? 0})` : "Ansible"),
 			nav("config", h("span", {}, "Config file", broken && h("span", { className: "badge bad", title: "Has errors" }, "!"))),
 			nav("storage", "Storage"),
 		);
@@ -432,7 +435,7 @@ export class Settings {
 	 * uploaded. An upload that is UTF-8 text becomes content:, anything
 	 * else base64:.
 	 */
-	filesField(b) {
+	filesField(b, { ansible = false } = {}) {
 		const rerender = () => this.render();
 		const files = b.files ?? [];
 		const setFiles = (list) => {
@@ -459,7 +462,7 @@ export class Settings {
 				delete f.base64;
 				if (t != null) { if (t) f.content = t; }
 				else f.base64 = bytesToBase64(data, 76);
-				if (!f.path || /^\/root\/file\d+$/.test(f.path)) f.path = `/root/${file.name}`;
+				if (!f.path || /^(\/root\/)?file\d+(\.yml)?$/.test(f.path)) f.path = ansible ? file.name : `/root/${file.name}`;
 				rerender();
 			} });
 			const setKind = (kind) => {
@@ -474,12 +477,12 @@ export class Settings {
 				rerender();
 			};
 			return h("div", { className: "filerow" },
-				h("div", { className: "filehead" },
-					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: "/absolute/path", "aria-label": "Path",
+				h("div", { className: ansible ? "filehead noowner" : "filehead" },
+					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: ansible ? "relative/path.yml" : "/absolute/path", "aria-label": "Path",
 						oninput: (e) => { f.path = e.target.value.trim(); }, onchange: rerender }),
 					h("input", { value: f.mode ?? "", className: "mono mode", spellcheck: false, placeholder: "644", title: "Mode, in octal (default 644)", "aria-label": "Mode",
 						onchange: (e) => { opt(f, "mode", e.target.value.trim()); rerender(); } }),
-					h("input", { value: f.owner ?? "", className: "mono owner", spellcheck: false, placeholder: "root", title: "Owner: user or user:group (default root)", "aria-label": "Owner",
+					!ansible && h("input", { value: f.owner ?? "", className: "mono owner", spellcheck: false, placeholder: "root", title: "Owner: user or user:group (default root)", "aria-label": "Owner",
 						onchange: (e) => { opt(f, "owner", e.target.value.trim()); rerender(); } }),
 					h("button", { className: "x", title: `Remove ${f.path || "file"}`, onclick: () => { setFiles(files.filter((_, j) => j !== i)); rerender(); } }, "×")),
 				h("div", { className: "filebar" },
@@ -496,10 +499,34 @@ export class Settings {
 		};
 		const addFile = () => {
 			let n = files.length + 1;
-			while (files.some((f) => f.path === `/root/file${n}`)) n++;
-			setFiles([...files, { path: `/root/file${n}` }]);
+			const name = (i) => (ansible ? `file${i}.yml` : `/root/file${i}`);
+			while (files.some((f) => f.path === name(n))) n++;
+			setFiles([...files, { path: name(n) }]);
 			rerender();
 		};
+		// The Ansible project: a whole folder at once (roles/, templates/, group_vars/ ...), each file at its path in it.
+		const folder = ansible && h("input", { type: "file", hidden: true, webkitdirectory: true, multiple: true, onchange: async (e) => {
+			const picked = [...e.target.files];
+			if (!picked.length) return;
+			const list = [...files];
+			for (const file of picked) {
+				const rel = (file.webkitRelativePath || file.name).split("/").slice(1).join("/") || file.name;
+				if (/(^|\/)\.(git|svn)\//.test(rel) || rel.includes("/.vagrant/")) continue;
+				const data = new Uint8Array(await file.arrayBuffer());
+				const t = asText(data);
+				const f = { path: rel, ...(t != null ? (t ? { content: t } : {}) : { base64: bytesToBase64(data, 76) }) };
+				const i = list.findIndex((x) => x.path === rel);
+				if (i >= 0) list[i] = f;
+				else list.push(f);
+			}
+			setFiles(list);
+			rerender();
+		} });
+		if (ansible) return h("div", { className: "field" }, h("span", {}, "Project files"),
+			h("div", { className: "files" }, files.map(fileRow), h("div", { className: "inline" },
+				h("button", { onclick: addFile }, "+ Add file"),
+				h("button", { title: "Add every file in a folder on your computer, at its path in the folder", onclick: () => folder.click() }, "Add folder…"), folder)),
+			h("small", {}, "The playbook and everything beside it, at paths relative to the project: roles/web/tasks/main.yml, templates/, group_vars/all.yml, ansible.cfg. Each box the playbook targets gets a copy in /etc/webrange/ansible. They travel in the range link, so keep them small."));
 		return h("div", { className: "field" }, h("span", {}, "Files"),
 			h("div", { className: "files" }, files.map(fileRow), h("div", {}, h("button", { onclick: addFile }, "+ Add file"))),
 			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small.`));
@@ -592,6 +619,115 @@ export class Settings {
 			el.title = why;
 		});
 		return el;
+	}
+
+	// --- Ansible ------------------------------------------------------------
+
+	/** Ansible provisioning (ansible.js): the ansible: section's playbook, project files, groups and vars. */
+	ansibleView() {
+		if (!this.parsed.spec) return this.blocked();
+		const d = this.draft;
+		const rerender = () => this.render();
+		const intro = h("p", { className: "hint" }, "Provision boxes with an Ansible playbook as they boot, the way KYPO and Vagrant ranges set up their machines. Each box a play targets fetches Ansible (Nix, about 140 MB once per browser) and runs its own part as root (ansible-playbook --limit <box>, connection local), after its packages and files and before its startup script. The inventory is the range: every box with its address, the groups below, and a group per network. KYPO and Vagrant imports fill this in.");
+		const toggle = h("label", { className: "check" },
+			h("input", { type: "checkbox", checked: !!d.ansible, onchange: (e) => {
+				if (e.target.checked) d.ansible = { files: [{ path: "site.yml", content: "- hosts: all\n  tasks:\n    - name: Say hello\n      ansible.builtin.copy:\n        dest: /etc/motd\n        content: \"Provisioned by Ansible on {{ inventory_hostname }}\\n\"\n" }] };
+				else if (!d.ansible?.files?.length || confirm("Remove the Ansible section and its files?")) delete d.ansible;
+				else e.target.checked = true;
+				rerender();
+			} }), " Provision boxes with Ansible");
+		if (!d.ansible) return h("div", {}, intro, toggle);
+		const ans = d.ansible;
+		const opt = (o, k, v) => {
+			if (v === "" || v == null || (typeof v === "object" && !Object.keys(v).length)) delete o[k];
+			else o[k] = v;
+		};
+		const yml = (ans.files ?? []).map((f) => f.path).filter((p) => /\.ya?ml$/.test(p ?? "") && !/(^|\/)(group_vars|host_vars|roles|vars|defaults|handlers|tasks|meta|molecule)\//.test(p));
+		const main = playbookOf(ans);
+		let targets = null;
+		try {
+			targets = targetsOf(d, (t) => {
+				const doc = parseDocument(t);
+				if (doc.errors.length) throw doc.errors[0];
+				return doc.toJS();
+			});
+		} catch {}
+		// Groups: one row each, its name and a checkbox per box and per other group.
+		const own = ans.groups ?? {};
+		const setGroups = (g) => opt(ans, "groups", g);
+		const renameGroup = (old, name) => {
+			const next = {};
+			for (const [k, v] of Object.entries(own)) next[k === old ? name : k] = v.map((m) => (m === old ? name : m));
+			setGroups(next);
+		};
+		const groupRow = ([g, members]) => h("div", { className: "grouprow" },
+			h("div", { className: "inline" },
+				h("input", { value: g, className: "mono", spellcheck: false, "aria-label": "Group name", onchange: (e) => { renameGroup(g, e.target.value.trim()); rerender(); } }),
+				h("button", { className: "x", title: `Remove group ${g}`, onclick: () => {
+					const next = { ...own };
+					delete next[g];
+					for (const k of Object.keys(next)) next[k] = next[k].filter((m) => m !== g);
+					setGroups(next);
+					rerender();
+				} }, "×")),
+			h("div", { className: "reqs" },
+				[...d.boxes.map((b) => b.name), ...Object.keys(own).filter((x) => x !== g)].map((m) => h("label", { className: "check" },
+					h("input", { type: "checkbox", checked: members.includes(m), onchange: (e) => {
+						own[g] = e.target.checked ? [...members, m] : members.filter((x) => x !== m);
+						rerender();
+					} }), " ", Object.hasOwn(own, m) && !d.boxes.some((b) => b.name === m) ? h("i", {}, m) : m))),
+		);
+		const addGroup = () => {
+			let n = Object.keys(own).length + 1;
+			while (Object.hasOwn(own, `group${n}`)) n++;
+			setGroups({ ...own, [`group${n}`]: [] });
+			rerender();
+		};
+		// Vars: a string stays a string; anything else is shown and read back as YAML flow (JSON) text.
+		const vars = Object.entries(ans.vars ?? {});
+		const show = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+		const read = (text, was) => {
+			if (typeof was === "string" || was == null) return text;
+			try { return JSON.parse(text); } catch { return text; }
+		};
+		const setVars = (pairs) => opt(ans, "vars", Object.fromEntries(pairs));
+		const varRow = ([k, v], i) => h("div", { className: "envrow" },
+			h("input", { value: k, className: "mono", spellcheck: false, placeholder: "name", "aria-label": "Variable name",
+				onchange: (e) => { const p = Object.entries(ans.vars ?? {}); p[i][0] = e.target.value.trim(); setVars(p); rerender(); } }),
+			h("span", { className: "eq" }, "="),
+			h("input", { value: show(v), className: "mono", spellcheck: false, placeholder: "value", "aria-label": `Value of ${k}`,
+				onchange: (e) => { ans.vars[k] = read(e.target.value, v); rerender(); } }),
+			h("button", { className: "x", title: `Remove ${k}`, onclick: () => { setVars(vars.filter((_, j) => j !== i)); rerender(); } }, "×"));
+		const addVar = () => {
+			let n = vars.length + 1;
+			while (ans.vars?.[`var${n}`] != null) n++;
+			ans.vars = { ...(ans.vars ?? {}), [`var${n}`]: "" };
+			rerender();
+		};
+		const nets = d.networks.map((n) => netGroup(n.name));
+		return h("div", { className: "ansibleview" },
+			intro, toggle,
+			h("label", { className: "field" }, h("span", {}, "Playbook"),
+				h("select", { onchange: (e) => { opt(ans, "playbook", e.target.value); rerender(); } },
+					h("option", { value: "", selected: !ans.playbook }, `Default${main && !ans.playbook ? ` (${main})` : ""}`),
+					[...new Set([...yml, ...(ans.playbook ? [ans.playbook] : [])])].map((p) => h("option", { value: p, selected: ans.playbook === p }, p))),
+				h("small", {}, targets == null ? "The playbook doesn't parse yet."
+					: targets.size ? `Runs on ${[...targets].join(", ")}. ${d.boxes.some((b) => targets.has(b.name) && normalizeArch(b.arch) === "amd64") ? "x86-64 boxes can't run Ansible yet; give them arm64. " : ""}`
+					: "Its plays target no box: check their hosts: lines against the box and group names.")),
+			h("label", { className: "field" }, h("span", {}, "Limit"),
+				h("input", { value: ans.limit ?? "", className: "mono", spellcheck: false, placeholder: "every box its plays target (e.g. web:db, all:!attacker)",
+					onchange: (e) => { opt(ans, "limit", e.target.value.trim()); rerender(); } }),
+				h("small", {}, "Only the boxes this host pattern names run the playbook, like ansible-playbook --limit.")),
+			this.filesField(ans, { ansible: true }),
+			h("div", { className: "field" }, h("span", {}, "Groups"),
+				h("div", { className: "groups" }, Object.entries(own).map(groupRow),
+					h("div", {}, h("button", { onclick: addGroup }, "+ Add group"))),
+				h("small", {}, `Plays name them in hosts:, e.g. hosts: web. Members are boxes or other groups (in italics: they become children). Every network is a group too${nets.length ? ` (${nets.join(", ")})` : ""}, and all is every box.`)),
+			h("div", { className: "field" }, h("span", {}, "Variables"),
+				h("div", { className: "envs" }, vars.map(varRow),
+					h("div", {}, h("button", { onclick: addVar }, "+ Add variable"))),
+				h("small", {}, "Extra vars (ansible-playbook -e): they win over every other variable. A value other than text is written as JSON, e.g. [1, 2] or true.")),
+		);
 	}
 
 	// --- CTF ----------------------------------------------------------------

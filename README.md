@@ -53,6 +53,7 @@ switched LAN.
 - [GUI apps and Vulkan](#gui-apps-and-vulkan)
 - [Host LAN and port forwards (local helper)](#host-lan-and-port-forwards-local-helper)
 - [CTF mode](#ctf-mode)
+- [Ansible provisioning](#ansible-provisioning)
 - [Importing other formats](#importing-other-formats)
 - [Building, deploying and testing](#building-deploying-and-testing)
 - [How it works](#how-it-works)
@@ -514,6 +515,65 @@ flags they serve, so a player who reads the config's `files:` and `init:`
 can find them. It's for training and practice, not for a scored
 competition between strangers.
 
+## Ansible provisioning
+
+A range can set its boxes up with an Ansible playbook as they boot, the
+way KYPO and Vagrant ranges provision their machines. The `ansible:`
+section holds the project (the playbook and everything beside it: roles,
+templates, files, `group_vars`, `host_vars`, `ansible.cfg`), inventory
+groups, extra vars and an optional limit. **Settings > Ansible** edits all
+of it, and **Add folder…** there takes a whole project folder at once.
+
+```yaml
+ansible:
+  playbook: site.yml          # default: site.yml, playbook.yml or main.yml
+  files:
+    - path: site.yml
+      content: |
+        - hosts: web
+          roles: [motd]
+    - path: roles/motd/tasks/main.yml
+      content: |
+        - ansible.builtin.copy:
+            dest: /etc/motd
+            content: "{{ greeting }} on {{ inventory_hostname }}\n"
+  groups:
+    web: [web1, web2]         # members are boxes or other groups
+  vars:
+    greeting: hello           # extra vars (-e)
+  # limit: all:!attacker      # only these boxes run it
+```
+
+How it runs:
+
+- **On each box, as root, with connection local.** There is no SSH and no
+  controller box: every box a play targets fetches Ansible from Nix (the
+  `ansible` package, ansible-core with the community collections, about
+  140 MB to download once per browser) and runs `ansible-playbook --limit
+  <box>` against the whole range's inventory, all boxes at the same time.
+  Image boxes run it inside their image (it needs a `/bin/sh` there).
+- **The inventory is the range**: every box, with `ansible_host` its
+  first address; the `groups:` (a member that's a group becomes a child);
+  and a group per network, named after it with dashes as `_`
+  (`dmz-net` is `dmz_net`). Boxes no play targets don't fetch Ansible.
+- **When**: after the box's packages and files, before an image's command
+  and the startup script (`init`), so those can use what the play set up.
+- **Output** goes to `/var/log/webrange-ansible.log` in the box. The
+  sidebar shows each box's run (running, done with the recap, or failed
+  with the error); a failed run doesn't stop the box.
+
+What to expect: boxes are Alpine without `apk` or a service manager, so
+modules that install packages (`apt`, `yum`, `apk`, `package`) or manage
+services (`systemd`, `service`) fail: give the box Nix packages and start
+services in its startup script. Files, templates, users, `lineinfile`,
+`command`, `shell` and the like work. Boxes have no internet, so
+`ansible-galaxy` roles and collections must be in the project's `roles/`
+(the community collections come with Ansible). Under emulation Ansible
+takes about 20 s to start and 20–40 s a task, so a long playbook takes
+minutes; the box is usable meanwhile. amd64 boxes can't run it yet: they
+keep their packages in the emulator's memory, and Ansible is about 570 MB
+unpacked.
+
 ## Importing other formats
 
 **Settings > Config file > Import…** (files, or a `.zip` / `.tar` /
@@ -533,8 +593,8 @@ comments at the top of the config. Check it, then Apply.
 | OpenChallSpec | `challenge.yml` with `spec: 0.0.1` | Title, categories, flags (text and regex), hints, score, `service` or `deployment` containers, downloads, `unlocked_by`. |
 | kCTF | `challenge.yaml` + `challenge/Dockerfile`, `challenge/flag` | The chroot stage as the box, its files, the challenge on port 1337 through `socat` instead of nsjail, the flag. |
 | docker-compose | `docker-compose.yml`, `compose.yaml` | Services (image or build, command, entrypoint, environment, memory, platform, bind-mounted files), networks with their `ipam` subnets, fixed `ipv4_address`es. |
-| KYPO / CyberRangeCZ | `topology.yml`, `training.json` | Hosts, routers, networks, addresses; training levels as challenges in order, with answers, hints and scores, info levels in the description. |
-| Vagrant | `Vagrantfile` | Machines, hostnames, `private_network` addresses, memory, `shell` provisioners as startup scripts (package installs as Nix packages). |
+| KYPO / CyberRangeCZ | `topology.yml`, `training.json`, `provisioning/` | Hosts, routers, networks, addresses; training levels as challenges in order, with answers, hints and scores, info levels in the description; `provisioning/` as the [Ansible](#ansible-provisioning) project, with KYPO's `hosts`, `routers` and topology groups. |
+| Vagrant | `Vagrantfile` | Machines, hostnames, `private_network` addresses, memory, `shell` provisioners as startup scripts (package installs as Nix packages), `ansible` / `ansible_local` provisioners as the [Ansible](#ansible-provisioning) project (playbook, `groups`, `extra_vars`, the machines that run it as `limit`). |
 | containerlab | `*.clab.yml` | Nodes, each link as a two-box network, addresses from `ip addr add` in `exec`, other `exec` commands, images of `linux` nodes. |
 | Dockerfile | `Dockerfile` | One box (below). |
 
@@ -549,7 +609,7 @@ can't run without the internet and are left as comments. Jail images
 
 What none of them get: Windows machines (KYPO, Vagrant and Ludus images),
 per-player flags generated at deploy time (KYPO variant answers, CTFd
-instancers), Ansible/Puppet/Chef provisioning, dynamic scoring, hint
+instancers), Puppet/Chef/Salt provisioning, dynamic scoring, hint
 costs, attempt limits, team play and a shared scoreboard (there's no
 server), and network operating systems (containerlab's SR Linux, cEOS).
 
@@ -668,7 +728,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | Script | Checks | Notes |
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
-| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides, files (text and base64, mode, owner), host LAN (per network and per box), the helper address and port forwards shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
+| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides, files (text and base64, mode, owner), host LAN (per network and per box), the helper address and port forwards, and every key of `ansible:` (playbook, limit, files, groups, vars) shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse. | No downloads; nothing is applied. |
 | `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
@@ -677,7 +737,8 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
-| `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology and training, Vagrant, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
+| `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology, training and provisioning, Vagrant with shell and Ansible provisioners, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags, and imported Ansible projects keep their groups, vars and limit; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
+| `node scripts/ansible.mjs` | Ansible provisioning: a role, templates with facts and extra vars, `vars_files`, `group_vars`, a file's mode, a handler, `import_playbook`, a user, plays picking boxes by group and network group, the startup script after the play, a box no play targets left without Ansible, a failing play shown on its box, a play inside a container image, the sidebar's status. | Downloads Ansible (~140 MB); about 10 min. `PROFILE=dir` with a fixed `PORT` keeps the download between runs; `NO_IMAGE=1`, `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
 Run them one at a time: two test browsers at once can run out of memory.

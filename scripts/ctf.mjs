@@ -232,7 +232,9 @@ router_mappings:
   - router: router
     network: client-switch
     ip: 192.168.30.1
-groups: []
+groups:
+  - name: servers
+    nodes: [server]
 `,
 		"training.json": JSON.stringify({
 			title: "Demo", description: "A demo.", prerequisites: [], outcomes: ["nmap"],
@@ -243,7 +245,38 @@ groups: []
 				{ title: "Quiz", level_type: "ASSESSMENT_LEVEL", order: 4, questions: [] },
 			],
 		}),
-		"provisioning/playbook.yml": "- hosts: all\n",
+		"provisioning/playbook.yml": "- hosts: servers\n  roles: [telnet]\n",
+		"provisioning/roles/telnet/tasks/main.yml": "- ansible.builtin.copy: { dest: /etc/issue, content: hi }\n",
+		"provisioning/requirements.yml": "- src: https://example.invalid/role.git\n",
+	},
+	vagrantAnsible: {
+		"Vagrantfile": `Vagrant.configure("2") do |config|
+  config.vm.define "web" do |w|
+    w.vm.hostname = "web01"
+    w.vm.network "private_network", ip: "192.168.56.30"
+  end
+  config.vm.define "db" do |d|
+    d.vm.network "private_network", ip: "192.168.56.31"
+    d.vm.provision "ansible" do |ansible|
+      ansible.playbook = "provisioning/site.yml"
+      ansible.limit = "all"
+      ansible.groups = {
+        "webservers" => ["web"],
+        "dbs" => ["db"],
+        "stack:children" => ["webservers", "dbs"],
+        "dbs:vars" => { "port" => 5432 },
+      }
+      ansible.extra_vars = { greeting: "hello", "count" => 3, enabled: true }
+    end
+  end
+  config.vm.define "solo" do |o|
+    o.vm.network "private_network", ip: "192.168.56.32"
+  end
+end
+`,
+		"provisioning/site.yml": "- hosts: stack\n  tasks:\n    - ansible.builtin.ping:\n",
+		"provisioning/templates/motd.j2": "{{ greeting }}\n",
+		".vagrant/machines/web/id": "x",
 	},
 	vagrant: {
 		"Vagrantfile": `Vagrant.configure("2") do |config|
@@ -391,7 +424,33 @@ const chal = (r, n) => r.spec?.ctf?.challenges.find((c) => c.name === n);
 	check("kypo: networks and addresses", box(r, "server")?.nics[0].ip === "192.168.20.5" && box(r, "router")?.nics.length === 2 && r.spec.networks.find((n) => n.name === "client-switch")?.subnet === "192.168.30.0/24");
 	check("kypo: kali host gets tools, no extra attacker", box(r, "client")?.packages?.includes("nmap") && !box(r, "attacker"), r.spec?.boxes.map((b) => b.name).join());
 	check("kypo: training levels as chained challenges", chal(r, "Finding open ports")?.flags[0] === (await sha("23")) && JSON.stringify(chal(r, "Telnet")?.requires) === '["Finding open ports"]');
-	check("kypo: info level in the description, variant answer noted", /Welcome/.test(r.spec?.ctf?.description ?? "") && r.notes.some((n) => /alice_flag/.test(n)) && r.notes.some((n) => /Ansible/.test(n)) && r.notes.some((n) => /assessment/.test(n)));
+	check("kypo: info level in the description, variant answer noted", /Welcome/.test(r.spec?.ctf?.description ?? "") && r.notes.some((n) => /alice_flag/.test(n)) && r.notes.some((n) => /assessment/.test(n)));
+	const a = r.spec?.ansible;
+	check("kypo: provisioning/ as the Ansible project, KYPO's groups", a?.playbook === "playbook.yml" && a.files.some((f) => f.path === "roles/telnet/tasks/main.yml")
+		&& JSON.stringify(a.groups) === JSON.stringify({ hosts: ["server", "client"], routers: ["router"], servers: ["server"] }), JSON.stringify(a));
+	check("kypo: galaxy requirements noted", r.notes.some((n) => /requirements\.yml/.test(n) && /internet/.test(n)));
+}
+// Vagrant's Ansible provisioner
+{
+	const r = R.vagrantAnsible, a = r.spec?.ansible;
+	check("vagrant ansible: playbook and files beside the Vagrantfile (not .vagrant/)", a?.playbook === "provisioning/site.yml" && a.files.some((f) => f.path === "provisioning/templates/motd.j2")
+		&& !a.files.some((f) => /Vagrantfile|\.vagrant/.test(f.path)), JSON.stringify(a?.files?.map((f) => f.path)));
+	check("vagrant ansible: groups, children, machine name kept as a group", JSON.stringify(a?.groups) === JSON.stringify({ web: ["web01"], webservers: ["web01"], dbs: ["db"], stack: ["webservers", "dbs"] }), JSON.stringify(a?.groups));
+	check("vagrant ansible: extra vars typed, limit all means none", JSON.stringify(a?.vars) === JSON.stringify({ greeting: "hello", count: 3, enabled: true }) && a.limit == null, JSON.stringify(a));
+	check("vagrant ansible: group vars noted", r.notes.some((n) => /dbs:vars/.test(n)));
+	const targets = await page.evaluate(async (spec) => {
+		const { targetsOf } = await import("/src/ansible.js");
+		const { parseDocument } = await import("/vendor/deps/dist/deps.mjs");
+		return [...targetsOf(spec, (x) => parseDocument(x).toJS())].sort();
+	}, r.spec);
+	check("vagrant ansible: the play's hosts (a children group) pick its boxes", JSON.stringify(targets) === JSON.stringify(["db", "web01"]), JSON.stringify(targets));
+	// A per-machine provisioner without limit runs only on its machine.
+	const r2 = await page.evaluate(async (files) => {
+		const { importFiles } = await import("/src/import/index.js");
+		const enc = new TextEncoder();
+		return (await importFiles(new Map(Object.entries(files).map(([p, t]) => [p, enc.encode(t)])))).spec.ansible;
+	}, { ...F.vagrantAnsible, Vagrantfile: F.vagrantAnsible.Vagrantfile.replace('ansible.limit = "all"\n', "") });
+	check("vagrant ansible: a machine's provisioner is limited to that machine", r2?.limit === "db", JSON.stringify(r2?.limit));
 }
 // Vagrant
 {

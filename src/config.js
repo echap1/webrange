@@ -102,6 +102,18 @@ export const SCHEMA = {
 				requires: { type: "list", of: str, doc: "Challenges to solve before this one opens (by name)." },
 			} }, doc: "The challenges, each with its flags." },
 		}, doc: "Makes the range a CTF: a Challenges window lists the challenges and checks the flags players submit. Progress is kept in this browser." },
+		ansible: { type: "map", map: {
+			playbook: { ...str, doc: "The playbook to run, a path among files (default: site.yml, playbook.yml or main.yml, else the first top-level .yml)." },
+			files: { type: "list", of: { type: "map", required: ["path"], map: {
+				path: { ...str, doc: "Where it goes in the project, relative: site.yml, roles/web/tasks/main.yml, group_vars/all.yml, templates/motd.j2, ansible.cfg." },
+				content: { ...str, doc: "The file's text (use | for several lines)." },
+				base64: { ...str, doc: "Instead of content: the file's bytes as base64, for binary files." },
+				mode: { ...str, pattern: /^[0-7]{3,4}$/, hint: 'an octal mode like "644" or "0755"', doc: 'Permissions in octal (default 644), e.g. "755" for a script the play runs.' },
+			} }, doc: "The Ansible project: the playbook and everything beside it (roles, templates, files, group_vars, host_vars, ansible.cfg). Each box it targets gets a copy in /etc/webrange/ansible." },
+			groups: { type: "map", any: true, of: { type: "list", of: str }, doc: "Inventory groups, one name: [members] per line; members are boxes or other groups (which become children), e.g. web: [web1, web2]. Every network is a group too (dashes as _), and all and ungrouped are Ansible's own." },
+			limit: { ...str, doc: "Only the boxes this host pattern names run the playbook (like ansible-playbook --limit), e.g. web or web:db or all:!attacker. Default: every box its plays target." },
+			vars: { type: "map", any: true, raw: true, doc: "Extra vars (ansible-playbook -e), any YAML value, one name: value per line. They win over every other variable." },
+		}, doc: "Ansible provisioning: each box the playbook's plays target runs its part at boot (ansible-playbook --limit <box>, connection local, as root), after packages and files, before the image's command and init. The inventory is the range: every box with its address (ansible_host), the groups below and a group per network. Ansible comes from Nix (the ansible package, about 140 MB to download once). Output: /var/log/webrange-ansible.log in the box." },
 		boxes: { type: "list", of: { type: "map", required: ["name"], map: {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Base system (default alpine, the only one). Image boxes run their image on top of it." },
@@ -216,8 +228,12 @@ export function parseConfig(text) {
 			case "map": {
 				if (!isMap(node)) return err(`${where}: expected a mapping (key: value lines)`, node);
 				if (schema.any) {
-					// Free-form keys (env): every value a scalar.
-					for (const pair of node.items) if (!isScalar(pair.value)) err(`${where}.${pair.key?.value}: expected a single value`, pair.value ?? pair.key);
+					// Free-form keys (env: every value a scalar; ansible groups: each value as `of`; ansible vars: anything).
+					if (schema.raw) return;
+					for (const pair of node.items) {
+						if (schema.of) check(pair.value, schema.of, `${where}.${pair.key?.value}`, pair.key);
+						else if (!isScalar(pair.value)) err(`${where}.${pair.key?.value}: expected a single value`, pair.value ?? pair.key);
+					}
 					return;
 				}
 				const seen = new Set();
@@ -282,6 +298,8 @@ function toSpec(js) {
 			let v = obj?.[k];
 			if (v == null) continue;
 			if (sub.type === "string") v = String(v);
+			else if (sub.type === "map" && sub.any && sub.raw) v = { ...v };
+			else if (sub.type === "map" && sub.any && sub.of) v = Object.fromEntries(Object.entries(v).map(([a, b]) => [a, (b ?? []).map(String)]));
 			else if (sub.type === "map" && sub.any) v = Object.fromEntries(Object.entries(v).map(([a, b]) => [a, String(b ?? "")]));
 			else if (sub.type === "args") v = Array.isArray(v) ? v.map(String) : String(v);
 			else if (sub.type === "lan") v = Array.isArray(v) ? v.map(String) : v;
@@ -307,6 +325,23 @@ function locate(doc, spec, message) {
 		return n && (n.get("name", true) ?? n);
 	};
 	let m;
+	if (/^ansible\b/.test(message)) {
+		const ans = doc.get("ansible", true);
+		if (!isMap(ans)) return span(ans ?? doc.contents);
+		if ((m = /^ansible file ("(?:[^"\\]|\\.)*")/.exec(message))) {
+			const path = JSON.parse(m[1]);
+			const files = ans.get("files", true);
+			const f = (isSeq(files) ? files.items : []).filter((x) => isMap(x) && String(x.get("path") ?? "") === path).at(/twice/.test(message) ? -1 : 0);
+			if (f) return span(f.get(/mode/.test(message) ? "mode" : "path", true) ?? f);
+		}
+		if ((m = /^ansible group (\S+?):/.exec(message))) {
+			const g = ans.get("groups", true);
+			const pair = isMap(g) ? g.items.find((p) => String(p.key?.value) === m[1]) : null;
+			if (pair) return span(/no box or group/.test(message) ? pair.value : pair.key);
+		}
+		if (/^ansible var/.test(message)) return span(ans.get("vars", true) ?? ans);
+		return span(ans.get(/playbook/.test(message) && ans.get("playbook", true) ? "playbook" : "files", true) ?? ans);
+	}
 	if ((m = /^two (boxes|networks) are named (\S+)/.exec(message))) return span(named(m[1], m[2], true));
 	if ((m = /^(\d+\.\d+\.\d+\.\d+) is used twice on (\S+)/.exec(message))) {
 		const ips = [];
@@ -542,7 +577,8 @@ function linkBlobs(text) {
 	if (doc.errors.length) return [];
 	const out = [];
 	const boxes = doc.get("boxes", true);
-	for (const box of isSeq(boxes) ? boxes.items : []) {
+	const ans = doc.get("ansible", true);
+	for (const box of [...(isSeq(boxes) ? boxes.items : []), ans]) {
 		const files = isMap(box) ? box.get("files", true) : null;
 		for (const f of isSeq(files) ? files.items : []) {
 			const node = isMap(f) ? f.get("base64", true) : null;

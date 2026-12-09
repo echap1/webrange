@@ -141,6 +141,8 @@ export async function importFiles(files) {
 	for (const b of B.boxes) {
 		delete b.from;
 		delete b.ports;
+		delete b.kypo;
+		delete b.vagrant;
 	}
 	const spec = B.spec();
 	const head = [
@@ -459,7 +461,7 @@ function kypoTopology(B, js, files, dir) {
 	const nicsFor = (node, maps, key) => maps.filter((m) => m[key] === node).map((m) => ({ net: B.network(m.network), ip: m.ip }));
 	const image = (h) => String(h.base_box?.image ?? "");
 	for (const r of list(js.routers)) {
-		B.box({ name: r.name, nics: nicsFor(r.name, list(js.router_mappings), "router"), from: dir });
+		B.box({ name: r.name, nics: nicsFor(r.name, list(js.router_mappings), "router"), from: dir, kypo: r.name });
 	}
 	for (const h of list(js.hosts)) {
 		const img = image(h);
@@ -472,13 +474,28 @@ function kypoTopology(B, js, files, dir) {
 			packages: kali ? ["nmap", "curl", "netcat-gnu", "tcpdump", "hydra", "john"] : undefined,
 			memoryMiB: /large|xlarge/.test(h.flavor ?? "") ? 1024 : undefined,
 			from: dir,
+			kypo: h.name,
 		});
 		if (h.hidden) B.note(`${h.name} was hidden in KYPO's topology view; it's shown here.`);
 	}
 	const images = [...new Set([...list(js.hosts), ...list(js.routers)].map(image).filter(Boolean))];
 	if (images.length) B.note(`KYPO's VM images (${images.join(", ")}) are Alpine boxes here: install what the training needs as Nix packages.`);
-	const prov = [...files.keys()].filter((p) => p.startsWith(join(dir, "provisioning/")));
-	if (prov.length) B.note(`Ansible provisioning (${join(dir, "provisioning")}/, ${prov.length} files) isn't run: put its files and setup in each box's files and startup script.`);
+	// provisioning/: the sandbox's Ansible project, run on the boxes as KYPO does after it builds them.
+	const pdir = join(dir, "provisioning");
+	const prov = [...files.keys()].filter((p) => p.startsWith(pdir + "/"));
+	if (prov.length) {
+		const rel = new Map(prov.map((p) => [p.slice(pdir.length + 1), files.get(p)]));
+		const playbook = ["playbook.yml", "playbook.yaml", "site.yml", "main.yml"].find((p) => rel.has(p)) ?? [...rel.keys()].find((p) => /^[^/]+\.ya?ml$/.test(p) && !/^requirements/.test(p));
+		if (!playbook) B.note(`${pdir}/ has no playbook.yml; its files aren't imported.`);
+		else {
+			// KYPO's inventory groups: hosts, routers, and the topology's own groups (by node name).
+			const nameOf = new Map([...list(js.hosts), ...list(js.routers)].map((n) => [n.name, B.boxes.find((b) => b.kypo === n.name)?.name]).filter(([, b]) => b));
+			const groups = { hosts: list(js.hosts).map((h) => nameOf.get(h.name)).filter(Boolean), routers: list(js.routers).map((r) => nameOf.get(r.name)).filter(Boolean) };
+			for (const g of list(js.groups)) if (g?.name) groups[String(g.name).replace(/[^A-Za-z0-9_-]/g, "_")] = list(g.nodes).map((n) => nameOf.get(n) ?? String(n));
+			if (rel.has("requirements.yml") || rel.has("requirements.yaml")) B.note(`${pdir}/requirements.yml lists roles or collections to download (ansible-galaxy); boxes have no internet, so add those roles to the project's roles/ folder (Settings > Ansible > Add folder).`);
+			B.ansibleProject({ files: rel, playbook, groups, from: `KYPO ${pdir}/` });
+		}
+	}
 	// Routers between KYPO networks: the routing box forwards; KYPO's own router-to-WAN isn't needed.
 }
 
@@ -539,7 +556,7 @@ function vagrant(B, src, ctx) {
 				else B.note(`Provisioning script ${m[5]} isn't among the imported files.`);
 			}
 		}
-		if (/\.vm\.provision\s+[:"'](ansible|puppet|chef|salt|docker)/.test(body)) B.note("Ansible, Puppet, Chef, Salt and Docker provisioners aren't run; only shell ones become startup scripts.");
+		if (/\.vm\.provision\s+[:"'](puppet|chef|salt|docker)/.test(body)) B.note("Puppet, Chef, Salt and Docker provisioners aren't run; only shell and Ansible ones carry over.");
 		return out;
 	};
 	const global = blocks.length && blocks[0].name !== "default" ? shellOf(src.replace(/\.vm\.define[\s\S]*/m, "")) : [];
@@ -572,10 +589,162 @@ function vagrant(B, src, ctx) {
 		});
 		if (packages.length) B.note(`${b.name}: distro packages (${packages.join(", ")}) come from Nix instead; check the names.`);
 		B.box({
+			vagrant: b.name === "default" ? undefined : b.name,
 			name: get(/\.vm\.hostname\s*=\s*["']([^"']+)["']/) ?? b.name, nics, memoryMiB: mem ? Math.max(64, Math.min(4096, Number(mem))) : undefined,
 			packages: packages.length ? [...new Set(packages.map((p) => p.replace(/^openssh-server$/, "openssh").replace(/^apache2$/, "apacheHttpd")))] : undefined,
 			init: kept.join("\n").trim() || undefined,
 		});
+	}
+	vagrantAnsible(B, src, blocks, ctx);
+}
+
+/**
+ * A Vagrantfile's Ansible provisioners (ansible, ansible_local) as the
+ * range's Ansible project: its playbook, groups and extra_vars, every file
+ * beside the Vagrantfile, and as limit the machines that run it (Vagrant
+ * runs a machine's provisioner with --limit <machine>; a global one, or
+ * limit = "all", on every machine). Vagrant's inventory names hosts by
+ * machine name: a machine whose box is named after its hostname gets its
+ * machine name as a group, so plays still find it.
+ */
+function vagrantAnsible(B, src, blocks, ctx) {
+	const strip = (body) => body.replace(/\.vm\.define[\s\S]*/m, "");
+	const found = [];
+	const scan = (body, machine) => {
+		const re = /\.vm\.provision\s+[:"'](ansible(?:_local)?)["']?([^\n]*)/g;
+		let m;
+		while ((m = re.exec(body))) {
+			const rest = m[2];
+			const doBlock = /\bdo\s*\|\s*(\w+)\s*\|/.exec(rest);
+			const opts = {};
+			if (doBlock) {
+				// The block's body, up to its end (by do/end depth).
+				const after = body.slice(m.index + m[0].length).split("\n");
+				let depth = 1, j = 1;
+				for (; j < after.length; j++) {
+					const l = after[j].replace(/#.*$/, "");
+					depth += (l.match(/\bdo\b|^\s*(if|unless|case|begin|while)\b/g) ?? []).length;
+					depth -= (l.match(/^\s*end\b|\bend\s*$/g) ?? []).length;
+					if (depth <= 0) break;
+				}
+				const inner = after.slice(1, j).join("\n");
+				const v = doBlock[1];
+				const set = new RegExp(`\\b${v}\\.(\\w+)\\s*=\\s*`, "g");
+				let s;
+				while ((s = set.exec(inner))) {
+					const parsed = rubyValue(inner, s.index + s[0].length);
+					if (parsed) opts[s[1]] = parsed.value;
+				}
+			} else {
+				// One line: provision "ansible", playbook: "site.yml", limit: "all"
+				const parsed = rubyValue(`{${rest.replace(/^\s*,/, "")}}`, 0);
+				Object.assign(opts, parsed?.value ?? {});
+			}
+			found.push({ machine, kind: m[1], opts });
+		}
+	};
+	scan(blocks.length && blocks[0].name !== "default" ? strip(src) : src, null);
+	if (blocks[0]?.name !== "default") for (const b of blocks) scan(b.body, b.name);
+	if (!found.length) return;
+	const plays = [...new Set(found.map((f) => f.opts.playbook).filter(Boolean))];
+	if (!plays.length) return B.note("The Vagrantfile's Ansible provisioner names no playbook; it isn't imported.");
+	if (plays.length > 1) B.note(`The Vagrantfile runs several playbooks (${plays.join(", ")}); only ${plays[0]} is imported. Add the others with import_playbook in it.`);
+	const runs = found.filter((f) => f.opts.playbook === plays[0]);
+	// The project: everything beside the Vagrantfile but Vagrant's own files.
+	const files = new Map();
+	for (const p of ctx.list("")) {
+		if (p === "Vagrantfile" || /(^|\/)\.(vagrant|git|svn)\//.test(p)) continue;
+		files.set(p, ctx(p));
+	}
+	const playbook = norm(String(plays[0]).replace(/^\/vagrant\//, ""));
+	if (!files.has(playbook)) return B.note(`The Vagrantfile's playbook ${plays[0]} isn't among the imported files.`);
+	// Boxes by Vagrant machine name.
+	const boxOf = (machine) => B.boxes.find((b) => b.vagrant === machine)?.name ?? slug(machine);
+	const groups = {};
+	for (const b of B.boxes) if (b.vagrant && slug(b.vagrant) !== b.name && !B.boxes.some((x) => x.name === slug(b.vagrant))) groups[slug(b.vagrant).replace(/-/g, "_")] = [b.name];
+	const vars = {};
+	for (const r of runs) {
+		for (const [k, members] of Object.entries(r.opts.groups ?? {})) {
+			const [g, suffix] = String(k).split(":");
+			if (suffix === "vars") { B.note(`Vagrant ansible.groups "${k}": group variables aren't carried; put them in group_vars/${g}.yml.`); continue; }
+			const name = g.replace(/[^A-Za-z0-9_-]/g, "_");
+			groups[name] = [...new Set([...(groups[name] ?? []), ...list(members).map((x) => (suffix === "children" ? String(x) : boxOf(String(x))))])];
+		}
+		Object.assign(vars, r.opts.extra_vars && typeof r.opts.extra_vars === "object" ? r.opts.extra_vars : {});
+		if (typeof r.opts.extra_vars === "string") B.note(`Vagrant extra_vars from a file (${r.opts.extra_vars}) aren't read; set them in Settings > Ansible > Variables.`);
+	}
+	// Which machines run it: Vagrant limits each run to its machine unless limit says otherwise.
+	const everywhere = runs.some((r) => r.machine == null || ["all", "*"].includes(String(r.opts.limit ?? "")));
+	const own = runs.map((r) => r.opts.limit ?? (r.machine != null ? boxOf(r.machine) : null)).filter(Boolean);
+	const limit = everywhere ? null : [...new Set(own.map(String))].join(":");
+	for (const b of B.boxes) delete b.vagrant;
+	B.ansibleProject({ files, playbook, groups, vars, limit, from: "the Vagrantfile's Ansible provisioner" });
+}
+
+/**
+ * A Ruby literal at `at` in `src` (strings, symbols, numbers, true/false/nil,
+ * arrays, hashes with => or key:), as { value, end }; null when it isn't one.
+ */
+function rubyValue(src, at) {
+	let i = at;
+	const ws = () => { while (i < src.length && /[\s\\]/.test(src[i])) i++; };
+	const val = () => {
+		ws();
+		const c = src[i];
+		if (c === '"' || c === "'") {
+			let out = "";
+			for (i++; i < src.length && src[i] !== c; i++) {
+				if (src[i] === "\\" && i + 1 < src.length) { i++; out += c === '"' && src[i] === "n" ? "\n" : src[i]; }
+				else out += src[i];
+			}
+			i++;
+			return out;
+		}
+		if (c === "[") {
+			i++;
+			const arr = [];
+			for (ws(); i < src.length && src[i] !== "]"; ws()) {
+				arr.push(val());
+				ws();
+				if (src[i] === ",") i++;
+				else if (src[i] !== "]") throw new Error("array");
+			}
+			i++;
+			return arr;
+		}
+		if (c === "{") {
+			i++;
+			const obj = {};
+			for (ws(); i < src.length && src[i] !== "}"; ws()) {
+				let key;
+				const bare = /^([A-Za-z_]\w*):(?!:)/.exec(src.slice(i));
+				if (bare) { key = bare[1]; i += bare[0].length; }
+				else {
+					key = String(val());
+					ws();
+					if (src.startsWith("=>", i)) i += 2;
+					else if (src[i] === ":") i++;
+					else throw new Error("hash");
+				}
+				obj[key] = val();
+				ws();
+				if (src[i] === ",") i++;
+				else if (src[i] !== "}") throw new Error("hash");
+			}
+			i++;
+			return obj;
+		}
+		const sym = /^:([A-Za-z_]\w*[?!]?)/.exec(src.slice(i));
+		if (sym) { i += sym[0].length; return sym[1]; }
+		const lit = /^(-?\d+(?:\.\d+)?|true|false|nil)\b/.exec(src.slice(i));
+		if (lit) { i += lit[0].length; return lit[1] === "nil" ? null : lit[1] === "true" ? true : lit[1] === "false" ? false : Number(lit[1]); }
+		throw new Error("value");
+	};
+	try {
+		const value = val();
+		return { value, end: i };
+	} catch {
+		return null;
 	}
 }
 

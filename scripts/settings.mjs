@@ -244,7 +244,7 @@ const refKeys = await page.$$eval("dialog .reference .ref > code", (els) => els.
 const schemaKeys = await page.evaluate(async () => {
 	const { SCHEMA } = await import("/src/config.js");
 	const out = [];
-	const walk = (s) => { for (const [k, sub] of Object.entries(s.map)) { out.push(k); if (sub.type === "list" && sub.of.type === "map") walk(sub.of); } };
+	const walk = (s) => { for (const [k, sub] of Object.entries(s.map)) { out.push(k); if (sub.type === "list" && sub.of.type === "map") walk(sub.of); else if (sub.type === "map" && sub.map) walk(sub); } };
 	walk(SCHEMA);
 	return out;
 });
@@ -258,6 +258,127 @@ const examples = await page.evaluate(async () => {
 for (const ex of examples) check(`example "${ex.title}" parses cleanly`, !ex.problems.length, ex.problems.join("; "));
 check("reference shows the examples", (await page.locator("dialog .reference .refex").count()) === examples.length);
 await page.screenshot({ path: `${shots}settings-reference.png` });
+
+// Ansible: every key of the ansible: section in Settings > Ansible, and back.
+const ANSIBLE = `v: 1
+networks:
+  - name: lan
+    subnet: 10.10.0.0/24
+  - name: dmz-net
+    subnet: 10.0.1.0/24
+boxes:
+  - name: web1
+    nics:
+      - net: lan
+        ip: 10.10.0.10
+  - name: web2
+    nics:
+      - net: dmz-net
+        ip: 10.0.1.10
+  - name: db
+    nics:
+      - net: lan
+        ip: 10.10.0.20
+ansible:
+  # the project
+  playbook: site.yml
+  limit: all:!db
+  files:
+    - path: site.yml
+      content: |
+        - hosts: web
+          tasks:
+            - ansible.builtin.ping:
+        - import_playbook: db.yml
+    - path: db.yml
+      content: |
+        - hosts: stack:&lan
+          tasks: []
+    - path: roles/web/files/run.sh
+      mode: "755"
+      content: |
+        #!/bin/sh
+    - path: files/logo.bin
+      base64: AAEC/w==
+  groups:
+    web: [web1, web2]
+    stack: [web, db]
+  vars:
+    greeting: hello
+    ports: [80, 443]
+`;
+await page.click("dialog nav [data-section=config]");
+await page.evaluate((t) => window.webrange.settings.editor.setText(t, true), ANSIBLE);
+await page.waitForTimeout(400);
+await page.click("dialog nav [data-section=ansible]");
+const draftAns = () => page.evaluate(() => structuredClone(window.webrange.settings.draft.ansible));
+const afield = (label) => page.locator(`dialog .ansibleview > .field:has(> span:text-is('${label}'))`);
+check("ansible: nav counts the files", /Ansible \(4\)/.test(await page.textContent("dialog nav [data-section=ansible]")));
+check("ansible: toggle on", await page.locator("dialog .ansibleview > .check input").isChecked());
+check("ansible: playbook shown, and the boxes it runs on (limit and patterns applied)", (await afield("Playbook").locator("select").inputValue()) === "site.yml"
+	&& /Runs on web1, web2\./.test(await afield("Playbook").textContent()), await afield("Playbook").textContent());
+check("ansible: limit shown", (await afield("Limit").locator("input").inputValue()) === "all:!db");
+const arow = (i) => afield("Project files").locator(".filerow").nth(i);
+check("ansible: files shown with relative paths, mode, base64, no owner", (await afield("Project files").locator(".filerow").count()) === 4
+	&& (await arow(2).locator("input.path").inputValue()) === "roles/web/files/run.sh" && (await arow(2).locator("input.mode").inputValue()) === "755"
+	&& (await arow(3).locator("select").inputValue()) === "base64" && (await afield("Project files").locator("input.owner").count()) === 0);
+const grows = afield("Groups").locator(".grouprow");
+check("ansible: groups shown with members", (await grows.count()) === 2 && (await grows.nth(0).locator("input.mono").inputValue()) === "web"
+	&& JSON.stringify(await grows.nth(1).locator(".check").evaluateAll((els) => els.filter((e) => e.querySelector("input").checked).map((e) => e.textContent.trim()))) === JSON.stringify(["db", "web"]));
+check("ansible: network groups named", /lan, dmz_net/.test(await afield("Groups").textContent()));
+const vrows = afield("Variables").locator(".envrow");
+check("ansible: vars shown (a list as JSON)", (await vrows.count()) === 2 && (await vrows.nth(1).locator("input").nth(1).inputValue()) === "[80,443]");
+await page.screenshot({ path: `${shots}settings-ansible.png`, fullPage: true });
+
+// form -> draft
+await afield("Playbook").locator("select").selectOption("db.yml");
+check("ansible: playbook picked", (await draftAns()).playbook === "db.yml");
+await afield("Playbook").locator("select").selectOption("");
+check("ansible: default playbook drops playbook:", (await draftAns()).playbook == null);
+await afield("Limit").locator("input").fill("web");
+await afield("Limit").locator("input").blur();
+check("ansible: limit edited", (await draftAns()).limit === "web");
+await arow(0).locator("textarea").fill("- hosts: all\n  tasks: []\n");
+await arow(0).locator("textarea").blur();
+check("ansible: file edited", (await draftAns()).files[0].content === "- hosts: all\n  tasks: []\n");
+await afield("Project files").locator("button:has-text('Add file')").click();
+check("ansible: file added with a relative path", (await draftAns()).files[4]?.path === "file5.yml");
+await arow(4).locator("button.x").click();
+await afield("Project files").locator("input[webkitdirectory]").setInputFiles([
+	{ name: "proj/group_vars/all.yml", mimeType: "text/yaml", buffer: Buffer.from("x: 1\n") },
+]).catch(() => {});
+await grows.nth(0).locator("input.mono").fill("webs");
+await grows.nth(0).locator("input.mono").blur();
+let ga = (await draftAns()).groups;
+check("ansible: group renamed, and in the groups that hold it", JSON.stringify(ga) === JSON.stringify({ webs: ["web1", "web2"], stack: ["webs", "db"] }), JSON.stringify(ga));
+await grows.nth(0).locator(".check:has-text('db') input").check();
+check("ansible: member added", (await draftAns()).groups.webs.includes("db"));
+await afield("Groups").locator("button:has-text('Add group')").click();
+check("ansible: group added", JSON.stringify((await draftAns()).groups.group3) === "[]");
+await grows.nth(2).locator("button.x").click();
+check("ansible: group removed", (await draftAns()).groups.group3 == null);
+await vrows.nth(1).locator("input").nth(1).fill("[8080]");
+await vrows.nth(1).locator("input").nth(1).blur();
+check("ansible: a list var stays a list", JSON.stringify((await draftAns()).vars.ports) === "[8080]");
+await afield("Variables").locator("button:has-text('Add variable')").click();
+await afield("Variables").locator(".envrow").nth(2).locator("input").nth(1).fill("x y");
+await afield("Variables").locator(".envrow").nth(2).locator("input").nth(1).blur();
+check("ansible: var added as text", (await draftAns()).vars.var3 === "x y", JSON.stringify((await draftAns()).vars));
+await page.click("dialog nav [data-section=config]");
+const aout = await settingsYaml();
+const ap = await page.evaluate(async (t) => {
+	const { parseConfig, sameSpec } = await import("/src/config.js");
+	const r = parseConfig(t);
+	return { ok: !!r.spec, problems: r.problems.map((p) => p.message), same: r.spec && sameSpec(r.spec, window.webrange.settings.draft) };
+}, aout);
+check("ansible: the YAML parses with no problems, and is the draft", ap.ok && !ap.problems.length && ap.same, ap.problems.join("; "));
+check("ansible: YAML has the edits, comment kept", /# the project/.test(aout) && /limit: web\n/.test(aout) && /webs:/.test(aout) && /\[ ?webs, db ?\]/.test(aout) && /var3: "?x y"?/.test(aout) && !/playbook:/.test(aout), aout.slice(aout.indexOf("ansible:")));
+// Problems point into the ansible section
+const probs = await page.evaluate(async (t) => {
+	const { parseConfig } = await import("/src/config.js");
+	return parseConfig(t).problems.map((p) => [p.message, p.line]);
+}, ANSIBLE.replace("playbook: site.yml", "playbook: nope.yml").replace("stack: [web, db]", "stack: [web, dbx]").replace("path: db.yml", "path: /db.yml"));
+check("ansible: problems found and located", probs.length === 3 && probs.every(([, l]) => l > 20), JSON.stringify(probs));
 
 await browser.close();
 console.log(ok ? "ALL OK" : "SOME CHECKS FAILED");

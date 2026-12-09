@@ -20,6 +20,8 @@ import { Settings } from "./ui/settings.js";
 import { CtfWindow } from "./ui/ctf-window.js";
 import { showMenu } from "./ui/menu.js";
 import { HostNet, usesHelper } from "./hostnet.js";
+import { targetsOf } from "./ansible.js";
+import { parseDocument } from "../vendor/deps/dist/deps.mjs";
 
 const status = (msg, kind = "") => {
 	const el = $("#status");
@@ -110,6 +112,8 @@ class App {
 		this.config = config;
 		await this.save();
 		for (const n of spec.networks) this.switches.set(n.name, await VirtualSwitch.create(n));
+		// Ansible: the boxes its playbook targets fetch Ansible and run their part at boot (box.js runAnsible).
+		this.ansibleTargets = spec.ansible ? targetsOf(spec, yamlValue) : new Set();
 		const boxes = spec.boxes.map((b, i) => new Box(b, i, this));
 		for (const b of boxes) this.boxes.set(b.name, b);
 		for (const b of boxes) await b.connect();
@@ -347,3 +351,10 @@ app.init().catch((e) => {
 	console.error(e);
 	status(`Error: ${e.message}`, "error");
 });
+
+/** A YAML document's value (throws on syntax errors). */
+function yamlValue(text) {
+	const doc = parseDocument(text);
+	if (doc.errors.length) throw doc.errors[0];
+	return doc.toJS();
+}
