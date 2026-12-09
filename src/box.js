@@ -3,10 +3,11 @@
 // subscribe with box.listeners and read the fields below.
 
 import { RemoteVm } from "./remote-vm.js";
-import { ARCHES, normalizeArch } from "./arch.js";
+import { ARCHES, QEMU_BINFMT, normalizeArch } from "./arch.js";
 import { OciFs } from "./oci-fs.js";
 import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fileMode, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
+import { Builds } from "./build/builder.js";
 import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
@@ -112,21 +113,6 @@ const CHUNK = 48 * 1024;
 /** Where a container image box's root is, in its Alpine host (an overlay over /webrange/image). */
 const IMAGE_ROOT = "/webrange/c";
 const ENTER = "/opt/webrange/enter";
-/**
- * Foreign machines' binaries in an image, run through qemu-user from the
- * Nix store (pin "qemu-user"): binfmt_misc magic and mask per Docker arch,
- * the same as unkernel's own /etc/kw-binfmt.sh and qemu's qemu-binfmt-conf.sh.
- */
-const QEMU_BINFMT = {
-	amd64: ["x86_64", "\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00",
-		"\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
-	386: ["i386", "\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x03\\x00",
-		"\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
-	arm: ["arm", "\\x7fELF\\x01\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x28\\x00",
-		"\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
-	riscv64: ["riscv64", "\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\xf3\\x00",
-		"\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff"],
-};
 
 export class Box {
 	/**
@@ -188,9 +174,19 @@ export class Box {
 		return cpu;
 	}
 
+	/** Whether the box runs a container image: pulled (`image:`) or built from a Dockerfile (`build:`). */
+	get isImage() {
+		return !!(this.spec.image || this.spec.build);
+	}
+
+	/** The image's name for messages: its reference, or "the image built from its Dockerfile". */
+	get imageName() {
+		return this.spec.image ?? "the built image";
+	}
+
 	/** Where the box's root is in its Alpine host: "" for plain boxes, the image's root for image boxes. */
 	get root() {
-		return this.spec.image ? IMAGE_ROOT : "";
+		return this.isImage ? IMAGE_ROOT : "";
 	}
 
 	/**
@@ -224,7 +220,7 @@ export class Box {
 
 	/** A login shell on a new pty: the distro's, or the image's for image boxes. */
 	spawnShell(options = {}) {
-		if (!this.spec.image) return this.vm.spawn(undefined, undefined, options);
+		if (!this.isImage) return this.vm.spawn(undefined, undefined, options);
 		return this.vm.spawn(ENTER, [...this.enterArgs(), "-l"], { ...options, user: "root" });
 	}
 
@@ -281,7 +277,8 @@ export class Box {
 		// The kernel runs in its own Web Worker (box-worker.js for arm64,
 		// qemu-worker.js for amd64), with the shared Nix store at /nix/store.
 		let image;
-		if (this.spec.image) {
+		if (this.spec.build) await this.buildImage();
+		else if (this.spec.image) {
 			this.setState("pulling");
 			try {
 				this.image = await this.range.images.pull(this.spec.image, this.wantPlatform, (pr) => {
@@ -293,11 +290,13 @@ export class Box {
 			} finally {
 				this.progress = null;
 			}
+		}
+		if (this.isImage) {
 			this.setState("booting");
 			image = { layers: this.image.layers, memory: this.image.memory, created: Date.parse(this.image.config?.created ?? "") || undefined };
 			const imgArch = normalizeArch(this.image.platform?.architecture);
 			if (this.arch !== "arm64" && imgArch !== this.arch)
-				throw new Error(`${this.spec.image} has no ${this.arch} image (got ${this.image.platform?.architecture}); use an arm64 box for it`);
+				throw new Error(`${this.imageName} has no ${this.arch} image (got ${this.image.platform?.architecture}); use an arm64 box for it`);
 			if (this.archInfo.engine === "qemu") {
 				// QEMU's 9p serves only its in-memory file system: hand over the merged image as entries.
 				const { entries, owners } = await (await OciFs.open(image)).entries();
@@ -334,7 +333,7 @@ export class Box {
 		await sh("/usr/lib/kw/net wait");
 		await sh(`hostname ${this.name} && echo ${this.name} > /etc/hostname`);
 		await this.configureNetwork();
-		if (this.spec.image) await this.layOutImage();
+		if (this.isImage) await this.layOutImage();
 		// Every box of the range resolves by name.
 		const hosts = this.range.spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`)).join("\n");
 		await sh(`printf '%s\\n' ${shq(hosts)} >> /etc/hosts`);
@@ -347,16 +346,46 @@ export class Box {
 		await Promise.all([gui && this.installSystem(), this.installPackages([...this.packages.keys()])]);
 		// The range's files: after packages (a file wins over a package's link), before the image's command and init.
 		await this.writeFiles();
+		if (this.buildLog) await this.writeFiles([{ path: "/var/log/webrange-build.log", content: `${this.buildLog.join("\n")}\n` }]);
 		// Ansible: after packages and files, before the image's command and init (which may start what it set up).
 		if (this.provision?.state === "queued") await this.runAnsible();
-		if (this.spec.image) await this.startImage();
+		if (this.isImage) await this.startImage();
 		this.setState("running");
 		if (this.spec.init) {
 			// Detached into its own session so services it starts outlive the exec.
 			// In an image box it runs inside the image, as root (with the host's sh if the image has none).
 			const inner = `setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`;
-			const r = this.spec.image && this.imageHasSh ? await this.enterSh(inner) : await sh(inner);
+			const r = this.isImage && this.imageHasSh ? await this.enterSh(inner) : await sh(inner);
 			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
+		}
+	}
+
+	/**
+	 * The box's `build:`: its image built from the Dockerfile (build/builder.js),
+	 * or taken from the build cache. `build` holds the progress for the UI:
+	 * { step, total, text, cached, output }, and `buildLog` the build's lines
+	 * (written to /var/log/webrange-build.log inside the image once it runs).
+	 */
+	async buildImage() {
+		this.setState("building");
+		this.build = { step: 0, total: 0, text: "Reading the Dockerfile" };
+		this.changed();
+		this.range.builds ??= new Builds(this.range);
+		try {
+			const r = await this.range.builds.build(this.spec.build, this.wantPlatform, {
+				name: this.name,
+				onStatus: (st) => {
+					this.build = { ...this.build, ...st };
+					if (st.output === undefined && st.step != null) this.build.output = null;
+					this.changed();
+				},
+			});
+			this.image = r.image;
+			this.buildLog = r.log;
+		} catch (e) {
+			throw new Error(`building: ${e.message}`);
+		} finally {
+			this.build = null;
 		}
 	}
 
@@ -413,7 +442,7 @@ export class Box {
 	/** Run another machine's binaries through qemu-user from the Nix store. */
 	async emulate(arch) {
 		const fmt = QEMU_BINFMT[arch];
-		if (!fmt) throw new Error(`${this.spec.image} is built for ${arch}, which boxes can't run`);
+		if (!fmt) throw new Error(`${this.imageName} is built for ${arch}, which boxes can't run`);
 		const [qarch, magic, mask] = fmt;
 		this.emulated = arch;
 		const store = this.range.store;
@@ -508,7 +537,7 @@ export class Box {
 		const ans = spec.ansible;
 		const text = (path, content, mode) => ({ path: `${ANSIBLE_DIR}/${path}`, content, ...(mode ? { mode } : {}) });
 		// Ansible runs its modules with /bin/sh: an image without one can't be provisioned.
-		if (this.spec.image && !this.imageHasSh) return set({ state: "failed", error: `${this.spec.image} has no /bin/sh, which Ansible needs` });
+		if (this.isImage && !this.imageHasSh) return set({ state: "failed", error: `${this.imageName} has no /bin/sh, which Ansible needs` });
 		set({ state: "running", error: undefined, recap: undefined });
 		this.setState("provisioning");
 		await this.sh(`rm -rf ${this.root}${ANSIBLE_DIR}`);
@@ -519,7 +548,7 @@ export class Box {
 		]);
 		const cmd = runCommand(spec, this.name);
 		const started = Date.now();
-		const r = this.spec.image ? await this.enterSh(cmd) : await this.sh(cmd);
+		const r = this.isImage ? await this.enterSh(cmd) : await this.sh(cmd);
 		const tail = (await this.sh(`tail -n 40 ${this.root}${ANSIBLE_LOG}`)).stdout ?? "";
 		const recap = /^\S+\s+:\s+(ok=.*)$/m.exec(tail.slice(tail.lastIndexOf("PLAY RECAP")))?.[1]?.replace(/\s+/g, " ").trim();
 		const secs = Math.round((Date.now() - started) / 1000);

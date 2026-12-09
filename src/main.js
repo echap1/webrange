@@ -162,6 +162,8 @@ class App {
 		for (const w of [...this.windows]) w.close();
 		for (const w of [...this.browsers]) w.close();
 		for (const b of this.boxes.values()) b.stop();
+		this.builds?.stop();
+		this.builds = null;
 		this.hostNet?.stop();
 		this.hostNet = null;
 		this.windows.clear();

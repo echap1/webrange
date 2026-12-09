@@ -118,6 +118,17 @@ export const SCHEMA = {
 			name: { ...str, doc: "Hostname: lowercase letters, digits and dashes." },
 			distro: { ...str, enum: ["alpine"], doc: "Base system (default alpine, the only one). Image boxes run their image on top of it." },
 			image: { ...str, doc: "A container image to run as the box, e.g. nginx:alpine or ghcr.io/owner/name:tag (Docker Hub by default). Its command runs as the box's service; terminals open in it." },
+			build: { type: "map", required: ["dockerfile"], map: {
+				dockerfile: { ...str, doc: "The Dockerfile's text (use | for several lines). Every instruction works: multi-stage builds, ARG, COPY --from, ADD, heredocs. RUN steps run in a builder box and reach the internet through the site's build egress." },
+				context: { type: "list", of: { type: "map", required: ["path"], map: {
+					path: { ...str, doc: "Its path in the build context, relative, e.g. app.py or src/main.c (what COPY and ADD name)." },
+					content: { ...str, doc: "The file's text (use | for several lines)." },
+					base64: { ...str, doc: "Instead of content: the file's bytes as base64, for binary files." },
+					mode: { ...str, pattern: /^[0-7]{3,4}$/, hint: 'an octal mode like "644" or "0755"', doc: 'Permissions in octal (default 644), e.g. "755" for a script COPY should keep executable.' },
+				} }, doc: "The build context: the files COPY and ADD take. They travel in the link, so keep them small." },
+				args: { type: "map", any: true, doc: "Build args (like docker build --build-arg), one NAME: value per line, for the Dockerfile's ARGs." },
+				target: { ...str, doc: "The stage to build (like --target); default the last." },
+			}, doc: "Instead of image: build the box's image from a Dockerfile, in the page. Each step's result is cached in this browser like pulled layers, so the build runs once and a changed step reruns only from there. Its command, user and environment are the box's service, as with image:." },
 			arch: { ...str, enum: ["arm64", "amd64", "aarch64", "x86_64", "x86"], doc: "CPU: arm64 (default; also aarch64: unkernel, boots in seconds) or amd64 (also x86_64, x86: an x86-64 PC under QEMU, slower, runs x86 binaries). GUI apps need arm64." },
 			env: { type: "map", any: true, doc: "Image boxes: environment for the image's command, terminals and init (like docker run -e), one NAME: value per line, e.g. MARIADB_ROOT_PASSWORD: secret. Wins over the image's own." },
 			command: { type: "args", doc: "Image boxes: the command instead of the image's CMD (its ENTRYPOINT stays): a list of arguments, e.g. [nginx, -g, daemon off;], or a string run with sh -c." },
@@ -160,6 +171,27 @@ export const EXAMPLES = [
     image: nginx:alpine
     command: [nginx, -g, daemon off;]
     # command: "nginx -g 'daemon off;'"   # same, through sh -c` },
+	{ title: "Dockerfile build", doc: "Builds the box's image from a Dockerfile (RUN steps can download), cached step by step in this browser, then runs it like image:.", yaml: `  - name: app
+    build:
+      dockerfile: |
+        FROM python:3.12-alpine
+        RUN pip install flask
+        COPY app.py /app/
+        WORKDIR /app
+        CMD ["python", "app.py"]
+      context:
+        - path: app.py
+          content: |
+            from flask import Flask
+            app = Flask(__name__)
+            @app.get("/")
+            def hi():
+                return "hello from a built image\\n"
+            app.run(host="0.0.0.0", port=80)
+    memoryMiB: 512
+    nics:
+      - net: lan
+        ip: 10.10.0.40` },
 	{ title: "x86-64 box", doc: "An emulated PC (QEMU) for x86-only programs. platform: picks an image's x86 build on an arm64 box instead.", yaml: `  - name: legacy
     arch: amd64
     packages:

@@ -5,7 +5,8 @@
 //
 //   Boxes     add / remove boxes; per box every key the config has: name,
 //             colour, network cards and routing, container image (and its
-//             command, environment and platform), CPU (arm64 or amd64),
+//             command, environment and platform) or Dockerfile build (its
+//             Dockerfile, context files, args, target), CPU (arm64 or amd64),
 //             base system, memory, Nix packages, files, startup script
 //   Networks  add / remove networks and set their subnets and host LAN; the
 //             local helper's address and port forwards (Your computer)
@@ -422,10 +423,11 @@ export class Settings {
 				h("small", {}, nics.length > 1
 					? "Other boxes reach these networks through routing boxes automatically."
 					: "One card per network. Add a second to make this box a router between networks.")),
-			field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
+			!b.build && field("Container image", h("input", { value: b.image ?? "", className: "mono", spellcheck: false, placeholder: "none: plain Alpine (e.g. nginx:alpine, ghcr.io/owner/name:tag)",
 				oninput: (e) => { b.image = e.target.value.trim() || undefined; }, onchange: rerender }),
 				"Runs a Docker/OCI image as this box: its command is the box's service, and terminals, packages and the startup script are inside it. Pulled once through the site's registry proxy and kept in this browser. Images for the box's CPU run natively; others (see Platform) run through qemu-user."),
-			(b.image || b.command != null || b.env || b.platform) && this.imageOptions(b),
+			!b.image && this.buildField(b),
+			(b.image || b.build || b.command != null || b.env || b.platform) && this.imageOptions(b),
 			h("div", { className: "row" },
 				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value === "arm64" ? undefined : e.target.value; rerender(); } },
 					Object.entries(ARCHES).map(([a, info]) => h("option", { value: a, selected: (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
@@ -435,7 +437,7 @@ export class Settings {
 				this.memoryField(b, field),
 				field("Base system", h("select", { onchange: (e) => { b.distro = e.target.value; rerender(); } },
 					[...new Set(["alpine", b.distro ?? "alpine"])].map((d) => h("option", { value: d, selected: (b.distro ?? "alpine") === d }, d === "alpine" ? "Alpine Linux" : d))),
-					b.image ? "The box's own system, under the image." : "Alpine is the only one for now.")),
+					b.image || b.build ? "The box's own system, under the image." : "Alpine is the only one for now.")),
 			field("Nix packages", h("div", { className: "pkgfield" },
 				h("div", { className: "chips" },
 					(b.packages ?? []).map((p) => this.chip(b, p)),
@@ -462,12 +464,26 @@ export class Settings {
 	 * else base64:.
 	 */
 	filesField(b, { ansible = false } = {}) {
-		const rerender = () => this.render();
 		const files = b.files ?? [];
 		const setFiles = (list) => {
 			if (list.length) b.files = list;
 			else delete b.files;
 		};
+		const editor = this.filesEditor(files, setFiles, ansible ? { relative: true, ext: ".yml", folder: true } : {});
+		if (ansible) return h("div", { className: "field" }, h("span", {}, "Project files"), editor,
+			h("small", {}, "The playbook and everything beside it, at paths relative to the project: roles/web/tasks/main.yml, templates/, group_vars/all.yml, ansible.cfg. Each box the playbook targets gets a copy in /etc/webrange/ansible. They travel in the range link, so keep them small."));
+		return h("div", { className: "field" }, h("span", {}, "Files"), editor,
+			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small.`));
+	}
+
+	/**
+	 * A list of files (a box's files:, an Ansible project's, a build's
+	 * context:): rows of path, mode, owner (absolute paths only) and bytes.
+	 * `relative`: paths relative to a folder, no owner; `ext` for new files'
+	 * names; `folder`: an Add folder button. `setFiles(list)` stores it.
+	 */
+	filesEditor(files, setFiles, { relative = false, ext = "", folder = false } = {}) {
+		const rerender = () => this.render();
 		const opt = (f, k, v) => {
 			if (v) f[k] = v;
 			else delete f[k];
@@ -488,7 +504,7 @@ export class Settings {
 				delete f.base64;
 				if (t != null) { if (t) f.content = t; }
 				else f.base64 = bytesToBase64(data, 76);
-				if (!f.path || /^(\/root\/)?file\d+(\.yml)?$/.test(f.path)) f.path = ansible ? file.name : `/root/${file.name}`;
+				if (!f.path || /^(\/root\/)?file\d+(\.yml)?$/.test(f.path)) f.path = relative ? file.name : `/root/${file.name}`;
 				rerender();
 			} });
 			const setKind = (kind) => {
@@ -503,12 +519,12 @@ export class Settings {
 				rerender();
 			};
 			return h("div", { className: "filerow" },
-				h("div", { className: ansible ? "filehead noowner" : "filehead" },
-					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: ansible ? "relative/path.yml" : "/absolute/path", "aria-label": "Path",
+				h("div", { className: relative ? "filehead noowner" : "filehead" },
+					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: relative ? `relative/path${ext}` : "/absolute/path", "aria-label": "Path",
 						oninput: (e) => { f.path = e.target.value.trim(); }, onchange: rerender }),
 					h("input", { value: f.mode ?? "", className: "mono mode", spellcheck: false, placeholder: "644", title: "Mode, in octal (default 644)", "aria-label": "Mode",
 						onchange: (e) => { opt(f, "mode", e.target.value.trim()); rerender(); } }),
-					!ansible && h("input", { value: f.owner ?? "", className: "mono owner", spellcheck: false, placeholder: "root", title: "Owner: user or user:group (default root)", "aria-label": "Owner",
+					!relative && h("input", { value: f.owner ?? "", className: "mono owner", spellcheck: false, placeholder: "root", title: "Owner: user or user:group (default root)", "aria-label": "Owner",
 						onchange: (e) => { opt(f, "owner", e.target.value.trim()); rerender(); } }),
 					h("button", { className: "x", title: `Remove ${f.path || "file"}`, onclick: () => { setFiles(files.filter((_, j) => j !== i)); rerender(); } }, "×")),
 				h("div", { className: "filebar" },
@@ -525,13 +541,13 @@ export class Settings {
 		};
 		const addFile = () => {
 			let n = files.length + 1;
-			const name = (i) => (ansible ? `file${i}.yml` : `/root/file${i}`);
+			const name = (k) => (relative ? `file${k}${ext}` : `/root/file${k}`);
 			while (files.some((f) => f.path === name(n))) n++;
 			setFiles([...files, { path: name(n) }]);
 			rerender();
 		};
-		// The Ansible project: a whole folder at once (roles/, templates/, group_vars/ ...), each file at its path in it.
-		const folder = ansible && h("input", { type: "file", hidden: true, webkitdirectory: true, multiple: true, onchange: async (e) => {
+		// A whole folder at once (an Ansible project's roles/, templates/ ...), each file at its path in it.
+		const pickFolder = folder && h("input", { type: "file", hidden: true, webkitdirectory: true, multiple: true, onchange: async (e) => {
 			const picked = [...e.target.files];
 			if (!picked.length) return;
 			const list = [...files];
@@ -548,14 +564,62 @@ export class Settings {
 			setFiles(list);
 			rerender();
 		} });
-		if (ansible) return h("div", { className: "field" }, h("span", {}, "Project files"),
-			h("div", { className: "files" }, files.map(fileRow), h("div", { className: "inline" },
-				h("button", { onclick: addFile }, "+ Add file"),
-				h("button", { title: "Add every file in a folder on your computer, at its path in the folder", onclick: () => folder.click() }, "Add folder…"), folder)),
-			h("small", {}, "The playbook and everything beside it, at paths relative to the project: roles/web/tasks/main.yml, templates/, group_vars/all.yml, ansible.cfg. Each box the playbook targets gets a copy in /etc/webrange/ansible. They travel in the range link, so keep them small."));
-		return h("div", { className: "field" }, h("span", {}, "Files"),
-			h("div", { className: "files" }, files.map(fileRow), h("div", {}, h("button", { onclick: addFile }, "+ Add file"))),
-			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small.`));
+		return h("div", { className: "files" }, files.map(fileRow), h("div", { className: "inline" },
+			h("button", { onclick: addFile }, "+ Add file"),
+			folder && h("button", { title: "Add every file in a folder on your computer, at its path in the folder", onclick: () => pickFolder.click() }, "Add folder…"), pickFolder || null));
+	}
+
+	/** A box's `build:`: its Dockerfile, build context, build args and target stage (or a button to start one). */
+	buildField(b) {
+		const rerender = () => this.render();
+		const field = (label, control, help) => h("label", { className: "field" }, h("span", {}, label), control, help && h("small", {}, help));
+		if (!b.build) {
+			return h("div", { className: "field" }, h("span", {}, "Dockerfile build"),
+				h("div", {}, h("button", { onclick: () => {
+					delete b.image;
+					b.build = { dockerfile: "FROM alpine:3.20\nRUN echo built > /built.txt\nCMD [\"sleep\", \"infinity\"]\n" };
+					rerender();
+				} }, "Build the image from a Dockerfile…")),
+				h("small", {}, "Instead of pulling an image, build one in the page from a Dockerfile and its files."));
+		}
+		const bd = b.build;
+		const args = Object.entries(bd.args ?? {});
+		const setArgs = (pairs) => {
+			if (pairs.length) bd.args = Object.fromEntries(pairs);
+			else delete bd.args;
+		};
+		const argRow = ([k, v], i) => h("div", { className: "envrow argrow" },
+			h("input", { value: k, className: "mono", spellcheck: false, placeholder: "NAME", "aria-label": "Build arg name",
+				onchange: (e) => { const p = Object.entries(bd.args ?? {}); p[i][0] = e.target.value.trim(); setArgs(p); rerender(); } }),
+			h("span", { className: "eq" }, "="),
+			h("input", { value: v, className: "mono", spellcheck: false, "aria-label": `${k} value`,
+				oninput: (e) => { bd.args[k] = e.target.value; }, onchange: rerender }),
+			h("button", { className: "x", title: `Remove ${k}`, onclick: () => { setArgs(Object.entries(bd.args).filter((_, j) => j !== i)); rerender(); } }, "×"));
+		const addArg = () => {
+			let n = args.length + 1;
+			while (bd.args?.[`ARG${n}`] != null) n++;
+			bd.args = { ...(bd.args ?? {}), [`ARG${n}`]: "" };
+			rerender();
+		};
+		return h("div", { className: "buildopts" },
+			field("Dockerfile", h("textarea", { rows: Math.min(16, Math.max(5, (bd.dockerfile ?? "").split("\n").length + 1)), className: "mono", spellcheck: false, value: bd.dockerfile ?? "",
+				oninput: (e) => { bd.dockerfile = e.target.value; }, onchange: rerender }),
+				"Built in the page, step by step, each step cached in this browser like pulled layers: the build runs once, and a change reruns it from the changed step. RUN steps reach the internet through this site's build egress; the result runs like a pulled image."),
+			h("div", { className: "field ctxfiles" }, h("span", {}, "Build context"),
+				this.filesEditor(bd.context ?? [], (list) => {
+					if (list.length) bd.context = list;
+					else delete bd.context;
+				}, { relative: true, folder: true }),
+				h("small", {}, "The files COPY and ADD take, by their path in the context (app.py, src/main.c). They travel in the range link, so keep them small.")),
+			h("div", { className: "row" },
+				h("div", { className: "field" }, h("span", {}, "Build args"),
+					h("div", { className: "envs" }, args.map(argRow), h("div", {}, h("button", { onclick: addArg }, "+ Add build arg"))),
+					h("small", {}, "Values for the Dockerfile's ARGs, like docker build --build-arg.")),
+				field("Target stage", h("input", { value: bd.target ?? "", className: "mono", spellcheck: false, placeholder: "the last stage",
+					oninput: (e) => { bd.target = e.target.value.trim() || undefined; }, onchange: rerender }),
+					"The stage to build, like docker build --target.")),
+			h("div", {}, h("button", { onclick: () => { delete b.build; rerender(); } }, "Stop building: plain box or pulled image")),
+		);
 	}
 
 	/** Memory: the usual sizes, or any 64–4096 MiB (a size the config sets that isn't in the list is offered as itself). */

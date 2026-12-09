@@ -19,7 +19,9 @@ What a range can have:
   `openssh`, `python3`, `wireshark`, ...), downloaded once into a shared
   store in the browser.
 - **Docker / OCI images as boxes** (`image: nginx:alpine`), pulled
-  straight from the registry by the page.
+  straight from the registry by the page, or **built from a Dockerfile**
+  in the page (`build:`), `RUN` steps online, each step cached like
+  pulled layers.
 - **GUI apps** such as Wireshark and xterm, opening as windows on the page,
   with **Vulkan** through the browser's WebGPU.
 - **Web browser windows** per box: a page loads as if a browser ran in
@@ -211,6 +213,7 @@ Each box:
 | `env` | | Image boxes: environment variables for the image's command, terminals and `init` (like `docker run -e`). |
 | `command` | | Image boxes: replaces the image's `CMD` (its `ENTRYPOINT` stays). A list of arguments, or a string run with `sh -c`. |
 | `platform` | the box's arch | Image boxes: which platform of a multi-platform image to run, e.g. `amd64`, `linux/arm/v7`. |
+| `build` | | Instead of `image`: build the box's image from a Dockerfile, `{ dockerfile, context, args, target }`. See [Building from a Dockerfile](#building-from-a-dockerfile). |
 | `hostLan` | its networks' | `true`, `false` or a list of CIDRs: whether this box reaches your computer's LAN (through the local helper). Wins over its networks' `hostLan`. |
 
 Unknown keys are warnings (with a "did you mean" hint), never errors.
@@ -219,7 +222,8 @@ errors, marked on their line in the config editor.
 
 By default there is no outside network: boxes reach each other, not your
 LAN or the internet. Nix packages and images are downloaded by the page,
-not by the boxes. To let boxes reach your own network, see
+not by the boxes (and a Dockerfile build's `RUN` steps run in a builder
+box of their own, not in the range). To let boxes reach your own network, see
 [Host LAN and port forwards](#host-lan-and-port-forwards-local-helper).
 
 ### Files
@@ -425,6 +429,72 @@ image boxes keep whatever package manager their image ships.
   image's amd64 build on the x86 QEMU engine instead, a whole x86 machine
   (boots in minutes, not seconds).
 
+### Building from a Dockerfile
+
+Instead of `image:`, a box can build its image from a Dockerfile, in the
+page, the way `docker build` does:
+
+```yaml
+  - name: app
+    build:
+      dockerfile: |
+        FROM python:3.12-alpine
+        RUN pip install flask
+        COPY app.py /app/
+        WORKDIR /app
+        CMD ["python", "app.py"]
+      context:                           # the build context: what COPY and ADD take
+        - path: app.py
+          content: |
+            from flask import Flask
+            ...
+      args: { FLASK_VERSION: "3.1" }     # like --build-arg (optional)
+      target: release                    # like --target (optional; default the last stage)
+    nics: [{ net: lan, ip: 10.10.0.40 }]
+```
+
+The built image then runs like a pulled one: its `CMD` / `ENTRYPOINT` as
+the box's service, as its `USER`, in its `WORKDIR`, and `env`, `command`,
+`platform`, `files`, packages and `init` work the same. Settings > Boxes
+edits the Dockerfile, its context files (text or uploaded), build args and
+target. Importers turn the Dockerfiles they find (compose `build:`,
+`image: .` challenges, a lone Dockerfile) into `build:`.
+
+- **What it does:** every instruction. Multi-stage builds (`FROM ... AS`,
+  `COPY --from=` a stage or an image, `--target`), `ARG` (global ones in
+  `FROM`, build args, `TARGETARCH` and the other platform args), `ENV`,
+  `RUN` (shell and exec form, heredocs), `COPY` and `ADD` from the context
+  (files, directories, globs, `--chown`, `--chmod`, `COPY <<EOF`), `ADD`
+  of local archives (unpacked) and of URLs, `WORKDIR`, `USER`, `SHELL`,
+  `CMD`, `ENTRYPOINT`, `EXPOSE`, `LABEL`, `VOLUME`, `STOPSIGNAL`, parser
+  directives (`# escape=`) and line continuations.
+- **Where it runs:** in a builder box: an arm64 box of its own (not in
+  the range), booted for the build and stopped after it. Each step that
+  changes files (`RUN`, `COPY`, `ADD`, `WORKDIR`) runs in an overlay over
+  the image so far; what it changed becomes the step's layer, with
+  Docker's whiteouts for deleted files (`nix/enter/ovltar.c`). Images for
+  other machines (an amd64-only base) run their `RUN` steps through
+  qemu-user, as image boxes do. The sidebar shows the step it's on and the
+  last lines of its output; the whole log is in the box at
+  `/var/log/webrange-build.log`.
+- **The internet:** `RUN` steps reach it through the site's **build
+  egress**, a WebSocket that `nix run` and `scripts/serve.mjs` serve at
+  `/_egress` (`scripts/egress.mjs`), named by `<meta
+  name="webrange-build-egress">` in `index.html`. The builder's DNS is
+  answered in the page with placeholder addresses, and a connection to
+  one goes out by name, so the server resolves it (or hands it to its
+  `HTTPS_PROXY`). It only connects to public addresses
+  (`WEBRANGE_EGRESS_ALLOW_PRIVATE=1` allows your LAN too), only for pages
+  from its own origin, and `WEBRANGE_EGRESS=0` turns it off. Range boxes
+  never use it.
+- **The cache:** each step has an id, the hash of the step before it and
+  what the step does (its command and environment, or the files it copies,
+  by content). A step whose id was built before isn't run again: its
+  layer, kept in OPFS beside pulled layers, is reused. So a range builds
+  once, a reload boots it with no builder at all, and a change in the
+  Dockerfile reruns it from the changed step on, the way `docker build`
+  reuses its layer cache. Settings > Storage > Clear images clears it.
+
 ## GUI apps and Vulkan
 
 Add a GUI program to an arm64 box's packages and run it from its
@@ -619,14 +689,16 @@ proxy, which relays `api.github.com`, `raw.githubusercontent.com` and
 | containerlab | `*.clab.yml` | Nodes, each link as a two-box network, addresses from `ip addr add` in `exec`, other `exec` commands, images of `linux` nodes. |
 | Dockerfile | `Dockerfile` | One box (below). |
 
-**Dockerfiles** are translated, not built (a browser can't run a build):
-`FROM` is the box's image, `COPY`/`ADD` from the imported files become box
-files, `ENV` its environment, `apt`/`apk`/`yum`/`dnf` installs Nix packages
-(names guessed from the distro's), other `RUN` steps and `WORKDIR`/`USER`/
-`CMD` its startup script. `RUN` steps that download (pip, npm, curl, git)
-can't run without the internet and are left as comments. Jail images
-(kCTF's nsjail image, `pwn.red/jail`) become the system they jail, with
-`socat` on the same port and no sandbox.
+**Dockerfiles** are built for real: the box gets a `build:` with the
+Dockerfile and the context files its `COPY` and `ADD` steps take (less
+what `.dockerignore` leaves out), and compose's build `args` and `target`
+(see [Building from a Dockerfile](#building-from-a-dockerfile)). Jail
+images (kCTF's nsjail image, `pwn.red/jail`) are the exception, since a
+box can't give nsjail the namespaces it wants: they are translated
+instead, into the system they jail with `socat` on the same port and no
+sandbox (`FROM` is the box's image, `COPY` / `ADD` box files, distro
+package installs Nix packages, other `RUN` steps and the `CMD` its startup
+script).
 
 What none of them get: Windows machines (KYPO, Vagrant and Ludus images),
 per-player flags generated at deploy time (KYPO variant answers, CTFd
@@ -737,6 +809,12 @@ common one does).
   relays GET/HEAD to an allowlist of registry hosts
   (`WEBRANGE_REGISTRY_HOSTS` adds more, comma-separated), drops the token
   on CDN redirects, and needs no trust: the page checks every digest.
+- **Dockerfile builds** need the build egress for `RUN` steps that
+  download. A static host has none: builds still work there, but their
+  `RUN` steps have no internet. Serve the site with `scripts/serve.mjs`
+  (or `nix run`) where builds should download, or point
+  `<meta name="webrange-build-egress">` at a server that runs
+  `scripts/egress.mjs`.
 
 ### Tests
 
@@ -756,6 +834,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port; tabs (window.open, _blank, +, ×), zoom per site from keys pressed in the page, find with counts, view source with find, attachment and download-attribute downloads, history search and history kept after the window closes. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
+| `node scripts/build.mjs` | Dockerfile builds: a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
 | `node scripts/library.mjs` | Challenge library: a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
@@ -923,6 +1002,23 @@ and the guest control channel to the console.
   hook for running container images on amd64 boxes (container image boxes
   run on the arm64 engine for now, amd64 images through qemu-user). `WEBRANGE_DEBUG = 1` in the page before it loads
   traces the guest's boot and the control channel to the console.
+- **Dockerfile builds** (`src/build/`, `scripts/egress.mjs`,
+  `nix/enter/ovltar.c`). `builder.js` parses the Dockerfile
+  (`dockerfile.js`: continuations, heredocs, flags, ARG scoping and
+  variable substitution as BuildKit does), works out the stages the target
+  needs, and runs them in order. Config instructions change the image
+  config and roll the step id; steps that change files are looked up by
+  their id in `webrange-oci-v1/builds/` and, if missing, run in a builder
+  box (unkernel, 2 GiB, on a switch of its own). The stage's layers so far
+  are served into it over 9p (`mount-image`, the same `OciFs` image boxes
+  use) as the bottom of an overlay, with each step's upper directory
+  stacked on top once it's done; the build context is a read-only
+  in-memory file system (`mount-files`), and the guest writes each step's
+  layer tar into `/webrange/io`, which the page reads and stores like a
+  pulled layer (`ImageStore.putLayer`, keyed by its SHA-256). The builder's
+  network (`build/net.js`) is `hostnet.js`'s gateway pointed at the
+  site's egress, answering DNS itself with placeholders in 198.18.0.0/15
+  that go out as names.
 - **Container images** (`src/oci.js`, `src/oci-fs.js`, `src/tar.js`,
   `nix/enter`). A box with `image: nginx:alpine` (any Docker Hub, ghcr.io,
   quay.io, ECR Public, MCR, GCR/Artifact Registry or GitLab reference, by
@@ -1049,6 +1145,13 @@ and the guest control channel to the console.
   `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
   arm64 build, such as `mariadb:11`, which runs natively, or use
   `arch: amd64`).
+- **Dockerfile builds**: `RUN --mount` (cache, secret and bind mounts)
+  is ignored, `ONBUILD` triggers are recorded but never run, and
+  `HEALTHCHECK` does nothing. Extended attributes (file capabilities)
+  don't survive into a step's layer. A `RUN` step runs as root in a chroot
+  in the builder box, without namespaces, so builds that need privileges
+  beyond that (nested containers, mounting) fail. `ADD <url>` is cached by
+  its URL, not checked again. Builds run one at a time, in a 2 GiB builder.
 - **amd64 boxes** cold-boot (BIOS, kernel, module probing): about a
   minute to a shell in headless Chromium. Resuming a migration snapshot,
   as Trynix does, would cut that to seconds, but needs a native build of

@@ -34,6 +34,9 @@
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
 //               {t:"gui-send", id, data} {t:"gui-close", id} {t:"vk-status", id} {t:"vk-image", id, ref}
 //               {t:"tcp-open", id, host, port, tls?, servername?} {t:"tcp-send", id, data} {t:"tcp-shut", id} {t:"tcp-close", id}
+//               {t:"io-read", id, path}  (opts.io: the guest's /webrange/io, Dockerfile builds)
+//               {t:"mount-files", id, path, files: [{ path, data, mode }]}   (files for the guest, read-only, at runtime)
+//               {t:"mount-image", id, path, image} {t:"unmount", id, path}          (an image's layers, read-only, at runtime)
 // Messages out: {t:"booted", vk} {t:"boot-error", message} {t:"frame", nic, buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
@@ -47,6 +50,11 @@ import { segmentTcp } from "./segment.js";
 
 let vm = null;
 let store = null;
+/** opts.io's file system (Dockerfile builds), and the image mounts made at runtime: path -> Mount. */
+let io = null;
+const runtimeMounts = new Map();
+let fsError = null;
+let vmSdk = null;
 const pendingStore = [];
 const ptys = new Map();
 const post = (msg, transfer = []) => self.postMessage(msg, transfer);
@@ -188,6 +196,7 @@ const nics = [port];
 let vkAdapter = false;
 
 async function boot(opts) {
+	vmSdk = opts.sdk;
 	const { createKernel, FsError, MemoryFs } = await import(opts.sdk);
 	vkAdapter = !!opts.vk && !!(await globalThis.navigator?.gpu?.requestAdapter().catch(() => null));
 	port.segment = !!opts.segment;
@@ -207,6 +216,11 @@ async function boot(opts) {
 		"/opt/webrange": { fs: tools, readOnly: true },
 	};
 	if (opts.image) mounts["/webrange/image"] = { fs: await OciFs.open(opts.image, (code) => new FsError(code)), readOnly: true, requestTimeout: 0 };
+	fsError = (code) => new FsError(code);
+	if (opts.io) {
+		io = new MemoryFs();
+		mounts["/webrange/io"] = { fs: io, requestTimeout: 0 };
+	}
 	vm = await createKernel({
 		distro: opts.distro,
 		net: opts.mac ? port : undefined,
@@ -299,6 +313,44 @@ self.onmessage = async ({ data: m }) => {
 			post({ t: "exec-done", id: m.id, result: bm }, bm ? [bm] : []);
 			break;
 		}
+		case "mount-files":
+			// Files for the guest (a build's context): a file system of their own, filled, then mounted read-only.
+			try {
+				const { MemoryFs } = await import(vmSdk);
+				const fs = new MemoryFs();
+				for (const f of m.files) fs.writeFile(f.path, new Uint8Array(f.data), { mode: f.mode ?? 0o644 });
+				runtimeMounts.set(m.path, await vm.mount(m.path, fs, { readOnly: true, requestTimeout: 0 }));
+				post({ t: "exec-done", id: m.id, result: true });
+			} catch (e) {
+				post({ t: "exec-done", id: m.id, error: `mounting ${m.path}: ${e?.message ?? e}` });
+			}
+			break;
+		case "io-read":
+			try {
+				const buf = io.readFile(m.path).buffer;
+				post({ t: "exec-done", id: m.id, result: buf }, [buf]);
+			} catch (e) {
+				post({ t: "exec-done", id: m.id, error: `${m.path}: ${e?.message ?? e}` });
+			}
+			break;
+		case "mount-image":
+			try {
+				const fs = await OciFs.open(m.image, fsError);
+				runtimeMounts.set(m.path, await vm.mount(m.path, fs, { readOnly: true, requestTimeout: 0 }));
+				post({ t: "exec-done", id: m.id, result: true });
+			} catch (e) {
+				post({ t: "exec-done", id: m.id, error: `mounting ${m.path}: ${e?.message ?? e}` });
+			}
+			break;
+		case "unmount":
+			try {
+				await runtimeMounts.get(m.path)?.unmount();
+				runtimeMounts.delete(m.path);
+				post({ t: "exec-done", id: m.id, result: true });
+			} catch (e) {
+				post({ t: "exec-done", id: m.id, error: `unmounting ${m.path}: ${e?.message ?? e}` });
+			}
+			break;
 		case "tcp-open":
 			if (!vm) post({ t: "tcp-opened", id: m.id, error: "the box is not running" });
 			else tcpOpen(m);

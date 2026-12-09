@@ -10,6 +10,7 @@ import { hostWarnings } from "./settings.js";
 const BOX_STATE = {
 	booting: "booting",
 	pulling: "pulling",
+	building: "building",
 	installing: "installing",
 	provisioning: "provisioning",
 	running: "running",
@@ -91,6 +92,7 @@ export class Sidebar {
 		const pending = [...box.packages.values()].filter((p) => !["ready", "failed"].includes(p.state)).length;
 		t.state.textContent = (box.state === "installing" || box.state === "pulling") && box.progress?.total
 			? `${Math.round((100 * (box.progress.bytes || 0)) / (box.progress.totalBytes || 1))}%`
+			: box.state === "building" && box.build?.total ? `building ${box.build.step}/${box.build.total}`
 			: BOX_STATE[box.state] ?? box.state;
 		t.state.dataset.state = box.state;
 		t.el.title = pending ? `${pending} package(s) still installing` : "";
@@ -128,7 +130,7 @@ export class Sidebar {
 				h("dt", {}, "CPU"), h("dd", {}, box.archInfo.label),
 				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
 				box.provision && h("dt", {}, "Ansible"),
-				box.provision && h("dd", { className: "ansible", dataset: { state: box.provision.state }, title: [box.provision.error, `Output: ${box.spec.image ? "(in the image) " : ""}/var/log/webrange-ansible.log`].filter(Boolean).join("\n") },
+				box.provision && h("dd", { className: "ansible", dataset: { state: box.provision.state }, title: [box.provision.error, `Output: ${box.isImage ? "(in the image) " : ""}/var/log/webrange-ansible.log`].filter(Boolean).join("\n") },
 					PROVISION[box.provision.state] ?? box.provision.state,
 					box.provision.recap ? h("small", {}, ` · ${box.provision.recap.replace(/ (unreachable|rescued|ignored)=0/g, "")}`) : "",
 					box.provision.secs != null ? h("small", {}, ` · ${box.provision.secs} s`) : ""),
@@ -140,15 +142,21 @@ export class Sidebar {
 				h("button", { title: "A web browser window whose requests go out from this box", onclick: () => this.app.newBrowser(box) }, "Web browser"),
 				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
 			),
-			box.spec.image && h("h3", {}, "Container image"),
-			box.spec.image && h("dl", { className: "image" },
-				h("dt", {}, "Image"), h("dd", { className: "mono", title: img?.digest ?? "" }, box.spec.image),
+			box.isImage && h("h3", {}, "Container image"),
+			box.state === "building" && box.build && h("div", { className: "progress build" },
+				h("div", { className: "bar", style: { "--vm": box.color } }, h("i", { style: { width: `${box.build.total ? ((100 * Math.max(0, box.build.step - 1)) / box.build.total).toFixed(1) : 0}%` } })),
+				h("small", {}, box.build.total ? `Step ${box.build.step}/${box.build.total}: ` : "", h("span", { className: "mono" }, box.build.text ?? "")),
+				box.build.output && h("pre", { className: "buildout" }, box.build.output)),
+			box.isImage && h("dl", { className: "image" },
+				h("dt", {}, "Image"), h("dd", { className: "mono", title: img?.digest ?? "" }, box.spec.image ?? "built from its Dockerfile"),
 				img && h("dt", {}, "Platform"),
 				img && h("dd", {}, plat, arch && arch !== box.arch ? h("small", {}, " · emulated (qemu-user)") : ""),
 				img && h("dt", {}, "Size"), img && h("dd", {}, `${mb(img.size)} in ${img.layers.length} layer${img.layers.length === 1 ? "" : "s"}`),
 				img && h("dt", {}, "Command"),
 				img && h("dd", { className: "mono", title: "ENTRYPOINT + CMD; output in /var/log/webrange-image.log (host side)" },
 					[...(img.config?.Entrypoint ?? []), ...(img.config?.Cmd ?? [])].join(" ") || "none"),
+				box.spec.build && box.buildLog && h("dt", {}, "Build log"),
+				box.spec.build && box.buildLog && h("dd", {}, h("span", { className: "mono" }, "/var/log/webrange-build.log"), " in the box"),
 			),
 			box.state === "pulling" && progress,
 			h("h3", {}, "Nix packages"),

@@ -3,7 +3,8 @@
 // only for local use: `node scripts/serve.mjs [root]` (default: this repo,
 // whose vendor/ the Nix dev shell links), then open http://localhost:8080/.
 // It also relays container registries at /_registry/ (registry-proxy.mjs),
-// which index.html names, so image boxes work locally out of the box.
+// which index.html names, so image boxes work locally out of the box, and
+// gives Dockerfile builds their internet at /_egress (egress.mjs).
 // The same site is served one port up as well (VIEW_PORT to change, 0 for
 // none): web browser windows show pages from there, their own origin
 // (index.html's webrange-view-origin, "port+1"), so a page in a range
@@ -14,6 +15,7 @@ import { extname, join, normalize } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { proxyRegistry } from "./registry-proxy.mjs";
+import { EGRESS_PATH, egressUpgrade } from "./egress.mjs";
 
 const root = process.argv[2] ?? fileURLToPath(new URL("..", import.meta.url));
 const port = Number(process.env.PORT ?? 8080);
@@ -67,6 +69,10 @@ const handler = (req, res) => {
 	createReadStream(file).pipe(res);
 };
 
-createServer(handler).listen(port, () => console.log(`WebRange on http://localhost:${port}/`));
+const upgrade = (req, sock) => {
+	if (new URL(req.url, "http://x").pathname === EGRESS_PATH) egressUpgrade(req, sock);
+	else sock.destroy();
+};
+createServer(handler).on("upgrade", upgrade).listen(port, () => console.log(`WebRange on http://localhost:${port}/`));
 const viewPort = Number(process.env.VIEW_PORT ?? port + 1);
 if (viewPort) createServer(handler).on("error", (e) => console.error(`view port ${viewPort}: ${e.message} (web browser windows will share WebRange's origin)`)).listen(viewPort);

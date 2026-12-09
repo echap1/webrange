@@ -15,6 +15,11 @@
 //   layers/<sha256 hex>/layer.tar      the layer, decompressed, byte for byte
 //   layers/<sha256 hex>/manifest.json  written last: its members (see below)
 //   images/<key>.json                  a pulled ref: platform, config, layer digests
+//                                      (or a built image: a box's `build:`, src/build/)
+//   builds/<step id>.json              a build step's result: { layer: hex | null } (build cache)
+//
+// Built layers are keyed by the SHA-256 of their (uncompressed) tar, pulled
+// ones by their registry digest: both are content addresses.
 //
 // A layer manifest is { v: 1, entries: [...] } with one record per tar
 // member, in order, paths relative to / ("" is the root):
@@ -240,12 +245,13 @@ export class ImageStore {
 			const dir = await root.getDirectoryHandle(OCI_DIR, { create: true });
 			s.layersDir = await dir.getDirectoryHandle("layers", { create: true });
 			s.imagesDir = await dir.getDirectoryHandle("images", { create: true });
+			s.buildsDir = await dir.getDirectoryHandle("builds", { create: true });
 			const probe = await (await dir.getFileHandle(".probe", { create: true })).createWritable();
 			await probe.write(new Uint8Array([1]));
 			await probe.close();
 			s.mode = "opfs";
 		} catch {
-			s.layersDir = s.imagesDir = null;
+			s.layersDir = s.imagesDir = s.buildsDir = null;
 		}
 		return s;
 	}
@@ -260,6 +266,8 @@ export class ImageStore {
 		this.images = new Map(); // key -> image record (this page load)
 		this.pulling = new Map(); // key -> Promise
 		this.layerJobs = new Map(); // hex -> Promise
+		this.buildsDir = null;
+		this.steps = new Map(); // build step id -> { layer } (this page load)
 	}
 
 	static key(ref, want) {
@@ -412,7 +420,7 @@ export class ImageStore {
 				this.log(`[oci] OPFS write failed (${e?.name ?? e}); keeping image layers in memory from here on`);
 				await writer.abort?.().catch(() => {});
 				writer = null;
-				this.layersDir = this.imagesDir = null;
+				this.layersDir = this.imagesDir = this.buildsDir = null;
 				this.mode = "memory";
 				throw Object.assign(new Error("retry in memory"), { retryInMemory: true });
 			}
@@ -453,6 +461,77 @@ export class ImageStore {
 		this.memory.set(hex, { manifest, tar });
 	}
 
+	/**
+	 * Keep a layer made here (a build step's, src/build/): `tar` is its
+	 * uncompressed bytes. Resolves to { hex, size, entries } (hex: its SHA-256).
+	 */
+	async putLayer(tar) {
+		const hex = hexOfBytes(await crypto.subtle.digest("SHA-256", tar));
+		const entries = [];
+		const indexer = new TarIndexer((e) => {
+			const rec = layerRecord(e);
+			if (rec) entries.push(rec);
+		});
+		indexer.push(tar);
+		const result = { hex, size: tar.length, entries: entries.length };
+		if (await this.hasLayer(hex)) return result;
+		const manifest = { v: 1, entries };
+		if (this.layersDir) {
+			try {
+				const dir = await this.layersDir.getDirectoryHandle(hex, { create: true });
+				const w = await (await dir.getFileHandle(LAYER_TAR, { create: true })).createWritable();
+				await w.write(tar);
+				await w.close();
+				const m = await (await dir.getFileHandle(LAYER_MANIFEST, { create: true })).createWritable();
+				await m.write(JSON.stringify(manifest));
+				await m.close();
+				return result;
+			} catch (e) {
+				this.log(`[oci] OPFS write failed (${e?.name ?? e}); keeping built layers in memory`);
+				await this.layersDir.removeEntry(hex, { recursive: true }).catch(() => {});
+			}
+		}
+		this.memory.set(hex, { manifest, tar });
+		return result;
+	}
+
+	/** A build step's cached result ({ layer: hex | null, ... }), if its layer is still here. */
+	async getStep(id) {
+		let rec = this.steps.get(id);
+		if (!rec && this.buildsDir) {
+			try {
+				rec = JSON.parse(await (await (await this.buildsDir.getFileHandle(`${id}.json`)).getFile()).text());
+				this.steps.set(id, rec);
+			} catch {}
+		}
+		if (!rec) return null;
+		if (rec.layer && !(await this.hasLayer(rec.layer))) return null;
+		return rec;
+	}
+
+	async putStep(id, rec) {
+		this.steps.set(id, rec);
+		if (!this.buildsDir) return;
+		try {
+			const w = await (await this.buildsDir.getFileHandle(`${id}.json`, { create: true })).createWritable();
+			await w.write(JSON.stringify(rec));
+			await w.close();
+		} catch {}
+	}
+
+	/** A built image by its key (src/build/), with every layer still here; or null. */
+	async builtImage(key) {
+		const img = this.images.get(key) ?? (await this.readImage(key));
+		if (!img || !(await Promise.all(img.layers.map((h) => this.hasLayer(h)))).every(Boolean)) return null;
+		return this.withMemory(img);
+	}
+
+	async putBuiltImage(key, image) {
+		this.images.set(key, image);
+		await this.writeImage(key, image);
+		return this.withMemory(image);
+	}
+
 	async readImage(key) {
 		if (!this.imagesDir) return null;
 		try {
@@ -473,7 +552,11 @@ export class ImageStore {
 		} catch {}
 	}
 
-	/** Forget pulled tags (layers stay, keyed by digest) so the next boot asks the registry again. */
+	/**
+	 * Forget pulled tags (layers stay, keyed by digest) so the next boot asks
+	 * the registry again. Built images go too: their next build looks up its
+	 * FROM images again, and reuses every cached step whose base is unchanged.
+	 */
 	async forgetTags() {
 		this.images.clear();
 		if (!this.imagesDir) return;
@@ -484,7 +567,8 @@ export class ImageStore {
 	async clear() {
 		this.images.clear();
 		this.memory.clear();
-		for (const d of [this.imagesDir, this.layersDir]) {
+		this.steps.clear();
+		for (const d of [this.imagesDir, this.layersDir, this.buildsDir]) {
 			if (!d) continue;
 			for await (const [name] of d.entries()) await d.removeEntry(name, { recursive: true }).catch(() => {});
 		}
