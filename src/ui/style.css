@@ -400,3 +400,11 @@ table.fwds input[type=number] { width: 90px; }
 .ctfform { min-width: 0; }
 .ctfform .field input:not([type=checkbox]), .ctfform .field select, .ctfform .field textarea { width: 100%; min-width: 0; box-sizing: border-box; }
 .ctfform .inline input { width: auto; flex: 1; }
+.win.browser .auth { position: absolute; left: 50%; top: 36px; transform: translateX(-50%); width: min(360px, 90%); padding: 16px 18px;
+	display: flex; flex-direction: column; gap: 8px; background: #2a2e32; color: #eff0f1; border: 1px solid #4d5357; border-radius: 8px; box-shadow: 0 12px 36px #000b; z-index: 2; }
+.win.browser .auth h3 { margin: 0; font-size: 15px; }
+.win.browser .auth p { margin: 0; font-size: 12.5px; }
+.win.browser .auth .muted { color: var(--dim); }
+.win.browser .auth .err { color: var(--bad); }
+.win.browser .auth label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dim); }
+.win.browser .auth .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
