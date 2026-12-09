@@ -3,16 +3,15 @@
 // every request the page makes goes out from the box's own network stack
 // (src/browse/client.js); nothing needs a browser running in the box.
 //
-// The window keeps its own back/forward list (of target URLs) and moves
-// through it with location.replace(), so the frame never adds entries to
-// the WebRange tab's history. Links and forms that point outside the view
-// (absolute paths, http://<address>/...) are rewritten as they are clicked
-// or submitted, and links that would open a new window or navigate the
-// whole tab stay in this one.
+// The frame is on the view origin, so the window can't look inside it: the
+// view runtime in each page (src/browse/runtime.js) reports its address and
+// title and keeps its navigations in the view, and pages without one (not
+// HTML) are located by client.js as they load. The window keeps its own
+// back/forward list (of target URLs) and moves through it with
+// location.replace(), so the frame never adds entries to the WebRange
+// tab's history.
 
 import { $, dragBy, h, raise } from "./dom.js";
-
-let nextWin = 1;
 
 export class BrowserWindow {
 	/**
@@ -26,6 +25,9 @@ export class BrowserWindow {
 		this.closed = false;
 		this.history = [];
 		this.at = -1;
+		this.id = app.browse.addWindow(this);
+		this.onMessage = (e) => this.message(e);
+		window.addEventListener("message", this.onMessage);
 		this.titleEl = h("span", { className: "title" }, "New page");
 		this.url = h("input", { className: "addr", type: "text", spellcheck: false, autocomplete: "off", placeholder: "Address, as the box would type it: 10.10.0.20, target:8080/admin",
 			"aria-label": "Address",
@@ -44,11 +46,11 @@ export class BrowserWindow {
 		this.fwdBtn = h("button", { className: "nav", title: "Forward (Alt+Right)", "aria-label": "Forward", onclick: () => this.step(1) }, "→");
 		this.reloadBtn = h("button", { className: "nav", title: "Reload (F5)", "aria-label": "Reload", onclick: () => this.reload() }, "⟳");
 		this.frame = h("iframe", {
-			name: `webrange-browser-${nextWin++}`,
+			name: `webrange-browser-${this.id}`,
 			title: `Web page in ${box.name}`,
 			// No allow-top-navigation: a page can't navigate the WebRange tab away.
 			sandbox: "allow-scripts allow-forms allow-same-origin allow-modals allow-popups allow-downloads allow-pointer-lock",
-			onload: () => this.loaded(),
+			onload: () => this.setStatus(null),
 		});
 		this.start = h("div", { className: "start" });
 		this.status = h("div", { className: "bstatus", hidden: true });
@@ -76,8 +78,6 @@ export class BrowserWindow {
 		dragBy($(".titlebar", this.el), this.el);
 		app.desktop.append(this.el);
 		this.focus();
-		// Single-page apps change their address without loading: follow it.
-		this.poll = setInterval(() => this.track(), 700);
 		this.renderButtons();
 		if (url) this.go(url);
 		else this.showStart();
@@ -138,18 +138,19 @@ export class BrowserWindow {
 		} catch (e) {
 			return this.fail(`Web browser windows need a service worker, and it didn't start: ${e.message}.`);
 		}
-		const view = this.browse.viewUrl(this.box.name, target);
-		// replace(): moving through this window's own list adds nothing to the tab's history.
+		this.load(this.browse.viewUrl(this.id, this.box.name, target));
+	}
+
+	/** Point the frame at a view URL without adding to the tab's history (cross-origin location.replace is allowed). */
+	load(view) {
 		try {
-			if (this.frame.contentWindow && this.frame.contentWindow.location.href !== "about:blank") this.frame.contentWindow.location.replace(view);
-			else this.frame.src = view;
-		} catch {
-			this.frame.src = view;
-		}
+			if (this.loadedOnce) return void this.frame.contentWindow.location.replace(view);
+		} catch {}
+		this.loadedOnce = true;
+		this.frame.src = view;
 	}
 
 	step(d) {
-		this.track(); // a link may have moved the frame since the last look
 		const i = this.at + d;
 		if (i < 0 || i >= this.history.length) return;
 		this.at = i;
@@ -158,70 +159,61 @@ export class BrowserWindow {
 
 	reload() {
 		if (!this.current) return;
-		try {
-			this.setStatus(`Loading ${this.current} from ${this.box.name}…`);
-			this.frame.contentWindow.location.reload();
-		} catch {
-			this.navigate(this.current, false);
+		this.setStatus(`Loading ${this.current} from ${this.box.name}…`);
+		// A page with the runtime reloads itself (a real reload: POST results, #hash pages); others load again.
+		if (this.runtime) this.frame.contentWindow.postMessage({ webrange: 1, t: "reload" }, this.browse.viewOrigin);
+		else this.load(this.browse.viewUrl(this.id, this.box.name, this.current));
+	}
+
+	/** A message from the framed page's runtime (any page can send these: they only move this window). */
+	message(e) {
+		if (e.source !== this.frame.contentWindow || e.origin !== this.browse.viewOrigin || !e.data?.webrange) return;
+		const m = e.data;
+		if (m.t === "loc" && typeof m.href === "string") {
+			this.runtime = true;
+			this.located(m.href, String(m.title ?? ""));
+		} else if (m.t === "cookie" && typeof m.value === "string" && this.sameOrigin(m.url)) {
+			this.browse.scriptCookie(this.box.name, m.url, m.value);
+		} else if (m.t === "ws" && e.ports[0] && typeof m.url === "string") {
+			void this.browse.webSocket(this.box.name, m.url, Array.isArray(m.protocols) ? m.protocols.map(String) : [], this.sameOrigin(m.page) ? m.page : null, e.ports[0]);
+		} else if (m.t === "open" && typeof m.url === "string") {
+			// A link or window.open() for a new window: this window, for now.
+			const t = this.targetOf(m.url);
+			if (t) this.navigate(t, true);
 		}
 	}
 
-	/** The frame finished a load: its address, title, and the hooks that keep its links in the view. */
-	loaded() {
-		this.setStatus(null);
-		let doc;
+	/** Whether `url` is on the origin this window shows (what a page may speak for). */
+	sameOrigin(url) {
 		try {
-			doc = this.frame.contentDocument;
+			return !!this.current && new URL(url).origin === new URL(this.current).origin;
 		} catch {
-			return;
+			return false;
 		}
-		if (!doc || this.frame.contentWindow.location.href === "about:blank") return;
-		this.track();
-		if (doc.webrangeHooked) return;
-		doc.webrangeHooked = true;
-		const fix = (e) => {
-			const a = e.target.closest?.("a[href], area[href]");
-			if (!a) return;
-			const to = this.mapUrl(a.href);
-			if (to) a.href = to;
-			if (/^_(blank|top|parent)$/i.test(a.target) || (a.target && a.target !== "_self" && !this.frame.contentWindow.frames[a.target])) a.target = "_self";
-		};
-		doc.addEventListener("click", fix, true);
-		doc.addEventListener("auxclick", fix, true);
-		doc.addEventListener("submit", (e) => {
-			const f = e.target;
-			const to = this.mapUrl(f.action);
-			if (to) f.action = to;
-			if (/^_(blank|top|parent)$/i.test(f.target)) f.target = "_self";
-		}, true);
 	}
 
-	/** A URL the framed page asked for, as a view URL (null: it is one already, or not ours to map). */
-	mapUrl(href) {
-		let u;
+	/** The box's cookies changed: the page's document.cookie follows. */
+	cookiesChanged() {
+		if (!this.current || !this.runtime) return;
+		const list = this.browse.jar(this.box.name).scriptList(new URL(this.current));
+		this.frame.contentWindow?.postMessage({ webrange: 1, t: "cookies", list }, this.browse.viewOrigin);
+	}
+
+	/** A view URL's target URL, if it is this window's. */
+	targetOf(view) {
+		const prefix = `${this.browse.viewBase}${this.browse.appId}/${this.id}/${encodeURIComponent(this.box.name)}/`;
+		if (!view.startsWith(prefix)) return null;
+		const m = /^(https?)\/([^/?#]+)(.*)$/.exec(view.slice(prefix.length));
 		try {
-			u = new URL(href);
+			return m ? new URL(`${m[1]}://${m[2]}${m[3].startsWith("/") ? m[3] : `/${m[3]}`}`).href : null;
 		} catch {
 			return null;
 		}
-		if (this.browse.parseView(u.href)) return null;
-		if (u.origin === location.origin && this.current) return this.browse.viewUrl(this.box.name, new URL(u.pathname + u.search + u.hash, this.current).href);
-		if (u.protocol === "http:") return this.browse.viewUrl(this.box.name, u.href);
-		return null;
 	}
 
-	/** Follow the frame: its target address, title and this window's list. */
-	track() {
-		let href, title;
-		try {
-			href = this.frame.contentWindow.location.href;
-			title = this.frame.contentDocument?.title;
-		} catch {
-			return;
-		}
-		const v = this.browse?.parseView(href);
-		if (!v) return;
-		const target = v.target.href;
+	/** The frame is showing `target` (from its runtime, or client.js for pages without one). */
+	located(target, title, fromRuntime = true) {
+		if (!fromRuntime) this.runtime = false;
 		if (target !== this.current) {
 			// A redirect replaces the entry; a link, a form or a script adds one.
 			this.current = target;
@@ -234,7 +226,7 @@ export class BrowserWindow {
 		}
 		this.pending = false;
 		if (document.activeElement !== this.url) this.url.value = target;
-		this.titleEl.textContent = title?.trim() || v.target.host;
+		this.titleEl.textContent = title.trim() || new URL(target).host;
 	}
 
 	showUrl() {
@@ -273,6 +265,9 @@ export class BrowserWindow {
 				h("li", {}, h("button", { className: "link", style: { "--vm": l.box.color }, onclick: () => this.go(`http://${l.ip}/`) },
 					h("span", { className: "swatch" }), h("b", {}, l.box.name), h("span", { className: "mono" }, ` http://${l.ip}/`), h("span", { className: "muted" }, ` on ${l.net}`))))),
 			h("p", { className: "muted" }, "Plain HTTP only for now. Cookies are kept per box while the page is open."),
+			this.browse.readyP && !this.browse.isolated && this.browse.viewBase
+				? h("p", { className: "muted" }, "Pages here share WebRange's own origin (the site has no separate view origin), so a hostile page could script this tab.")
+				: null,
 		);
 		this.start.hidden = false;
 		if (!error) this.url.focus();
@@ -281,7 +276,8 @@ export class BrowserWindow {
 	close() {
 		if (this.closed) return;
 		this.closed = true;
-		clearInterval(this.poll);
+		window.removeEventListener("message", this.onMessage);
+		this.browse.removeWindow(this.id);
 		this.frame.src = "about:blank";
 		this.el.remove();
 		this.app.browserClosed?.(this);
