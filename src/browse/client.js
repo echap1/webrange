@@ -225,6 +225,8 @@ export class BrowseService {
 				res.body.cancel().catch(() => {});
 				this.setAuth(m.box, url, realm, creds.user, creds.pass);
 			}
+			// The window's padlock: what the box's TLS connection to the site said.
+			if (m.navigate && res.tls !== undefined) this.windows.get(m.win)?.secured(url.origin, res.tls);
 			// A page's runtime starts with the cookies its document.cookie shows.
 			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers, cookies: m.navigate ? jar.scriptList(url) : undefined });
 			// A page without the runtime (not HTML) can't say where its window is: say it here.
@@ -268,7 +270,9 @@ export class BrowseService {
 				hc.box = box;
 			}
 			try {
-				return await request(hc, req, (reusable) => reusable && this.putIdle(key, hc));
+				const res = await request(hc, req, (reusable) => reusable && this.putIdle(key, hc));
+				if (tls) res.tls = hc.conn.tls ?? "";
+				return res;
 			} catch (e) {
 				if (!(e instanceof StaleConnection) || fresh) throw e;
 			}

@@ -33,12 +33,12 @@
 //               {t:"spawn", id, file, args, options} {t:"pty-in", id, data}
 //               {t:"pty-resize", id, cols, rows} {t:"pty-close", id}
 //               {t:"gui-send", id, data} {t:"gui-close", id} {t:"vk-status", id} {t:"vk-image", id, ref}
-//               {t:"tcp-open", id, host, port} {t:"tcp-send", id, data} {t:"tcp-shut", id} {t:"tcp-close", id}
+//               {t:"tcp-open", id, host, port, tls?, servername?} {t:"tcp-send", id, data} {t:"tcp-shut", id} {t:"tcp-close", id}
 // Messages out: {t:"booted", vk} {t:"boot-error", message} {t:"frame", nic, buf}
 //               {t:"exec-done", id, result | error} {t:"spawned", id, pid | error}
 //               {t:"pty-out", id, data} {t:"pty-end", id, end} {t:"exited", exit} {t:"log", msg}
 //               {t:"gui-open", id} {t:"gui-data", id, data} {t:"gui-end", id}
-//               {t:"tcp-opened", id, error?} {t:"tcp-data", id, data} {t:"tcp-end", id}
+//               {t:"tcp-opened", id, error?, info?} {t:"tcp-data", id, data} {t:"tcp-end", id}
 
 import { StoreFs } from "./store-fs.js";
 import { OciFs } from "./oci-fs.js";
@@ -139,7 +139,7 @@ async function acceptGui(conn) {
 /** TCP connections out of the box, through tcpvsock (page id -> { conn, writer }). */
 const tcps = new Map();
 
-async function tcpOpen({ id, host, port }) {
+async function tcpOpen({ id, host, port, tls, servername }) {
 	let conn;
 	try {
 		conn = await vm.vsock.connect(TCP_PORT, { timeout: 5000 });
@@ -155,7 +155,7 @@ async function tcpOpen({ id, host, port }) {
 		post({ t: "tcp-opened", id, error });
 	};
 	try {
-		await writer.write(`${host} ${port}\n`);
+		await writer.write(`${host} ${port}${tls ? ` tls ${servername || "-"}` : ""}\n`);
 		// tcpvsock's answer line; anything after it is the connection's first bytes.
 		let head = new Uint8Array(0), nl = -1;
 		while (nl < 0) {
@@ -166,8 +166,8 @@ async function tcpOpen({ id, host, port }) {
 			if (nl < 0 && head.length > 600) return fail("bad answer from the box's TCP helper");
 		}
 		const line = new TextDecoder().decode(head.subarray(0, nl));
-		if (line !== "OK") return fail(line.replace(/^ERR ?/, "") || "connection failed");
-		post({ t: "tcp-opened", id });
+		if (line !== "OK" && !line.startsWith("OK ")) return fail(line.replace(/^ERR ?/, "") || "connection failed");
+		post({ t: "tcp-opened", id, info: line.slice(3) });
 		const rest = head.slice(nl + 1);
 		if (rest.length) post({ t: "tcp-data", id, data: rest.buffer }, [rest.buffer]);
 		for (;;) {

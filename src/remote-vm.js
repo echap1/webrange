@@ -61,7 +61,7 @@ export class RemoteVm {
 					case "spawned": return this.settle(m.id, m.error, m.pid);
 					case "pty-out": return this.ptys.get(m.id)?.push(new Uint8Array(m.data));
 					case "pty-end": return this.ptys.get(m.id)?.end(m.end);
-					case "tcp-opened": return this.tcpOpened(m.id, m.error);
+					case "tcp-opened": return this.tcpOpened(m.id, m.error, m.info);
 					case "tcp-data": return this.tcps.get(m.id)?.ctl.enqueue(new Uint8Array(m.data));
 					case "tcp-end": return this.tcpEnded(m.id);
 					case "gui-open": return this.openGui(m.id);
@@ -115,9 +115,11 @@ export class RemoteVm {
 	 * boxes through wragent. Rejects with the box's error (an Error with
 	 * `code` "ECONNREFUSED" when the arm64 helper isn't running yet).
 	 * `shut()` ends the sending side (the box half-closes), `close()` both.
-	 * @returns {Promise<{ readable: ReadableStream<Uint8Array>, write(bytes: Uint8Array): void, shut(): void, close(): void }>}
+	 * With `tls`, the box speaks TLS to the server (SNI `servername`) and the
+	 * page gets the plaintext; `conn.tls` is "version|cipher|verified|subject".
+	 * @returns {Promise<{ readable: ReadableStream<Uint8Array>, write(bytes: Uint8Array): void, shut(): void, close(): void, tls?: string }>}
 	 */
-	openTcp(host, port) {
+	openTcp(host, port, { tls = false, servername = null } = {}) {
 		const id = this.nextId++;
 		let ctl;
 		const readable = new ReadableStream({ start: (c) => (ctl = c), cancel: () => close() });
@@ -136,20 +138,20 @@ export class RemoteVm {
 			close,
 		};
 		return new Promise((resolve, reject) => {
-			this.tcps.set(id, { ctl, opened: (error) => {
-				if (!error) return resolve(conn);
+			this.tcps.set(id, { ctl, opened: (error, info) => {
+				if (!error) return resolve(tls ? Object.assign(conn, { tls: info || "" }) : conn);
 				this.tcps.delete(id);
 				reject(Object.assign(new Error(error), error === "ECONNREFUSED" ? { code: error } : {}));
 			} });
-			this.worker.postMessage({ t: "tcp-open", id, host, port });
+			this.worker.postMessage({ t: "tcp-open", id, host, port, tls, servername });
 		});
 	}
 
-	tcpOpened(id, error) {
+	tcpOpened(id, error, info) {
 		const c = this.tcps.get(id);
 		const f = c?.opened;
 		if (c) c.opened = null;
-		f?.(error);
+		f?.(error, info);
 	}
 
 	tcpEnded(id) {

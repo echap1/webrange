@@ -17,7 +17,10 @@
 //     'T' TCP connect     "host\0port\0": a connection from the box (the
 //                         page's web browser windows); 'P' once connected,
 //                         then 'I' sends, 'O' receives, 'W' half-closes
-//                         (shutdown SHUT_WR), and 'X' when the peer ends it
+//                         (shutdown SHUT_WR), and 'X' when the peer ends it.
+//                         "host\0port\0tls\0servername\0": TLS, done by
+//                         /opt/webrange/tlsrelay (nix/tls) on a socketpair;
+//                         'P' carries its "version|cipher|verified|subject"
 //     'W' TCP half-close
 //   guest -> page
 //     'H' hello           "WRAGENT1" (once, at start; id 0)
@@ -54,6 +57,9 @@ struct job {
 	int out, err; /* pty master (out only), or exec's stdout/stderr pipes; -1 once closed */
 	int pty;
 	int sock, connecting; /* a TCP connection ('T'): pid is -1, out is the socket */
+	int tlshand;          /* a TLS connection: pid is tlsrelay's, waiting for its status line */
+	char line[600];
+	size_t linelen;
 	int exited, status;
 };
 
@@ -221,9 +227,32 @@ static void spawn_exec(uint32_t id, char *p, uint32_t len) {
 
 /* 'T': a non-blocking connect from the box; finished in main's loop (POLLOUT). */
 static void tcp_connect(uint32_t id, char *p, uint32_t len) {
-	char *f[2];
+	char *f[4];
 	struct job *j = slot(id);
-	if (fields(p, len, f, 2) < 2 || !j) return send_str('F', id, j ? "bad connect request" : "too many processes");
+	int nf = fields(p, len, f, 4);
+	if (nf < 2 || !j) return send_str('F', id, j ? "bad connect request" : "too many processes");
+	if (nf == 4 && !strcmp(f[2], "tls")) {
+		/* TLS: tlsrelay connects and does the handshake; we carry plaintext over a socketpair. */
+		int sp[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) < 0) return send_str('F', id, strerror(errno));
+		pid_t pid = fork();
+		if (pid < 0) { close(sp[0]); close(sp[1]); return send_str('F', id, strerror(errno)); }
+		if (pid == 0) {
+			setsid();
+			dup2(sp[1], 0);
+			dup2(sp[1], 1);
+			execl("/opt/webrange/tlsrelay", "tlsrelay", f[0], f[1], f[3], (char *)NULL);
+			const char *m = "ERR no TLS helper (/opt/webrange/tlsrelay)\n";
+			if (write(1, m, strlen(m))) {}
+			_exit(127);
+		}
+		close(sp[1]);
+		fcntl(sp[0], F_SETFL, O_NONBLOCK);
+		j->pid = pid;
+		j->sock = j->tlshand = 1;
+		j->out = sp[0];
+		return;
+	}
 	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res;
 	int g = getaddrinfo(f[0], f[1], &hints, &res);
 	if (g) return send_str('F', id, g == EAI_SYSTEM ? strerror(errno) : gai_strerror(g));
@@ -317,6 +346,7 @@ static void handle(char type, uint32_t id, char *p, uint32_t len) {
 	case 'C':
 		if ((j = find(id)) && j->sock) {
 			if (j->out >= 0) close(j->out), j->out = -1;
+			if (j->pid > 0 && !j->exited) kill(j->pid, SIGTERM);
 			maybe_finish(j);
 		} else if (j && !j->exited) kill(-j->pid, SIGHUP), kill(j->pid, SIGHUP);
 		break;
@@ -397,6 +427,26 @@ int main(int argc, char **argv) {
 				continue;
 			}
 			if (!(pf[k].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+			if (j->tlshand && j->out >= 0) {
+				/* tlsrelay's status line, a byte at a time (what follows is the connection's). */
+				char c;
+				ssize_t r;
+				while ((r = read(j->out, &c, 1)) == 1 && c != '\n')
+					if (j->linelen < sizeof j->line - 1) j->line[j->linelen++] = c;
+				if (r == 1 || r == 0) {
+					j->line[j->linelen] = 0;
+					j->tlshand = 0;
+					if (r == 1 && !strncmp(j->line, "OK ", 3)) send_str('P', j->id, j->line + 3);
+					else {
+						send_str('F', j->id, !strncmp(j->line, "ERR ", 4) ? j->line + 4 : "the TLS helper failed");
+						close(j->out);
+						j->out = -1;
+						kill(j->pid, SIGTERM);
+						j->id = 0; /* nothing more to report for it once reaped */
+					}
+				}
+				continue;
+			}
 			if (who[k].err) { if (j->err >= 0) drain(j, &j->err, 'e'); }
 			else if (j->out >= 0) drain(j, &j->out, 'O');
 			if (!j->pty) maybe_finish(j);

@@ -234,7 +234,7 @@ class Agent {
 		}
 		if (!job) return;
 		switch (type) {
-			case "P": return job.onStart(Number(dec.decode(payload)));
+			case "P": { const text = dec.decode(payload); return job.onStart(Number(text), text); }
 			case "F": this.jobs.delete(id); return job.onFail(dec.decode(payload));
 			case "O": return job.onOut(payload);
 			case "e": return job.onErr(payload);
@@ -298,9 +298,9 @@ function spawn({ id, file, args = [], options = {} }) {
 
 /** TCP connections out of the box (web browser windows): wragent's 'T'. Page id -> agent id. */
 const tcps = new Map();
-function tcpOpen({ id, host, port }) {
-	const agentId = agent.start("T", [host, port], {
-		onStart: () => post({ t: "tcp-opened", id }),
+function tcpOpen({ id, host, port, tls, servername }) {
+	const agentId = agent.start("T", [host, port, ...(tls ? ["tls", servername || "-"] : [])], {
+		onStart: (_, info) => post({ t: "tcp-opened", id, info: tls ? info : "" }),
 		onFail: (msg) => {
 			tcps.delete(id);
 			post({ t: "tcp-opened", id, error: msg });
