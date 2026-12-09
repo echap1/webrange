@@ -18,6 +18,9 @@
 //   from HttpOnly cookies, as in a browser.
 // - WebSocket is a stand-in that asks the WebRange window for a socket,
 //   which the tab opens from the box (src/browse/ws.js).
+// - The window's keys (find, zoom, view source, history, address, reload)
+//   reach it from inside the page too, and it finds text for the window's
+//   find bar (window.find, with a count of the matches).
 //
 // It runs before the page's own scripts. ASCII only, and the same text on
 // every page, so sw.js can allow it by hash in a page's CSP. Its settings
@@ -140,7 +143,10 @@
 	// Last, after the page's own handlers: a link to a new window opens as a new tab of the browser window.
 	window.addEventListener("click", function (e) {
 		var a = e.target && e.target.closest && e.target.closest("a[href], area[href]");
-		if (!a || e.defaultPrevented || e.button !== 0 || a.hasAttribute("download") || !named(a.getAttribute("target"))) return;
+		// A download link: the browser saves it; the window lists it (blob: and data: ones too).
+		if (a && !e.defaultPrevented && e.button === 0 && a.hasAttribute("download"))
+			return send({ t: "download", url: targetOf(a.href) ? targetOf(a.href).href : a.href.slice(0, 2000), name: a.getAttribute("download") || "" });
+		if (!a || e.defaultPrevented || e.button !== 0 || !named(a.getAttribute("target"))) return;
 		var to = toView(a.href);
 		if (!to) return;
 		e.preventDefault();
@@ -336,9 +342,56 @@
 	window.WebSocket = WebSocketShim;
 
 	// --- the window's requests -------------------------------------------
+	// --- the window's keys, pressed inside the page -----------------------
+	// (A page sees its own keys first, as in a browser; what it leaves goes to the window.)
+	window.addEventListener("keydown", function (e) {
+		if (e.defaultPrevented || e.isComposing) return;
+		var k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+		var c = (e.ctrlKey || e.metaKey) && !e.altKey;
+		var ours = (c && !e.shiftKey && /^[flu=+\-0rhj]$/.test(k)) || (c && e.shiftKey && /^[tw+]$/.test(k)) ||
+			k === "F5" || k === "F6" || k === "F3" || (e.altKey && !c && (k === "ArrowLeft" || k === "ArrowRight" || k === "Home"));
+		if (k === "Escape") return send({ t: "key", key: k });
+		if (!ours) return;
+		e.preventDefault();
+		send({ t: "key", key: k, ctrl: c, shift: e.shiftKey, alt: e.altKey });
+	});
+
+	// --- find in page (the window's find bar) -----------------------------
+	var found = { q: "", n: 0, i: 0 };
+	function countMatches(q) {
+		if (!q || !document.body) return 0;
+		var n = 0, needle = q.toLowerCase();
+		var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+		for (var t = w.nextNode(); t; t = w.nextNode()) {
+			var p = t.parentNode && t.parentNode.nodeName;
+			if (p === "SCRIPT" || p === "STYLE" || p === "NOSCRIPT") continue;
+			var s = t.nodeValue.toLowerCase();
+			for (var at = s.indexOf(needle); at >= 0; at = s.indexOf(needle, at + needle.length)) n++;
+		}
+		return n;
+	}
+	function find(q, back) {
+		var sel = window.getSelection();
+		if (!q) {
+			sel && sel.removeAllRanges();
+			found = { q: "", n: 0, i: 0 };
+			return send({ t: "found", q: q, n: 0, i: 0 });
+		}
+		if (q !== found.q) {
+			// A new search starts from the top.
+			sel && sel.removeAllRanges();
+			found = { q: q, n: countMatches(q), i: 0 };
+			back = false;
+		}
+		var ok = found.n > 0 && typeof window.find === "function" && window.find(q, false, !!back, true, false, false, false);
+		if (ok) found.i = back ? (found.i <= 1 ? found.n : found.i - 1) : (found.i >= found.n ? 1 : found.i + 1);
+		send({ t: "found", q: q, n: found.n, i: ok ? found.i : 0 });
+	}
+
 	window.addEventListener("message", function (e) {
 		if (e.source !== top || e.origin !== cfg.appOrigin || !e.data || !e.data.webrange) return;
 		if (e.data.t === "reload") location.reload();
 		else if (e.data.t === "cookies" && Array.isArray(e.data.list)) jar = e.data.list;
+		else if (e.data.t === "find") find(String(e.data.q || ""), !!e.data.back);
 	});
 })();

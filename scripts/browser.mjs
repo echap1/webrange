@@ -8,7 +8,8 @@
 // Checks: the page and its stylesheet load, the server sees the client's
 // address, names resolve from the box's /etc/hosts, absolute-path links,
 // redirects, cookies kept per box, a form POST, gzip, back/forward, and an
-// error page for a closed port. X86=1 makes the client an amd64 (QEMU) box,
+// error page for a closed port; HTTPS and wss:; tabs, zoom, find, view
+// source, downloads and history. X86=1 makes the client an amd64 (QEMU) box,
 // whose connections go through wragent instead of tcpvsock.
 //
 //   node scripts/browser.mjs [site-root]
@@ -73,6 +74,8 @@ ws.onclose = (e) => { document.getElementById("ws").textContent = out.join(" ") 
 <script>fetch("http://web/whoami").then((r) => r.text()).then((t) => { document.getElementById("f").textContent = t.trim(); });
 document.getElementById("j").src = "http://web/pic.png";</script>`,
 	"/abs.css": "#t { color: rgb(4, 5, 6); } #bg { background-image: url(http://web/pic.png); }",
+	"/find.html": `<!doctype html><title>Find</title><p>needle one</p><p>hay NEEDLE two</p><script>var x = "needle";</script><p id="f3">needle three</p>`,
+	"/dl.html": `<!doctype html><title>Downloads</title><a id="att" href="/file.bin">attachment</a> <a id="dla" href="/plain.txt" download="saved.txt">download attribute</a>`,
 	"/page2.html": `<!doctype html><title>Page two</title><p id="p2">this is page two</p><a id="up" href="http://web/">home</a>`,
 };
 const serverPy = `
@@ -92,6 +95,8 @@ class H(http.server.BaseHTTPRequestHandler):
         p = self.path.split("?", 1)[0]
         if p in PAGES: return self.send(200, PAGES[p], "text/css" if p.endswith(".css") else "text/html")
         if p == "/pic.png": return self.send(200, base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="), "image/png")
+        if p == "/file.bin": return self.send(200, bytes(range(256)) * 4, "application/octet-stream", extra=[("Content-Disposition", 'attachment; filename="report.bin"')])
+        if p == "/plain.txt": return self.send(200, "plain text")
         if p == "/port": return self.send(200, str(self.client_address[1]))
         if p in ("/secret", "/other/secret"):
             users = {"/secret": "admin:pw", "/other/secret": "bob:x"}
@@ -171,8 +176,16 @@ const httpd = await page.evaluate(async () => (await window.webrange.boxes.get("
 check("web serves :80", /:80 /.test(httpd), httpd.split("\n").find((l) => /:80 /.test(l)) ?? httpd);
 if (!/:80 /.test(httpd)) console.log(await page.evaluate(async () => (await window.webrange.boxes.get("web").vm.exec("sh", ["-c", "cat /var/log/webrange-init.log /var/log/srv.log"], { user: "root" })).stdout));
 
-// The window's frame, and its target address (the address bar).
-const frame = () => page.frames().find((f) => f.url().includes("/src/browse/view/"));
+// The frame of the window's tab in front, and its target address (the address bar).
+async function activeFrame() {
+	const name = await page.getAttribute(".win.browser", "data-tab").catch(() => null);
+	return page.frames().find((f) => f.name() === name) ?? null;
+}
+const frame = () => ({
+	evaluate: async (...a) => (await activeFrame()).evaluate(...a),
+	click: async (...a) => (await activeFrame()).click(...a),
+	textContent: async (...a) => (await activeFrame())?.textContent(...a),
+});
 const addr = () => page.inputValue(".win.browser .addr");
 async function settle(pred, what, timeout = 30_000) {
 	const end = Date.now() + timeout;
@@ -189,7 +202,7 @@ async function settle(pred, what, timeout = 30_000) {
 	console.log(`  (timed out waiting for ${what}; last: ${JSON.stringify(last)?.slice(0, 200)})`);
 	return null;
 }
-const text = async (sel) => (await frame()?.textContent(sel).catch(() => null))?.trim();
+const text = async (sel) => (await frame().textContent(sel, { timeout: 3000 }).catch(() => null))?.trim();
 
 // The sidebar's button opens a window on its start page, which lists the range's addresses.
 await page.click(".boxtab:has-text('client')");
@@ -304,19 +317,28 @@ const nav = async (btn, want, label) => {
 	await go("web/nav.html");
 	await settle(async () => (await text("#nav")) === "nav page", "nav page");
 	await frame().click(btn);
-	check(label, await settle(async () => (await want()), label), await addr());
+	const ok = await settle(async () => (await want()), label);
+	check(label, ok, await addr());
+	if (!ok) console.log("  frames:", JSON.stringify(page.frames().map((f) => [f.name(), f.url().slice(-60)])), "front:", await page.getAttribute(".win.browser", "data-tab"), "status:", await page.textContent(".win.browser .bstatus"));
 };
 const onPage2 = async () => (await text("#p2")) === "this is page two" && (await addr()) === "http://web/page2.html";
 await nav("#loc", onPage2, "script location = '/path' stays in the view");
 await nav("#assign", onPage2, "location.assign('http://web/...') stays in the view");
-await nav("#wopen", onPage2, "window.open() opens in the browser window");
-await nav("#blank", onPage2, "target=_blank link opens in the browser window");
+const tabCount = () => page.locator(".win.browser .tab").count();
+await nav("#wopen", onPage2, "window.open() opens a new tab, in front");
+check("window.open() made a second tab", (await tabCount()) === 2, await tabCount());
+await nav("#blank", onPage2, "target=_blank link opens a new tab");
+check("the _blank link made a third tab", (await tabCount()) === 3, await tabCount());
+// Back to one tab: close the others with their × buttons.
+while ((await tabCount()) > 1) await page.click(".win.browser .tab:not(.on) .x", { force: true });
+check("closing tabs leaves one", (await tabCount()) === 1);
 await nav("#fsub", async () => (await body()) === "method=POST body=via=submit%28%29", "form.submit() posts through the view");
 await nav("#push", async () => (await addr()) === "http://web/pushed?x=1" && (await page.textContent(".win.browser .titlebar .title")) === "Pushed", "pushState: address and title follow");
 await go("web/nav.html");
 // (The pushed page is nav.html's document too: wait for the new load.)
 await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "Nav" && (await text("#nav")) === "nav page", "nav page");
-check("the page runs on its own origin", new URL(frame().url()).origin !== new URL(page.url()).origin, new URL(frame().url()).origin);
+const viewAt = (await activeFrame()).url();
+check("the page runs on its own origin", new URL(viewAt).origin !== new URL(page.url()).origin, new URL(viewAt).origin);
 await frame().click("#top");
 check("the page can't script the WebRange tab", await settle(async () => /^blocked/.test(await page.textContent(".win.browser .titlebar .title")), "blocked"), await page.textContent(".win.browser .titlebar .title"));
 // (innerHTML skips the runtime's wrappers, as a page's own tricks might.)
@@ -352,6 +374,107 @@ await go("https://web:80/");
 check("TLS to a plain-HTTP port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "tls error page"), (await body())?.slice(0, 160));
 await go("http://web/page2.html");
 check("no padlock on http", await settle(async () => (await text("#p2")) === "this is page two" && !(await lock()), "no lock"));
+
+// --- browser features: tabs, zoom, find, view source, history, downloads ---
+const ui = (sel) => page.locator(`.win.browser ${sel}`);
+const uiText = async (sel) => (await ui(sel).textContent().catch(() => null))?.trim();
+await page.click(".win.browser .newtab");
+check("+ opens a new tab on its start page", (await tabCount()) === 2 && (await ui(".bpane:not([hidden]) .start h2").textContent()).startsWith("Browse from client") && (await addr()) === "");
+await go("web/find.html");
+await settle(async () => (await text("#f3")) === "needle three", "find page");
+await page.click(".win.browser .tab:not(.on)");
+check("switching tabs shows the other tab's address", await settle(async () => (await addr()) !== "http://web/find.html" && (await addr()).startsWith("http"), "tab switch"), await addr());
+await page.click(".win.browser .tab:not(.on)");
+await settle(async () => (await addr()) === "http://web/find.html", "back to find tab");
+
+// Zoom from inside the page (the runtime passes the keys on), kept per site.
+const innerW = () => frame().evaluate(() => innerWidth).catch(() => null);
+const w100 = await innerW();
+await (await activeFrame()).click("#f3");
+await page.keyboard.press("Control+Equal");
+await page.keyboard.press("Control+Equal");
+const zoomed = await settle(async () => (await uiText(".zoom")) === "125%" && (await innerW()), "zoom 125%");
+check("Ctrl+= in the page zooms it (laid out smaller, drawn larger)", zoomed && Math.abs(zoomed - w100 / 1.25) <= 2, `${w100} -> ${zoomed}, badge ${await uiText(".zoom")}`);
+await go("http://10.3.0.10/find.html");
+check("zoom is per site", await settle(async () => (await addr()) === "http://10.3.0.10/find.html" && (await text("#f3")) === "needle three" &&
+	(await ui(".zoom").isHidden()) && Math.abs((await innerW()) - w100) <= 2, "other site at 100%"), await innerW());
+await go("web/find.html");
+await settle(async () => (await addr()) === "http://web/find.html" && (await page.textContent(".win.browser .titlebar .title")) === "Find" && (await text("#f3")) === "needle three", "find page again");
+check("the site's zoom comes back", await settle(async () => (await uiText(".zoom")) === "125%", "zoom back"));
+await page.click(".win.browser .zoom");
+check("the zoom badge resets to 100%", await settle(async () => (await ui(".zoom").isHidden()) && Math.abs((await innerW()) - w100) <= 2, "zoom reset"));
+
+// Find in page: Ctrl+F from inside the page, matches counted outside scripts, Enter / Shift+Enter.
+await (await activeFrame()).click("#f3");
+await page.keyboard.press("Control+f");
+check("Ctrl+F in the page opens the find bar", await settle(async () => (await ui(".findbar").isVisible()) && (await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))) === "Find in page", "find bar"));
+await page.keyboard.type("needle");
+check("find counts the page's matches (not in scripts)", await settle(async () => (await uiText(".findbar .count")) === "1 of 3", "1 of 3"), await uiText(".findbar .count"));
+const selected = () => frame().evaluate(() => getSelection().toString());
+check("the match is selected in the page", /^needle$/i.test(await selected()), await selected());
+await page.screenshot({ path: `${process.env.SHOT ?? "/tmp/"}browser-find.png` });
+await page.keyboard.press("Enter");
+check("Enter: next match", await settle(async () => (await uiText(".findbar .count")) === "2 of 3", "2 of 3"), await uiText(".findbar .count"));
+await page.keyboard.press("Shift+Enter");
+check("Shift+Enter: previous match", await settle(async () => (await uiText(".findbar .count")) === "1 of 3", "1 of 3 again"), await uiText(".findbar .count"));
+await page.fill(".win.browser .findbar input", "zzz");
+check("no matches says so", await settle(async () => (await uiText(".findbar .count")) === "No matches", "no matches"));
+await page.press(".win.browser .findbar input", "Escape");
+check("Escape closes the find bar", await ui(".findbar").isHidden());
+
+// View source (Ctrl+U in the page): a new tab, fetched from the box again; find works there too.
+await (await activeFrame()).click("#f3");
+await page.keyboard.press("Control+u");
+check("Ctrl+U opens view-source in a new tab", await settle(async () => (await addr()) === "view-source:http://web/find.html" && (await tabCount()) === 3, "view-source tab"), await addr());
+const src = await settle(async () => (await ui(".bpane:not([hidden]) pre.src").textContent().catch(() => "")) || null, "source text");
+check("the source is the page's HTML, scripts and all", /^<!doctype html><title>Find<\/title>/.test(src ?? "") && src.includes('var x = "needle"'), src?.slice(0, 80));
+await page.keyboard.press("Control+f");
+await page.fill(".win.browser .findbar input", "needle");
+await page.waitForTimeout(300);
+await page.screenshot({ path: `${process.env.SHOT ?? "/tmp/"}browser-source.png` });
+
+check("find in the source counts the script's match too", await settle(async () => (await uiText(".findbar .count")) === "1 of 4", "source find"), await uiText(".findbar .count"));
+await page.press(".win.browser .findbar input", "Escape");
+await page.click(".win.browser .tab.on .x");
+
+// Downloads: an attachment, and a link with a download attribute; the tab stays on its page.
+await go("web/dl.html");
+await settle(async () => (await text("#att")) === "attachment", "downloads page");
+let dl = page.waitForEvent("download", { timeout: 30_000 }).catch(() => null);
+await frame().click("#att");
+dl = await dl;
+check("an attachment downloads with its file name", dl?.suggestedFilename() === "report.bin", dl?.suggestedFilename());
+const dlPath = dl && (await dl.path().catch(() => null));
+check("the downloaded file is the box's bytes", dlPath && readFileSync(dlPath).length === 1024, dlPath);
+check("the tab stays on its page", (await addr()) === "http://web/dl.html" && (await text("#att")) === "attachment", await addr());
+dl = page.waitForEvent("download", { timeout: 30_000 }).catch(() => null);
+await frame().click("#dla");
+dl = await dl;
+check("a download-attribute link downloads", dl?.suggestedFilename() === "saved.txt", dl?.suggestedFilename());
+check("still on the page after it", (await addr()) === "http://web/dl.html", await addr());
+
+// History and Downloads pages (Ctrl+H / Ctrl+J), kept after the window closes.
+await page.click(".win.browser .addr");
+await page.keyboard.press("Control+h");
+check("Ctrl+H opens the box's history", await settle(async () => (await addr()) === "about:history" && (await ui(".bpane:not([hidden]) .visits").count()) > 0, "history page"), await addr());
+const histText = await ui(".bpane:not([hidden]) .start").textContent();
+check("history lists visited pages with their titles", histText.includes("http://web/find.html") && histText.includes("Find") && histText.includes("http://web/dl.html"), histText.slice(0, 200));
+await page.screenshot({ path: `${process.env.SHOT ?? "/tmp/"}browser-history.png` });
+await page.fill(".win.browser .bpane:not([hidden]) .phead input", "dl.html");
+check("history search filters", await settle(async () => (await ui(".bpane:not([hidden]) .visits li").count()) === 1, "filter"));
+await page.click(".win.browser .addr");
+await page.keyboard.press("Control+j");
+const dlText = await settle(async () => { const t = await ui(".bpane:not([hidden]) .downloads").textContent().catch(() => ""); return /report\.bin/.test(t) && t; }, "downloads page");
+check("Ctrl+J lists the downloads", dlText && dlText.includes("saved.txt"), dlText?.slice(0, 160));
+await page.click(".win.browser .titlebar .ctl.close");
+await page.click("#sidebar .actions button:has-text('Web browser')");
+await page.waitForSelector(".win.browser .addr");
+check("a new window's start page lists recent visits", await settle(async () => (await ui(".start .visits").textContent().catch(() => "")).includes("http://web/"), "recent"));
+await page.fill(".win.browser .addr", "about:history");
+await page.press(".win.browser .addr", "Enter");
+check("history outlives the window", await settle(async () => (await ui(".bpane:not([hidden]) .start").textContent()).includes("http://web/find.html"), "history after close"));
+await go("web/page2.html");
+await settle(async () => (await text("#p2")) === "this is page two", "page2 after history");
 
 await go("web:81/");
 check("closed port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "error page"), (await body())?.slice(0, 120));

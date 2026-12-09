@@ -88,8 +88,17 @@ Safari 27+. The default range boots in a few seconds. Change it with
   a box from the start page. Every request the page makes (the page, its
   CSS, scripts and images, forms, `fetch`) goes out from that box over
   its own network, so servers see the box's address and the box's routes
-  and `/etc/hosts` apply. Back, Forward, Reload; Ctrl+L focuses the
-  address. Each box keeps its own cookies while the page is open.
+  and `/etc/hosts` apply. It works like a small browser: tabs (`+` or
+  Ctrl+Shift+T, close with × or Ctrl+Shift+W; links for a new window and
+  `window.open` open a tab), Back, Forward, Reload, Ctrl+L for the
+  address, zoom (Ctrl+= / Ctrl+- / Ctrl+0, kept per site), find in page
+  (Ctrl+F, Enter / Shift+Enter, with a match count), view source (Ctrl+U,
+  or type `view-source:` before an address), history (Ctrl+H or
+  `about:history`, per box, searchable, and offered as the address bar
+  fills in), and downloads (the file comes from the box and your browser
+  saves it; Ctrl+J or `about:downloads` lists them). The keys work with
+  the page focused too. Each box keeps its own cookies and history,
+  across reloads of WebRange.
   `https://` and `wss://` work too: the box makes the TLS connection, and
   a padlock by the address shows the TLS version, the certificate's
   subject, and whether the box's CA certificates verify it (a range's
@@ -663,7 +672,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
-| `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
+| `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port; tabs (window.open, _blank, +, ×), zoom per site from keys pressed in the page, find with counts, view source with find, attachment and download-attribute downloads, history search and history kept after the window closes. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
@@ -926,8 +935,16 @@ and the guest control channel to the console.
   page's CSP by hash): it keeps navigations in the view (the Navigation
   API sees links, forms, `location = ...`, meta refresh; `window.open`,
   `form.submit()` and `history.pushState` are wrapped), opens new-window
-  links in the browser window, and reports the address and title to it,
-  which can't read them across origins. `node scripts/browser.mjs` checks it end
+  links as new tabs, and reports the address and title to the window,
+  which can't read them across origins; it also passes the window's keys
+  on and runs find in page (`window.find`, with its own match count).
+  Zoom scales the cross-origin frame (laid out at 1/z the size, drawn z
+  times larger), which is what browser zoom does to a page's layout.
+  View source fetches the page again from the box, as browsers do; find
+  in our own pages (source, history) uses CSS highlights. History and the
+  downloads list live in localStorage per box (`src/browse/history.js`); a
+  navigation answered with `Content-Disposition: attachment` is left to
+  the browser to save and the tab stays on its page. `node scripts/browser.mjs` checks it end
   to end through a router (`X86=1`: from an amd64 box).
 - **`window.webrange`** exposes the live switches and boxes for debugging.
 
@@ -975,6 +992,9 @@ and the guest control channel to the console.
   without the Navigation API (older Firefox and Safari) let a script's
   `location = "/x"` leave the view. A page's `document.cookie` sees
   cookies other requests set a moment after they land, not at once.
+  Find in page needs `window.find` (Chrome, Firefox; not Safari) and an
+  HTML page; Ctrl+T, Ctrl+W and Ctrl+Tab stay the browser's own, hence
+  the Ctrl+Shift tab keys.
 - **Packet captures on the switch**: kwnet uses checksum offload and TSO,
   so frames on the switch carry partial checksums and up to 64 KiB TCP
   segments. Guests accept them; a capture from the page's tap will need to

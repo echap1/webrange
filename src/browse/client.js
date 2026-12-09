@@ -12,6 +12,7 @@
 // another origin. Empty, or an origin that doesn't answer, means views on
 // this origin (not isolated; the start page says so).
 
+import { BrowseHistory } from "./history.js";
 import { HttpConnection, StaleConnection, request } from "./http.js";
 import { runWebSocket } from "./ws.js";
 
@@ -44,8 +45,10 @@ export class BrowseService {
 		this.app = app;
 		/** box name -> cookie jar */
 		this.jars = new Map();
-		/** window id -> BrowserWindow */
+		/** view id -> the browser tab showing it (browser-window.js BrowserTab) */
 		this.windows = new Map();
+		/** Visits and downloads per box (history.js) */
+		this.history = new BrowseHistory();
 		/** Idle kept-alive connections: "box|tls|host|port" -> [{ hc, timer }] */
 		this.idle = new Map();
 		/** box name -> Basic credentials [{ origin, path, realm, header }] (this tab's session only) */
@@ -229,9 +232,17 @@ export class BrowseService {
 			if (m.navigate && res.tls !== undefined) this.windows.get(m.win)?.secured(url.origin, res.tls);
 			// A page's runtime starts with the cookies its document.cookie shows.
 			port.postMessage({ t: "head", status: res.status, statusText: res.statusText, headers: res.headers, cookies: m.navigate ? jar.scriptList(url) : undefined });
-			// A page without the runtime (not HTML) can't say where its window is: say it here.
 			const type = res.headers.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
-			if (m.navigate && !(res.status >= 300 && res.status < 400) && !/^\s*(text\/html|application\/xhtml\+xml)/i.test(type))
+			const disposition = res.headers.find(([k]) => k.toLowerCase() === "content-disposition")?.[1] ?? "";
+			const redirect = res.status >= 300 && res.status < 400;
+			if (m.navigate && !redirect && (m.download || /^\s*attachment/i.test(disposition))) {
+				// A download: the browser saves it, and the window stays on its page.
+				const size = Number(res.headers.find(([k]) => k.toLowerCase() === "content-length")?.[1]) || null;
+				const d = { url: url.href, name: fileName(disposition, url), size, type: type.split(";")[0].trim() };
+				this.history.download(m.box, d);
+				this.windows.get(m.win)?.downloading(d);
+			} else if (m.navigate && !redirect && !/^\s*(text\/html|application\/xhtml\+xml)/i.test(type))
+				// A page without the runtime (not HTML) can't say where its window is: say it here.
 				this.windows.get(m.win)?.located(url.href, "", false);
 			const reader = res.body.getReader();
 			for (;;) {
@@ -246,6 +257,51 @@ export class BrowseService {
 			res?.body.cancel().catch(() => {});
 			if (!cancelled) port.postMessage({ t: "error", message: e?.message ?? String(e) });
 		}
+	}
+
+	/**
+	 * A page's source, for view-source: fetched from the box with its cookies
+	 * and credentials, as the page itself was. Resolves { status, statusText,
+	 * headers, text, truncated }.
+	 */
+	async source(boxName, href, limit = 4 << 20) {
+		const box = this.app.boxes.get(boxName);
+		if (!box) throw new Error(`There is no box named ${boxName} in this range.`);
+		const url = new URL(href);
+		const jar = this.jar(boxName);
+		const headers = [["User-Agent", navigator.userAgent], ["Accept", "text/html,application/xhtml+xml,*/*;q=0.8"]];
+		const cookie = jar.header(url);
+		if (cookie) headers.push(["Cookie", cookie]);
+		const auth = this.authFor(boxName, url);
+		if (auth) headers.push(["Authorization", auth.header]);
+		const res = await this.fetchFrom(box, url, { method: "GET", url, headers, body: null });
+		for (const [k, v] of res.headers) if (k.toLowerCase() === "set-cookie") jar.set(url, v);
+		const reader = res.body.getReader();
+		const parts = [];
+		let n = 0, truncated = false;
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			parts.push(value);
+			n += value.length;
+			if (n >= limit) {
+				truncated = true;
+				reader.cancel().catch(() => {});
+				break;
+			}
+		}
+		const bytes = new Uint8Array(n);
+		let at = 0;
+		for (const p of parts) bytes.set(p, at), (at += p.length);
+		const type = res.headers.find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
+		const charset = /charset\s*=\s*"?([\w-]+)/i.exec(type)?.[1] ?? "utf-8";
+		let text;
+		try {
+			text = new TextDecoder(charset).decode(bytes.subarray(0, limit));
+		} catch {
+			text = new TextDecoder().decode(bytes.subarray(0, limit));
+		}
+		return { status: res.status, statusText: res.statusText, headers: res.headers, text, truncated };
 	}
 
 	/**
@@ -387,3 +443,20 @@ function defaultPath(url) {
 	const i = p.lastIndexOf("/");
 	return i <= 0 ? "/" : p.slice(0, i);
 }
+
+/** A download's file name: Content-Disposition's filename* or filename, else the URL's last part. */
+export function fileName(disposition, url) {
+	const star = /filename\*\s*=\s*([\w-]+)'[^']*'([^;]+)/i.exec(disposition);
+	if (star) {
+		try {
+			const v = star[2].trim();
+			return clean(/^utf-8$/i.test(star[1]) ? decodeURIComponent(v) : unescape(v));
+		} catch {}
+	}
+	const plain = /filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]+))/i.exec(disposition);
+	if (plain) return clean((plain[1] ?? plain[2]).replace(/\\(.)/g, "$1").trim());
+	const last = decodeURIComponent(url.pathname.split("/").pop() || "") || url.hostname;
+	return clean(last);
+}
+
+const clean = (n) => n.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").slice(0, 200) || "download";
