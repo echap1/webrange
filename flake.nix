@@ -142,6 +142,8 @@
         export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
         mkdir -p $out
         zig cc -target aarch64-linux-musl -O2 -static -s -o $out/enter ${./nix/enter/enter.c}
+        # ovltar: a build step's overlay upper directory as an image layer (src/build/).
+        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/ovltar ${./nix/enter/ovltar.c}
       '';
 
       # The Trynix modules WebRange reuses, unmodified, beside our config.js.

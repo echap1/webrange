@@ -1,5 +1,11 @@
-// A Dockerfile as a box, as near as a browser can get without building
-// it: FROM is the box's image, COPY/ADD from the build context become box
+// Dockerfiles in imports. Most become a box's `build:` (the Dockerfile and
+// the build context files it copies), built for real in the page
+// (src/build/): buildFor() below.
+//
+// Jail images are the exception: kCTF's nsjail image and pwn.red/jail
+// sandbox the challenge with namespaces a box doesn't give, so they are
+// translated instead (translateDockerfile), as near as a browser gets
+// without building them: FROM is the box's image, COPY/ADD from the build context become box
 // files, ENV its environment, package installs (apt, apk, yum, dnf) Nix
 // packages, other RUN steps and the CMD the box's startup script. Docker
 // builds with network access; boxes have none, so a RUN that downloads
@@ -11,6 +17,7 @@
 // becomes a socat (from Nix) on the same port.
 
 import { RangeBuilder } from "./build.js";
+import { globMatch, hasGlob, parseDockerfile } from "../build/dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
 
 /** Distro package names that are called something else in nixpkgs (null: nothing to install). */
@@ -262,4 +269,66 @@ export function startup(box, run, cmd, workdir = "/") {
 		else box.init = line;
 	}
 	return box;
+}
+
+/** Whether a Dockerfile is a jail image (its last stage copies a whole earlier stage under a prefix). */
+export function isJail(text, args = {}) {
+	const stages = parseStages(text, args);
+	const last = stages.at(-1);
+	if (!last) return false;
+	const whole = last.steps.find((s) => s.op === "COPY" && s.from && s.srcs.length === 1 && /^\/?$/.test(s.srcs[0].replace(/\/\.?$/, "")));
+	return !!(whole && stages.some((s) => s.name === whole.from || String(s.index) === whole.from)) || /pwn\.red\/jail|kctf.*nsjail/.test(last.image);
+}
+
+/**
+ * A Dockerfile and its context as a box's `build:`: the context files are
+ * those its COPY and ADD steps take (the whole folder for COPY .), less what
+ * .dockerignore leaves out. Returns { build, ports } (EXPOSEd ports).
+ */
+export function buildFor(text, ctx, { args = {}, target = null } = {}) {
+	let ins = [];
+	try {
+		ins = parseDockerfile(text);
+	} catch {}
+	const srcs = [];
+	// EXPOSE with ARGs substituted (the last stage's).
+	const ports = (parseStages(text, args).at(-1)?.steps ?? []).filter((s) => s.op === "EXPOSE").flatMap((s) => s.arg.split(/\s+/).map((p) => parseInt(p, 10)).filter(Boolean));
+	for (const i of ins) {
+		if ((i.op !== "COPY" && i.op !== "ADD") || i.flags.from || i.heredocs.length) continue;
+		const w = i.json ?? i.args.split(/\s+/).filter(Boolean);
+		for (const s of w.slice(0, -1)) if (!/^https?:\/\//.test(s)) srcs.push(s.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, ""));
+	}
+	const ignore = (asTextOrNull(ctx(".dockerignore")) ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith("!")).map((l) => l.replace(/^\/+|\/+$/g, ""));
+	const ignored = (p) => ignore.some((g) => globMatch(g, p) || p.startsWith(`${g}/`) || (g.startsWith("**/") && globMatch(g.slice(3), p.split("/").pop())));
+	const wanted = (p) => srcs.some((s) => {
+		if (s === "" || s === ".") return true;
+		if (p === s || p.startsWith(`${s}/`)) return true;
+		if (!hasGlob(s)) return false;
+		const parts = p.split("/");
+		const depth = s.split("/").length;
+		return parts.length >= depth && globMatch(s, parts.slice(0, depth).join("/"));
+	});
+	const context = [];
+	for (const p of ctx.list("")) {
+		if (!wanted(p) || ignored(p) || p === ".dockerignore") continue;
+		const bytes = ctx(p);
+		if (!bytes) continue;
+		const f = RangeBuilder.file(p, bytes);
+		context.push(f);
+	}
+	const build = { dockerfile: text.endsWith("\n") ? text : `${text}\n` };
+	if (context.length) build.context = context;
+	const a = Object.fromEntries(Object.entries(args ?? {}).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)));
+	if (Object.keys(a).length) build.args = a;
+	if (target) build.target = String(target);
+	return { build, ports };
+}
+
+function asTextOrNull(b) {
+	if (!b) return null;
+	try {
+		return new TextDecoder("utf-8", { fatal: true }).decode(b);
+	} catch {
+		return null;
+	}
 }

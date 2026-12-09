@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Container registries send no CORS headers: image boxes pull through this proxy (scripts/registry-proxy.mjs; serve.mjs has it at _registry/). Point it at your own for a static deploy, or remove it to try registries directly. -->
 <meta name="webrange-registry-proxy" content="_registry/">
+<!-- Dockerfile builds (a box's build:) reach the internet through this WebSocket (scripts/egress.mjs; serve.mjs has it at _egress). Remove it, or point it elsewhere, for a static deploy: builds then work only for steps that need no network. -->
+<meta name="webrange-build-egress" content="_egress">
 <!-- Web browser windows show pages from this origin, so a page in a range can't script WebRange: "port+N" (this host, N ports up; serve.mjs serves the site there too) or this site's URL on another origin. Empty: views share this origin. -->
 <meta name="webrange-view-origin" content="port+1">
 <title>WebRange</title>

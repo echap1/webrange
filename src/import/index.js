@@ -16,14 +16,15 @@
 //   containerlab       *.clab.yml: linux nodes, links, exec commands
 //   WebRange           a WebRange config (boxes:) is opened as it is
 //
-// Services come from Dockerfiles as near as the browser gets (dockerfile.js),
-// flags are stored hashed, and an attacker box is added for the player.
+// Services with a Dockerfile become boxes that build it (`build:`, built in
+// the page; jail images are translated instead, dockerfile.js), flags are
+// stored hashed, and an attacker box is added for the player.
 // What doesn't carry over is listed in `notes`, which also head the YAML.
 
 import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { configFromSpec } from "../config.js";
 import { RangeBuilder, asText, slug } from "./build.js";
-import { startup, translateDockerfile } from "./dockerfile.js";
+import { buildFor, isJail, startup, translateDockerfile } from "./dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
 
 export { readPicked } from "./archive.js";
@@ -158,10 +159,25 @@ export async function importFiles(files) {
  * A box for a service: built from a Dockerfile in `ctx` when there is one,
  * else run from `image`. Overrides (compose's command, environment...) win.
  */
-function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, command = null, env = null, nics = [], memoryMiB = null, args = {}, from = null, platform = null }) {
+function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, command = null, env = null, nics = [], memoryMiB = null, args = {}, from = null, platform = null, target = null }) {
 	const df = ctx?.(dockerfile);
 	let box = { name, nics, from };
 	let run = [], cmd = null, workdir = "/";
+	if (df && !isJail(text(df), args)) {
+		// Built for real in the page, like docker compose build.
+		const r = buildFor(text(df), ctx, { args, target });
+		box.build = r.build;
+		box.ports = r.ports;
+		if (env && Object.keys(env).length) box.env = env;
+		if (command != null) box.command = Array.isArray(command) ? command.map(String) : String(command);
+		if (memoryMiB) box.memoryMiB = memoryMiB;
+		if (platform) box.platform = String(platform).replace(/^linux\//, "");
+		const ports = box.ports;
+		delete box.ports;
+		const out = B.box(box);
+		out.ports = ports;
+		return out;
+	}
 	if (df) {
 		const t = translateDockerfile(text(df), ctx, { args, name });
 		for (const n of t.notes) B.note(n);
@@ -233,7 +249,7 @@ function compose(B, js, ctx, { dir = "" } = {}) {
 		const box = dockerBox(B, {
 			name: s.hostname ?? name, ctx: bctx, dockerfile: build?.dockerfile ?? "Dockerfile", image: s.image, command,
 			env: envMap(s.environment), nics, memoryMiB: mib(s.mem_limit ?? s.deploy?.resources?.limits?.memory), args: envMap(build?.args) ?? {},
-			from: dir, platform: s.platform,
+			from: dir, platform: s.platform, target: build?.target ?? null,
 		});
 		if (build && !bctx?.(build.dockerfile ?? "Dockerfile") && s.image) B.note(`${name}: its Dockerfile isn't among the imported files; it runs the image ${s.image} instead.`);
 		// Bind mounts of files that were imported become box files.

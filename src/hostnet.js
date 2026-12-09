@@ -523,7 +523,8 @@ class TcpFlow {
 		this.tries = 0;
 		this.paused = false;
 		this.windowClosed = false;
-		this.id = net.link.open3("tcp", ip4str(p.dst), p.dport, {
+		// A builder's gateway (build/net.js) names the far host instead of its placeholder address.
+		this.id = net.link.open3("tcp", net.hostOf?.(p.dst) ?? ip4str(p.dst), p.dport, {
 			ok: () => {
 				if (this.state !== "connecting") return void net.link.close(this.id);
 				this.state = "synrcvd";

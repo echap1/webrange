@@ -15,6 +15,9 @@
 //               env?: { KEY: "value" },        // for the image's command, terminals and init
 //               command?: ["arg", ...] | "sh -c string",   // instead of the image's CMD
 //               platform?: "amd64",           // which of its platforms (default: the box's arch, else emulated)
+//               build?: { dockerfile: "FROM ...",  // or build the image from a Dockerfile (build/builder.js)
+//                         context?: [{ path: "rel/path", content? | base64?, mode? }],  // its build context
+//                         args?: { NAME: "value" }, target?: "stage" },
 //               files?: [{ path: "/abs/path",  // written at boot, before init (box.js writeFiles)
 //                          content?: "text" | base64?: "bytes as base64",
 //                          mode?: "644", owner?: "user[:group]" }],
@@ -189,6 +192,23 @@ export function rangeProblems(spec) {
 		if (b.memoryMiB != null && !(b.memoryMiB >= 64 && b.memoryMiB <= 4096)) out.push(`${b.name}: memory must be 64–4096 MiB`);
 		if (!normalizeArch(b.arch)) out.push(`${b.name}: arch ${JSON.stringify(b.arch)} is not arm64 or amd64`);
 		if (b.image != null && !/^[^\s]+$/.test(b.image)) out.push(`${b.name}: image ${JSON.stringify(b.image)} is not an image reference`);
+		if (b.build) {
+			if (b.image != null) out.push(`${b.name}: give image or build, not both`);
+			if (!String(b.build.dockerfile ?? "").trim()) out.push(`${b.name}: build needs a dockerfile`);
+			else if (!/^\s*FROM\s/im.test(b.build.dockerfile)) out.push(`${b.name}: build's dockerfile has no FROM line`);
+			const ctx = new Set();
+			for (const f of b.build.context ?? []) {
+				const where = `${b.name}: build context file ${JSON.stringify(f.path ?? "")}`;
+				const p = String(f.path ?? "").replace(/^\.\//, "");
+				if (!p || p.startsWith("/") || p.endsWith("/") || p.split("/").includes("..")) out.push(`${where}: path must be relative to the context, like app.py or src/main.c`);
+				else if (ctx.has(p)) out.push(`${where}: context lists it twice`);
+				ctx.add(p);
+				if (f.content != null && f.base64 != null) out.push(`${where}: give content or base64, not both`);
+				if (f.base64 != null && !isBase64(f.base64)) out.push(`${where}: base64 is not valid base64`);
+				if (f.mode != null && !/^[0-7]{3,4}$/.test(String(f.mode))) out.push(`${where}: mode ${JSON.stringify(f.mode)} is not an octal mode like 644 or 0755`);
+			}
+			for (const k of Object.keys(b.build.args ?? {})) if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) out.push(`${b.name}: build arg ${JSON.stringify(k)} isn't a variable name`);
+		}
 		const paths = new Set();
 		for (const f of b.files ?? []) {
 			const where = `${b.name}: file ${JSON.stringify(f.path ?? "")}`;

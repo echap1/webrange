@@ -22,6 +22,7 @@ export class RemoteVm {
 	 * @param {{ entries: object[] }} [opts.image] amd64: a root file system shared at /webrange/image (qemu-worker.js writeImage)
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
 	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js)
+	 * @param {boolean} [opts.io] arm64: a writable in-memory file system at /webrange/io the guest writes and the page reads (ioRead; Dockerfile builds)
 	 * @param {(msg: string) => void} [opts.log]
 	 * @param {(stream: {readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>, close(): void}) => void} [opts.onGui]
 	 *        the guest's wland relay connected: a byte stream for the page's compositor (gui.js)
@@ -32,7 +33,7 @@ export class RemoteVm {
 		return vm;
 	}
 
-	constructor({ name, arch = DEFAULT_ARCH, distro, memoryMiB, mac, macs, ports = [], tools, segment, image, log, onGui }) {
+	constructor({ name, arch = DEFAULT_ARCH, distro, memoryMiB, mac, macs, ports = [], tools, segment, image, io, log, onGui }) {
 		this.name = name;
 		this.arch = arch;
 		const a = ARCHES[arch];
@@ -83,7 +84,7 @@ export class RemoteVm {
 		} }));
 		const opts = a.engine === "qemu"
 			? { name, engine: a.engineUrl, guest: a.guestUrl, memoryMiB, macs: macs ?? [mac], nics: ports.length, image, bootTimeoutMs: 240000, debug: !!globalThis.WEBRANGE_DEBUG }
-			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image, vk: true };
+			: { sdk: SDK_URL, distro, memoryMiB, mac, nics: ports.length, tools, segment, image, io, vk: !io };
 		this.worker.postMessage({ t: "boot", opts });
 	}
 
@@ -206,6 +207,31 @@ export class RemoteVm {
 			throw e;
 		}
 		return pty;
+	}
+
+	/**
+	 * A file the guest wrote in /webrange/io (opts.io). The guest owns that
+	 * directory: the page only reads it (changes from this side would leave
+	 * the guest's view of it stale).
+	 */
+	async ioRead(path) {
+		const buf = await this.call({ t: "io-read", path })[1];
+		return new Uint8Array(buf);
+	}
+
+	/** Files for the guest ([{ path, data: Uint8Array, mode? }]), served read-only at `path` while the box runs. */
+	mountFiles(path, files) {
+		return this.call({ t: "mount-files", path, files })[1];
+	}
+
+	/** Serve a container image's merged layers ({ layers, memory? }, oci-fs.js) read-only at `path`, while the box runs. */
+	mountImage(path, image) {
+		return this.call({ t: "mount-image", path, image })[1];
+	}
+
+	/** Undo mountImage. */
+	unmount(path) {
+		return this.call({ t: "unmount", path })[1];
 	}
 
 	/** A store path the page kept in memory (no OPFS): give this box its own copy. */
