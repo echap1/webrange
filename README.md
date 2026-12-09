@@ -89,8 +89,11 @@ Safari 27+. The default range boots in a few seconds. Change it with
   CSS, scripts and images, forms, `fetch`) goes out from that box over
   its own network, so servers see the box's address and the box's routes
   and `/etc/hosts` apply. Back, Forward, Reload; Ctrl+L focuses the
-  address. Each box keeps its own cookies while the page is open. Plain
-  HTTP only (no HTTPS yet).
+  address. Each box keeps its own cookies while the page is open.
+  `https://` and `wss://` work too: the box makes the TLS connection, and
+  a padlock by the address shows the TLS version, the certificate's
+  subject, and whether the box's CA certificates verify it (a range's
+  self-signed certificates load anyway, with a warning sign).
 - **Settings** is a normal window on the desktop, not a modal: drag it,
   resize it, maximize it, and keep using the terminals while it's open.
   It edits a draft of the range, in four sections:
@@ -660,7 +663,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
-| `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server. |
+| `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
@@ -894,7 +897,14 @@ and the guest control channel to the console.
   **tcpvsock** (`nix/tcpvsock`, a static aarch64 helper served at
   `/opt/webrange`, started the first time a box browses), which resolves
   the name with the box's resolver and connects from its network stack;
-  amd64 boxes do the same in wragent (`T` messages). Redirects are
+  amd64 boxes do the same in wragent (`T` messages). **HTTPS** is TLS
+  inside the box too (`nix/tls`, mbedTLS compiled with zig: TLS 1.2 and
+  1.3, SNI, ALPN `http/1.1`): tcpvsock speaks it itself, and wragent runs
+  `/opt/webrange/tlsrelay` for amd64 boxes; the page only sees plaintext.
+  Certificates are checked against the box's
+  `/etc/ssl/certs/ca-certificates.crt` (append a range CA there to make
+  its sites verify), but an unverified one is still used, as a range
+  needs. Redirects are
   rewritten into the view, `X-Frame-Options` and CSP `frame-ancestors`
   are dropped so the page can be framed, and the frame gets COEP headers
   to load in the isolated page. Set-Cookie can't reach a service worker's
@@ -959,8 +969,7 @@ and the guest control channel to the console.
 - **Downloads**: no lazy download-on-first-use yet (Trynix has it), so a
   package's whole closure downloads before it's linked. Wireshark's
   closure is about 400 MB to download (1.7 GB in OPFS), once per browser.
-- **Web browser windows**: plain HTTP only; `https://` would need TLS in
-  the page. Pages share one view origin, so pages of different boxes
+- **Web browser windows**: pages share one view origin, so pages of different boxes
   could reach each other's frames (not the WebRange tab). A static
   deploy with no second origin shares WebRange's origin. Browsers
   without the Navigation API (older Firefox and Safari) let a script's

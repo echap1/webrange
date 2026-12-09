@@ -80,12 +80,38 @@
         zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tapvsock ${./nix/tapvsock/tapvsock.c}
       '';
 
-      # tcpvsock (nix/tcpvsock): TCP connections out of a box for the page's
-      # web browser windows (src/browse/). Static aarch64, like tapvsock.
-      tcpvsockFor = pkgs: pkgs.runCommand "webrange-tcpvsock" { nativeBuildInputs = [ pkgs.zig ]; } ''
+      # mbedTLS (nixpkgs' source, Apache-2.0) as a static library for a zig
+      # target: the TLS in boxes' https: and wss: connections (nix/tls).
+      mbedtlsFor = pkgs: target: pkgs.runCommand "webrange-mbedtls-${target}" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out/lib obj
+        cp -r ${pkgs.mbedtls.src}/include $out/include
+        for f in ${pkgs.mbedtls.src}/library/*.c; do
+          zig cc -target ${target} -O2 -I $out/include -I ${pkgs.mbedtls.src}/library -c $f -o obj/$(basename $f .c).o &
+          [ $(jobs -r | wc -l) -ge $NIX_BUILD_CORES ] && wait -n
+        done
+        wait
+        zig ar rcs $out/lib/libmbedtls.a obj/*.o
+        cp ${pkgs.mbedtls.src}/LICENSE $out/LICENSE
+      '';
+
+      # tcpvsock (nix/tcpvsock): TCP (and TLS, nix/tls) connections out of a
+      # box for the page's web browser windows (src/browse/). Static aarch64,
+      # like tapvsock.
+      tcpvsockFor = pkgs: let tls = mbedtlsFor pkgs "aarch64-linux-musl"; in
+        pkgs.runCommand "webrange-tcpvsock" { nativeBuildInputs = [ pkgs.zig ]; } ''
         export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
         mkdir -p $out
-        zig cc -target aarch64-linux-musl -O2 -static -s -o $out/tcpvsock ${./nix/tcpvsock/tcpvsock.c}
+        zig cc -target aarch64-linux-musl -O2 -static -s -I ${tls}/include -I ${./nix/tls} -o $out/tcpvsock \
+          ${./nix/tcpvsock/tcpvsock.c} ${./nix/tls}/tls.c ${tls}/lib/libmbedtls.a
+      '';
+      # tlsrelay (nix/tls): TLS connections out of an amd64 box, run by wragent.
+      tlsrelayX86For = pkgs: let tls = mbedtlsFor pkgs "x86_64-linux-musl"; in
+        pkgs.runCommand "webrange-tlsrelay-x86_64" { nativeBuildInputs = [ pkgs.zig ]; } ''
+        export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+        mkdir -p $out
+        zig cc -target x86_64-linux-musl -O2 -static -s -I ${tls}/include -o $out/tlsrelay \
+          ${./nix/tls}/tlsrelay.c ${./nix/tls}/tls.c ${tls}/lib/libmbedtls.a
       '';
 
       # enter (nix/enter): runs terminals, exec and the image's command
@@ -149,7 +175,7 @@
       # Alpine guest (nix/x86-guest). Both are fetches and repacks, so any
       # host builds them; the x86 kernel comes from cache.nixos.org.
       qemuFor = pkgs: import ./nix/qemu-engine.nix { inherit pkgs; };
-      x86GuestFor = pkgs: import ./nix/x86-guest { inherit pkgs; x86 = nixpkgs.legacyPackages.x86_64-linux; };
+      x86GuestFor = pkgs: import ./nix/x86-guest { inherit pkgs; x86 = nixpkgs.legacyPackages.x86_64-linux; tlsrelay = tlsrelayX86For pkgs; };
 
       vendorFor = pkgs:
         let s = sources pkgs; in

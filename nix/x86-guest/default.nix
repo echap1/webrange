@@ -8,7 +8,7 @@
 #
 # Everything here is a fetch or a repack, so any host can build it (an x86
 # kernel is never compiled; wragent is cross-built with zig cc like tapvsock).
-{ pkgs, x86 }:
+{ pkgs, x86, tlsrelay }:
 let
   alpineVersion = "3.24.4";
   # Alpine's docker-alpine repository carries the release minirootfs per arch.
@@ -88,6 +88,8 @@ pkgs.runCommand "webrange-x86-guest-${alpineVersion}" {
   install -Dm755 ${./agent} root/usr/lib/webrange/agent
   install -Dm755 ${wragent}/wragent root/usr/lib/webrange/wragent
   install -Dm755 ${wragent}/enter root/opt/webrange/enter
+  # TLS for web browser windows' https: and wss: (nix/tls), run by wragent.
+  install -Dm755 ${tlsrelay}/tlsrelay root/opt/webrange/tlsrelay
   install -Dm755 ${./net} root/usr/lib/kw/net
   install -m644 ${./inittab} root/etc/inittab
   echo 'user:x:1000:1000::/home/user:/bin/sh' >> root/etc/passwd

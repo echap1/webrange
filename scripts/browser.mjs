@@ -12,7 +12,10 @@
 // whose connections go through wragent instead of tcpvsock.
 //
 //   node scripts/browser.mjs [site-root]
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { encodeRange } from "../src/range.js";
 
@@ -24,6 +27,14 @@ await new Promise((r) => server.stdout.once("data", r));
 process.on("exit", () => server.kill());
 
 const x86 = !!process.env.X86;
+// The web box's HTTPS certificate, from a range CA the client box doesn't trust until told to.
+const pki = mkdtempSync(join(tmpdir(), "webrange-pki-"));
+const ossl = (...a) => execFileSync("openssl", a, { cwd: pki, stdio: ["ignore", "ignore", "pipe"] });
+ossl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Range CA");
+ossl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "web.key", "-out", "web.csr", "-subj", "/CN=web");
+writeFileSync(join(pki, "ext"), "subjectAltName=DNS:web,IP:10.3.0.10\n");
+ossl("x509", "-req", "-in", "web.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "web.pem", "-days", "2", "-extfile", "ext");
+const pem = (f) => readFileSync(join(pki, f), "utf8");
 // The web box's site: a small Python server (Nix python3).
 const pages = {
 	"/": `<!doctype html><html><head><title>Web box</title><link rel="stylesheet" href="/style.css"></head>
@@ -47,7 +58,7 @@ fetch("/cookie").then((r) => r.text()).then((t) => { document.getElementById("se
 </script>`,
 	"/ws.html": `<!doctype html><title>WS</title><p id="ws">connecting</p><script>
 const out = [];
-const ws = new WebSocket("ws://" + location.host + "/ws");
+const ws = new WebSocket(location.search === "?s" ? "wss://web/ws" : "ws://" + location.host + "/ws");
 ws.binaryType = "arraybuffer";
 ws.onopen = () => { ws.send("hello"); ws.send(new Uint8Array([1, 2, 3])); ws.send("x".repeat(70000)); };
 ws.onmessage = (e) => {
@@ -120,9 +131,16 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         self.send(200, "method=POST body=" + self.rfile.read(n).decode())
+import ssl, threading
+tls = http.server.ThreadingHTTPServer(("", 443), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/web.pem", "/web.key")
+tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+threading.Thread(target=tls.serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(("", 80), H).serve_forever()
 `;
-const init = `cat > /srv.py <<'PYEOF'\n${serverPy}\nPYEOF\nsetsid python3 /srv.py </dev/null >/var/log/srv.log 2>&1 &`;
+const init = `cat > /srv.py <<'PYEOF'\n${serverPy}\nPYEOF\n` +
+	`cat > /web.pem <<'PEM'\n${pem("web.pem")}PEM\ncat > /web.key <<'PEM'\n${pem("web.key")}PEM\nsetsid python3 /srv.py </dev/null >/var/log/srv.log 2>&1 &`;
 
 const spec = {
 	v: 1,
@@ -296,7 +314,8 @@ await nav("#blank", onPage2, "target=_blank link opens in the browser window");
 await nav("#fsub", async () => (await body()) === "method=POST body=via=submit%28%29", "form.submit() posts through the view");
 await nav("#push", async () => (await addr()) === "http://web/pushed?x=1" && (await page.textContent(".win.browser .titlebar .title")) === "Pushed", "pushState: address and title follow");
 await go("web/nav.html");
-await settle(async () => (await text("#nav")) === "nav page", "nav page");
+// (The pushed page is nav.html's document too: wait for the new load.)
+await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "Nav" && (await text("#nav")) === "nav page", "nav page");
 check("the page runs on its own origin", new URL(frame().url()).origin !== new URL(page.url()).origin, new URL(frame().url()).origin);
 await frame().click("#top");
 check("the page can't script the WebRange tab", await settle(async () => /^blocked/.test(await page.textContent(".win.browser .titlebar .title")), "blocked"), await page.textContent(".win.browser .titlebar .title"));
@@ -311,6 +330,28 @@ const other = await frame().evaluate(() => new Promise((resolve) => {
 check("a page can't load as another box sees it", /can't load addresses as web sees them/.test(other), other.slice(0, 100));
 await go("web/csp");
 check("a page with a strict CSP still runs the runtime", await settle(async () => (await page.textContent(".win.browser .titlebar .title")) === "CSP page", "csp title"));
+
+// HTTPS from the box: TLS inside the box, the page sees plaintext; wss: too.
+const lock = () => page.evaluate(() => { const l = document.querySelector(".win.browser .lock"); return l && !l.hidden ? { cls: l.className, title: l.title } : null; });
+await go("https://web/");
+check("https page loads through the box", await settle(async () => (await text("#hello")) === "hello from web", "https index"), await body());
+check("https page's stylesheet loads", await settle(async () => (await frame().evaluate(() => getComputedStyle(document.querySelector("h1")).color)) === "rgb(1, 2, 3)", "https css"));
+const l1 = await settle(lock, "lock");
+check("padlock warns of an unverified certificate", /warn/.test(l1?.cls) && /CN=web/.test(l1?.title) && /TLS/.test(l1?.title), JSON.stringify(l1));
+await go("https://web/whoami");
+check("https request leaves from the client box", await settle(async () => (await body()) === "remote=10.1.0.10", "https whoami"), await body());
+await go("https://web/ws.html?s");
+const wss = await settle(async () => { const t = await text("#ws"); return /closed/.test(t) && t; }, "wss");
+check("wss: WebSocket echo through the box", wss === "hello bin1,2,3 long70000 closed 1000 true", wss);
+await page.evaluate(async (ca) => window.webrange.boxes.get("client").vm.exec("sh", ["-c", `mkdir -p /etc/ssl/certs && cat >> /etc/ssl/certs/ca-certificates.crt <<'PEM'\n${ca}PEM`], { user: "root" }), pem("ca.pem"));
+await go("https://10.3.0.10/page2.html");
+await settle(async () => (await text("#p2")) === "this is page two", "https page2");
+const l2 = await settle(async () => { const l = await lock(); return /ok/.test(l?.cls) && l; }, "verified lock");
+check("padlock shows a certificate the box's CAs verify", !!l2, JSON.stringify(await lock()));
+await go("https://web:80/");
+check("TLS to a plain-HTTP port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "tls error page"), (await body())?.slice(0, 160));
+await go("http://web/page2.html");
+check("no padlock on http", await settle(async () => (await text("#p2")) === "this is page two" && !(await lock()), "no lock"));
 
 await go("web:81/");
 check("closed port gives an error page", await settle(async () => /couldn't connect/.test(await body()), "error page"), (await body())?.slice(0, 120));

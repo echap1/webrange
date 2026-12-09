@@ -536,11 +536,13 @@ export class Box {
 	 * the page's web browser windows. arm64 boxes connect through tcpvsock,
 	 * which starts the first time it's needed (an idle box runs nothing).
 	 */
-	async openTcp(host, port, { tls = false } = {}) {
+	async openTcp(host, port, { tls = false, servername = host } = {}) {
 		if (this.state !== "running" && this.state !== "installing") throw new Error(`${this.name} is not running`);
-		if (tls) throw new Error("TLS (https:, wss:) isn't supported yet");
+		// SNI is a DNS name: none for an IP literal (or one with spaces, which the helper's line can't carry).
+		const sni = tls && servername && !/^[\d.]+$|:|\s/.test(servername) ? servername.replace(/^\[|\]$/g, "") : null;
+		const opts = { tls, servername: sni };
 		try {
-			return await this.vm.openTcp(host, port);
+			return await this.vm.openTcp(host, port, opts);
 		} catch (e) {
 			if (e.code !== "ECONNREFUSED") throw e;
 		}
@@ -549,7 +551,7 @@ export class Box {
 		await this.tcpHelper;
 		for (let i = 0; ; i++) {
 			try {
-				return await this.vm.openTcp(host, port);
+				return await this.vm.openTcp(host, port, opts);
 			} catch (e) {
 				if (e.code !== "ECONNREFUSED" || i >= 20) throw e;
 				await new Promise((r) => setTimeout(r, 100));

@@ -29,6 +29,8 @@ export class BrowserWindow {
 		this.onMessage = (e) => this.message(e);
 		window.addEventListener("message", this.onMessage);
 		this.titleEl = h("span", { className: "title" }, "New page");
+		this.tlsInfo = new Map(); // origin -> what the box's TLS connection said
+		this.lock = h("span", { className: "lock", hidden: true });
 		this.url = h("input", { className: "addr", type: "text", spellcheck: false, autocomplete: "off", placeholder: "Address, as the box would type it: 10.10.0.20, target:8080/admin",
 			"aria-label": "Address",
 			onkeydown: (e) => {
@@ -66,6 +68,7 @@ export class BrowserWindow {
 			h("nav", { className: "urlbar" },
 				this.backBtn, this.fwdBtn, this.reloadBtn,
 				h("span", { className: "from", title: `Requests go out from ${box.name}, over its own network` }, `from ${box.name}`),
+				this.lock,
 				this.url,
 			),
 			h("div", { className: "bbody" }, this.frame, this.start, this.status),
@@ -116,7 +119,7 @@ export class BrowserWindow {
 		} catch {
 			return this.fail(`"${text}" isn't an address.`);
 		}
-		if (target.protocol !== "http:" && target.protocol !== "https:") return this.fail(`${target.protocol} addresses can't be opened here: only http://.`);
+		if (target.protocol !== "http:" && target.protocol !== "https:") return this.fail(`${target.protocol} addresses can't be opened here: only http:// and https://.`);
 		// user:password@host: Basic credentials for that site, sent up front (and kept out of the address).
 		if (target.username || target.password) {
 			this.browse.setAuth(this.box.name, target, null, decodeURIComponent(target.username), decodeURIComponent(target.password));
@@ -250,6 +253,27 @@ export class BrowserWindow {
 		}
 	}
 
+	/** An https: page's connection, from client.js: "version|cipher|verified|subject". */
+	secured(origin, info) {
+		this.tlsInfo.set(origin, info);
+		if (this.current && new URL(this.current).origin === origin) this.renderLock();
+	}
+
+	renderLock() {
+		let u = null;
+		try { u = this.current && new URL(this.current); } catch {}
+		this.lock.hidden = u?.protocol !== "https:";
+		if (this.lock.hidden) return;
+		const [version, cipher, verified, subject] = (this.tlsInfo.get(u.origin) ?? "").split("|");
+		const ok = verified === "verified";
+		this.lock.className = `lock ${ok ? "ok" : "warn"}`;
+		this.lock.textContent = ok ? "🔒" : "⚠";
+		this.lock.title = version
+			? `${version}, ${cipher}\nCertificate: ${subject || "(no subject)"}\n${ok ? "Verified against the box's CA certificates" : "Not verified by the box's CA certificates (self-signed or unknown issuer): shown anyway, as in a range"}`
+			: "Encrypted (TLS from the box)";
+		this.lock.setAttribute("aria-label", ok ? "Secure connection" : "Certificate not verified");
+	}
+
 	/** The frame is showing `target` (from its runtime, or client.js for pages without one). */
 	located(target, title, fromRuntime = true) {
 		if (!fromRuntime) this.runtime = false;
@@ -265,6 +289,7 @@ export class BrowserWindow {
 		}
 		this.pending = false;
 		if (document.activeElement !== this.url) this.url.value = target;
+		this.renderLock();
 		this.titleEl.textContent = title.trim() || new URL(target).host;
 	}
 

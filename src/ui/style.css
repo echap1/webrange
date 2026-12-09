@@ -324,6 +324,8 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .win.browser .urlbar .nav:disabled { opacity: .35; }
 .win.browser .urlbar .from { flex: none; font-size: 11px; color: #eff0f1; padding: 2px 7px; border-radius: 10px; margin-left: 2px;
 	background: color-mix(in srgb, var(--vm) 45%, #1d2023); white-space: nowrap; }
+.win.browser .urlbar .lock { flex: none; font-size: 13px; padding: 0 2px; cursor: default; }
+.win.browser .urlbar .lock.warn { color: #f0a030; }
 .win.browser .urlbar .addr { flex: 1; min-width: 0; height: 24px; padding: 0 8px; border-radius: 12px; font: 12.5px ui-monospace, monospace; }
 .win.browser .bbody { position: relative; flex: 1; min-height: 0; background: #fff; }
 /* color-scheme: normal, as a top-level tab has: the WebRange page is dark, and a frame inherits
