@@ -350,6 +350,56 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 table.fwds input[type=number] { width: 90px; }
 .hostline .led { flex: none; }
 .hostline[hidden] { display: none; }
+
+/* --- CTF: the Challenges window and the top bar's button ----------- */
+#ctf { border-color: #e8590c; }
+#ctf.on { background: color-mix(in srgb, #e8590c 30%, var(--raised)); }
+.ctfwin[hidden] { display: none; }
+.ctfwin .ctfbody { flex: 1; overflow-y: auto; padding: 12px 14px; background: var(--panel); color: var(--text); }
+.ctfwin .ctfhead { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.ctfwin .score { flex: 1; display: flex; align-items: baseline; gap: 2px; }
+.ctfwin .score b { font-size: 22px; }
+.ctfwin .score small { margin-left: 10px; color: var(--dim); }
+.ctfwin .desc { white-space: pre-wrap; margin: 6px 0; line-height: 1.45; }
+.ctfwin .intro { color: var(--dim); }
+.ctfwin h3 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .09em; color: var(--dim); margin: 14px 0 6px; }
+.ctfwin .chals { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ctfwin .chal { border: 1px solid var(--line); border-radius: 8px; background: var(--raised); }
+.ctfwin .chal.solved { border-color: color-mix(in srgb, var(--ok) 60%, var(--line)); }
+.ctfwin .chal.locked { opacity: .7; }
+.ctfwin .chead { width: 100%; display: flex; align-items: center; gap: 8px; background: none; border: none; text-align: left; padding: 8px 10px; }
+.ctfwin .chead .mark { width: 16px; color: var(--ok); font-size: 12px; }
+.ctfwin .chead .cname { flex: 1; font-weight: 600; }
+.ctfwin .chead .pts { font: 12px ui-monospace, monospace; color: var(--dim); }
+.ctfwin .cbody { padding: 0 10px 10px 34px; display: flex; flex-direction: column; gap: 8px; }
+.ctfwin .cbody p { margin: 0; }
+.ctfwin .where { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ctfwin .where code { font-size: 12px; background: #0e1116; padding: 2px 6px; border-radius: 4px; }
+.ctfwin .where button { padding: 2px 8px; font-size: 12px; }
+.ctfwin .hint { color: var(--dim); }
+.ctfwin .submit { display: flex; gap: 6px; }
+.ctfwin .submit input { flex: 1; min-width: 0; }
+.ctfwin .bad { color: var(--bad); }
+.ctfwin .small { font-size: 11px; margin-top: 14px; }
+.configview .imported { padding: 8px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); font-size: 12.5px; max-height: 30%; overflow-y: auto; }
+.configview .imported.bad { background: color-mix(in srgb, var(--bad) 12%, var(--panel)); }
+.configview .imported ul { margin: 6px 0 0; padding-left: 18px; color: var(--dim); }
+.configview .imported .x { background: none; border: none; color: var(--dim); }
+.ctfview .check, .ctfform .check { display: inline-flex; align-items: center; gap: 6px; }
+.ctfview > .row { margin: 10px 0; }
+.ctfview h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .09em; color: var(--dim); margin: 16px 0 8px; }
+.ctfform .flags, .ctfform .hintlist { display: flex; flex-direction: column; gap: 6px; }
+.ctfform .flagrow { display: flex; align-items: center; gap: 8px; }
+.ctfform .flagrow code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.ctfform .flagrow small { color: var(--dim); }
+.ctfform .x { background: none; border-color: transparent; color: var(--dim); }
+.ctfform .x:hover { color: var(--bad); }
+.ctfform .reqs { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.ctfform .hintlist textarea { flex: 1; }
+.ctfform .bad { color: var(--bad); font-size: 12px; }
+.ctfform { min-width: 0; }
+.ctfform .field input:not([type=checkbox]), .ctfform .field select, .ctfform .field textarea { width: 100%; min-width: 0; box-sizing: border-box; }
+.ctfform .inline input { width: auto; flex: 1; }
 .win.browser .auth { position: absolute; left: 50%; top: 36px; transform: translateX(-50%); width: min(360px, 90%); padding: 16px 18px;
 	display: flex; flex-direction: column; gap: 8px; background: #2a2e32; color: #eff0f1; border: 1px solid #4d5357; border-radius: 8px; box-shadow: 0 12px 36px #000b; z-index: 2; }
 .win.browser .auth h3 { margin: 0; font-size: 15px; }

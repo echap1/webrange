@@ -28,6 +28,12 @@ What a range can have:
 - **Your real network, optionally**: with a small helper running on your
   computer, boxes can reach your LAN, and ports on your computer can
   forward into the range.
+- **CTF mode**: a `ctf:` section makes the range a set of challenges, with
+  a Challenges window where players submit flags (checked in the page,
+  stored as SHA-256 hashes), hints, unlocks and a score.
+- **Importers** for other CTF and range formats: CTFd/ctfcli, kCTF, rCDS,
+  OpenChallSpec, docker-compose, KYPO/CyberRangeCZ, Vagrant, containerlab,
+  plain Dockerfiles and CTFd exports.
 - Terminal windows per box (tabs, copy/paste, find, zoom), a status
   sidebar, and a Settings window with a form editor and a YAML editor.
 
@@ -46,6 +52,8 @@ switched LAN.
 - [Container images (Docker)](#container-images-docker)
 - [GUI apps and Vulkan](#gui-apps-and-vulkan)
 - [Host LAN and port forwards (local helper)](#host-lan-and-port-forwards-local-helper)
+- [CTF mode](#ctf-mode)
+- [Importing other formats](#importing-other-formats)
 - [Building, deploying and testing](#building-deploying-and-testing)
 - [How it works](#how-it-works)
 - [Known limitations](#known-limitations)
@@ -161,6 +169,7 @@ Top level:
 | `boxes` | yes | List of boxes (below). |
 | `forwards` | | Port forwards from your computer into the range: a list of `{ port, box, to }`. Needs the local helper; see [Host LAN and port forwards](#host-lan-and-port-forwards-local-helper). |
 | `helper` | `ws://127.0.0.1:7655` | Where the local helper listens. |
+| `ctf` | | Makes the range a CTF: `title`, `description` and `challenges`. See [CTF mode](#ctf-mode). |
 
 Each network:
 
@@ -444,6 +453,94 @@ terminal: it opens as a window on the page, framed in the box's colour.
   the first time (once per browser), every pixel is drawn by an emulated
   CPU, and `dumpcap` takes a few seconds to start capturing.
 
+## CTF mode
+
+A config with a `ctf:` section is a CTF: the page opens a **Challenges**
+window beside the terminals, and the top bar's **Challenges** button shows
+the score and opens it again. Each challenge has its task, the box it runs
+on (with buttons for a terminal or web browser there), hints shown one at
+a time, and a box for its flag. Challenges with `requires:` stay locked
+until those are solved. **Settings > CTF** edits all of it.
+
+```yaml
+ctf:
+  title: Two-subnet pivot
+  description: Get from the attacker box to the database.
+  challenges:
+    - name: Open ports
+      category: recon
+      points: 100
+      description: Something on target answers on an odd port.
+      box: target
+      connection: nc target 4444
+      flags:
+        - sha256:7644d4744c3ae2e47564e493f15496d84c90ddf870e564882596de965c7d062c   # flag{x}
+      hints: [Scan every port.]
+    - name: Root
+      points: 200
+      requires: [Open ports]
+      flags: ["regex:flag\\{root_[0-9a-f]{8}\\}"]
+      caseInsensitive: true
+```
+
+Each challenge:
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Unique; `requires` refers to it. |
+| `category`, `points`, `description` | Shown to players. |
+| `box`, `connection` | Where it runs and how to reach it. |
+| `flags` | Accepted answers: `sha256:<hex>` (the SHA-256 of the flag, what Settings stores when you add one: `printf %s 'flag{x}' \| sha256sum`), `regex:<pattern>` (must match the whole answer), or the flag in plain text. |
+| `caseInsensitive` | Any letter case; a `sha256:` flag is then the hash of the lowercase flag. |
+| `hints` | Shown one at a time on request. |
+| `requires` | Challenges to solve first. |
+
+There is no server: flags are checked in the page, and progress (solved
+challenges, hints shown) is kept in the player's browser, per range.
+Hashing keeps flags out of the link's plain text, but the boxes hold the
+flags they serve, so a player who reads the config's `files:` and `init:`
+can find them. It's for training and practice, not for a scored
+competition between strangers.
+
+## Importing other formats
+
+**Settings > Config file > Import…** (files, or a `.zip` / `.tar` /
+`.tar.gz`), **Import folder…**, or a drop on the config editor, turns
+another format into a WebRange config. A folder or archive may hold many
+challenges; they become one range. Flags are stored hashed, an `attacker`
+box with `nmap`, `curl`, `netcat` and `tcpdump` is added on every network
+unless the source has one, challenge downloads go in its home folder, and
+everything that couldn't carry over is listed above the editor and as
+comments at the top of the config. Check it, then Apply.
+
+| Format | Files | What carries over |
+| --- | --- | --- |
+| CTFd / ctfcli | `challenge.yml` | Name, category, description, value, static and regex flags (case-insensitive), hints, requirements, files, `connection_info`; `image: .` builds from the Dockerfile beside it, a registry image runs as it is, a `docker-compose.yml` beside it is imported. |
+| CTFd export | the admin export `.zip` (`db/*.json`, `uploads/`) | Every challenge, flag, hint, requirement and file, and the CTF's name. Not the services behind them. |
+| rCDS (redpwn) | `challenge.yaml` with `containers` / `expose` / `provide` | Containers (build or image, env, memory), the exposed port as the connection, flag (string, `file:` or `regex:`), provided files. |
+| OpenChallSpec | `challenge.yml` with `spec: 0.0.1` | Title, categories, flags (text and regex), hints, score, `service` or `deployment` containers, downloads, `unlocked_by`. |
+| kCTF | `challenge.yaml` + `challenge/Dockerfile`, `challenge/flag` | The chroot stage as the box, its files, the challenge on port 1337 through `socat` instead of nsjail, the flag. |
+| docker-compose | `docker-compose.yml`, `compose.yaml` | Services (image or build, command, entrypoint, environment, memory, platform, bind-mounted files), networks with their `ipam` subnets, fixed `ipv4_address`es. |
+| KYPO / CyberRangeCZ | `topology.yml`, `training.json` | Hosts, routers, networks, addresses; training levels as challenges in order, with answers, hints and scores, info levels in the description. |
+| Vagrant | `Vagrantfile` | Machines, hostnames, `private_network` addresses, memory, `shell` provisioners as startup scripts (package installs as Nix packages). |
+| containerlab | `*.clab.yml` | Nodes, each link as a two-box network, addresses from `ip addr add` in `exec`, other `exec` commands, images of `linux` nodes. |
+| Dockerfile | `Dockerfile` | One box (below). |
+
+**Dockerfiles** are translated, not built (a browser can't run a build):
+`FROM` is the box's image, `COPY`/`ADD` from the imported files become box
+files, `ENV` its environment, `apt`/`apk`/`yum`/`dnf` installs Nix packages
+(names guessed from the distro's), other `RUN` steps and `WORKDIR`/`USER`/
+`CMD` its startup script. `RUN` steps that download (pip, npm, curl, git)
+can't run without the internet and are left as comments. Jail images
+(kCTF's nsjail image, `pwn.red/jail`) become the system they jail, with
+`socat` on the same port and no sandbox.
+
+What none of them get: Windows machines (KYPO, Vagrant and Ludus images),
+per-player flags generated at deploy time (KYPO variant answers, CTFd
+instancers), Ansible/Puppet/Chef provisioning, dynamic scoring, hint
+costs, attempt limits, team play and a shared scoreboard (there's no
+server), and network operating systems (containerlab's SR Linux, cEOS).
+
 ## Host LAN and port forwards (local helper)
 
 A web page can't open network connections of its own, so a range is
@@ -568,6 +665,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
+| `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology and training, Vagrant, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
 Run them one at a time: two test browsers at once can run out of memory.
