@@ -33,6 +33,7 @@ import { HASH_RE, hashFlag } from "../ctf.js";
 import { netGroup, playbookOf, targetsOf } from "../ansible.js";
 import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { importFiles, readPicked } from "../import/index.js";
+import { ChallengeLibrary } from "./challenge-library.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
 const DEFAULT_MEMORY = 256;
@@ -272,35 +273,60 @@ export class Settings {
 			this.importPicked(e.dataTransfer.files);
 		} },
 			h("div", { className: "toolbar" },
-				h("span", { className: "hint" }, "The whole range as YAML. Comments are kept and travel in the link."),
+				h("span", { className: "hint" }, this.browsing ? "" : "The whole range as YAML. Comments are kept and travel in the link."),
 				h("span", { className: "spacer" }),
 				h("button", { title: "Load a .yaml file into the editor", onclick: () => file.click() }, "Open file…"),
 				h("button", { title: "Import a CTF challenge or range from another format: challenge.yml (CTFd, rCDS, OpenChallSpec), kCTF, docker-compose, KYPO topology.yml and training.json, Vagrantfile, containerlab, a Dockerfile or a CTFd export; files or a .zip / .tar.gz", onclick: () => pickFiles.click() }, "Import…"),
 				h("button", { title: "Import a challenge folder (or a folder of challenges)", onclick: () => pickDir.click() }, "Import folder…"),
+				h("button", { className: this.browsing ? "on" : "", title: "Pick a ready-made challenge from a public repository (Google CTF, kCTF, rCDS CTFs, CyberRangeCZ, CTF Archives, or any GitHub URL)", onclick: () => { this.browsing = !this.browsing; this.render(); } }, "Browse challenges…"),
 				pickFiles, pickDir,
 				h("button", { title: "Save the config as range.yaml", onclick: () => download("range.yaml", this.yaml) }, "Download"),
 				h("button", { className: this.showRef ? "on" : "", onclick: () => { this.showRef = !this.showRef; this.render(); } }, "Reference"),
 				file),
 			this.imported && h("div", { className: `imported${this.imported.error ? " bad" : ""}` },
 				h("div", { className: "inline" },
-					h("strong", {}, this.imported.error ? `Couldn't import: ${this.imported.error}` : `Imported from ${this.imported.formats.join(", ")}. Check it, then Apply.`),
+					h("strong", {}, this.imported.error ? `Couldn't import: ${this.imported.error}` : `Imported ${this.imported.source ? `${this.imported.source.split(" (")[0]} ` : ""}from ${this.imported.formats.join(", ")}. Check it, then Apply.`),
 					h("span", { className: "spacer" }),
 					h("button", { className: "x", title: "Dismiss", onclick: () => { this.imported = null; this.render(); } }, "×")),
 				this.imported.notes?.length > 0 && h("ul", {}, this.imported.notes.map((n) => h("li", {}, n)))),
-			h("div", { className: "editorrow" }, this.editor.dom, this.showRef && reference()),
+			this.browsing ? this.library().dom : h("div", { className: "editorrow" }, this.editor.dom, this.showRef && reference()),
 		);
+	}
+
+	/** The challenge library panel (ui/challenge-library.js), kept while Settings is open so its listing stays. */
+	library() {
+		return (this.challengeLibrary ??= new ChallengeLibrary({
+			onClose: () => { this.browsing = false; this.render(); },
+			onImport: (files, { from, url, skipped }) => this.importMap(files, {
+				source: `${from} (${url})`,
+				notes: skipped?.length ? [`Left out as too big to fetch: ${skipped.join(", ")}.`] : [],
+			}),
+		}));
 	}
 
 	/** Import files picked or dropped (import/index.js) into the config editor; the notes show above it. */
 	async importPicked(list) {
 		if (!list?.length) return;
 		try {
-			const files = await readPicked([...list]);
-			const r = await importFiles(files);
-			this.imported = { formats: r.formats, notes: r.notes };
+			await this.importMap(await readPicked([...list]));
+		} catch (e) {
+			console.error("import:", e);
+			this.imported = { error: e.message };
 			this.section = "config";
 			this.render();
-			this.editor.setText(r.yaml, true);
+		}
+	}
+
+	/** Import a map of files (path -> bytes) into the config editor; `source` names where they came from, in the YAML's head. */
+	async importMap(files, { source, notes = [] } = {}) {
+		try {
+			const r = await importFiles(files);
+			const yaml = source ? `# Source: ${source}\n${r.yaml}` : r.yaml;
+			this.imported = { formats: r.formats, notes: [...notes, ...r.notes], source };
+			this.section = "config";
+			this.browsing = false;
+			this.render();
+			this.editor.setText(yaml, true);
 		} catch (e) {
 			console.error("import:", e);
 			this.imported = { error: e.message };
@@ -744,7 +770,8 @@ export class Settings {
 				else e.target.checked = true;
 				rerender();
 			} }), " This range is a CTF");
-		const intro = h("p", { className: "hint" }, "A CTF range has a Challenges window where players read each challenge and submit its flag. Flags are checked in the page, kept as SHA-256 hashes so the link doesn't show them, and progress is kept in the player's browser. Import a CTFd, kCTF, rCDS, docker-compose, KYPO, Vagrant or containerlab challenge from Config file > Import.");
+		const intro = h("p", { className: "hint" }, "A CTF range has a Challenges window where players read each challenge and submit its flag. Flags are checked in the page, kept as SHA-256 hashes so the link doesn't show them, and progress is kept in the player's browser. Import a CTFd, kCTF, rCDS, docker-compose, KYPO, Vagrant or containerlab challenge from Config file > Import, or ",
+			h("button", { className: "link", onclick: () => { this.section = "config"; this.browsing = true; this.render(); } }, "browse ready-made challenges"), ".");
 		if (!d.ctf) return h("div", {}, intro, toggle);
 		const ctf = d.ctf;
 		const cs = (ctf.challenges ??= []);

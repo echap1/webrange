@@ -1,5 +1,8 @@
 // A pass-through proxy for container registries, so a page can pull images:
 // registries (Docker Hub, ghcr.io, quay.io, ...) send no CORS headers. It
+// also relays GitHub's API and file hosts for the challenge library
+// (src/import/github.js), which asks them directly first and comes here
+// when it can't (a blocked network, or its hourly API allowance used up). It
 // relays GET and HEAD to an allowed registry host, adds CORS headers and
 // follows blob redirects itself (to the registries' CDNs, without the
 // Authorization header). It never sees anything but public, anonymous
@@ -29,16 +32,19 @@ export const REGISTRY_HOSTS = [
 	"lscr.io",
 ];
 
+/** GitHub hosts for the challenge library: listing repositories and fetching their files. */
+export const SOURCE_HOSTS = ["api.github.com", "raw.githubusercontent.com", "codeload.github.com"];
+
 const CORS = {
 	"access-control-allow-origin": "*",
 	"access-control-allow-methods": "GET, HEAD, OPTIONS",
 	"access-control-allow-headers": "authorization, accept",
-	"access-control-expose-headers": "www-authenticate, docker-content-digest, content-type",
+	"access-control-expose-headers": "www-authenticate, docker-content-digest, content-type, x-ratelimit-remaining, x-ratelimit-reset",
 	"access-control-max-age": "86400",
 };
-const PASS = ["content-type", "docker-content-digest", "www-authenticate", "etag", "last-modified"];
+const PASS = ["content-type", "docker-content-digest", "www-authenticate", "etag", "last-modified", "x-ratelimit-remaining", "x-ratelimit-reset"];
 
-const allowed = (host, extra) => [...REGISTRY_HOSTS, ...extra].includes(host) || /^[a-z0-9-]+\.pkg\.dev$/.test(host);
+const allowed = (host, extra) => [...REGISTRY_HOSTS, ...SOURCE_HOSTS, ...extra].includes(host) || /^[a-z0-9-]+\.pkg\.dev$/.test(host);
 
 /**
  * Answer one proxied request. `path` is what follows the proxy's prefix:
@@ -56,6 +62,8 @@ export async function proxyRegistry(request, path, { extraHosts = [] } = {}) {
 		const v = request.headers.get(h);
 		if (v) headers[h] = v;
 	}
+	// GitHub's API turns away requests without a User-Agent (Workers send none).
+	if (SOURCE_HOSTS.includes(host)) headers["user-agent"] = "webrange-proxy";
 	let res;
 	for (let hops = 0; ; hops++) {
 		res = await fetch(url, { method: request.method, headers, redirect: "manual" });
