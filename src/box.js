@@ -8,6 +8,7 @@ import { OciFs } from "./oci-fs.js";
 import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fileMode, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
+import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
@@ -139,11 +140,20 @@ export class Box {
 		this.ready = null;
 		/** The pulled container image ({ ref, digest, platform, config, ... }), for image boxes. */
 		this.image = null;
-		/** booting | pulling | installing | running | failed | stopped */
+		/** booting | pulling | installing | provisioning | running | failed | stopped */
 		this.state = "booting";
 		this.error = null;
 		/** Package spec -> { state: queued|resolving|downloading|linking|ready|failed, storePath?, error? } */
 		this.packages = new Map((spec.packages ?? []).map((p) => [p, { state: "queued" }]));
+		/**
+		 * Ansible provisioning (ansible.js), for a box the range's playbook
+		 * targets: { state: queued|running|ok|failed, recap?, error? }, else null.
+		 * Ansible itself comes as one more package, not written to the spec.
+		 */
+		this.provision = range.ansibleTargets?.has(spec.name) ? { state: "queued" } : null;
+		// amd64 (QEMU) boxes copy the packages they use into the emulator's memory, and Ansible with its collections is ~570 MB.
+		if (this.provision && normalizeArch(spec.arch) === "amd64") this.provision = { state: "failed", error: "Ansible runs on arm64 boxes only: x86-64 boxes hold their packages in memory, and Ansible is about 570 MB" };
+		else if (this.provision && !this.packages.has(ANSIBLE_PACKAGE)) this.packages.set(ANSIBLE_PACKAGE, { state: "queued", auto: true });
 		/** Download progress of the current install: { done, total, bytes, totalBytes } or null. */
 		this.progress = null;
 		this.bootedAt = null;
@@ -337,6 +347,8 @@ export class Box {
 		// The range's files: after packages (a file wins over a package's link), before the image's command and init.
 		await this.writeFiles();
 		if (this.buildLog) await this.writeFiles([{ path: "/var/log/webrange-build.log", content: `${this.buildLog.join("\n")}\n` }]);
+		// Ansible: after packages and files, before the image's command and init (which may start what it set up).
+		if (this.provision?.state === "queued") await this.runAnsible();
 		if (this.isImage) await this.startImage();
 		this.setState("running");
 		if (this.spec.init) {
@@ -508,6 +520,46 @@ export class Box {
 
 
 	/**
+	 * Run the range's playbook for this box (ansible.js): the project, the
+	 * range's inventory and the extra vars written to ANSIBLE_DIR, then
+	 * ansible-playbook --limit <box>, as root, in the image for image
+	 * boxes. Its output goes to ANSIBLE_LOG; a failed run is shown on the
+	 * box and the boot goes on.
+	 */
+	async runAnsible() {
+		const set = (st) => {
+			this.provision = { ...this.provision, ...st };
+			this.changed();
+		};
+		const pkg = this.packages.get(ANSIBLE_PACKAGE);
+		if (pkg?.state !== "ready") return set({ state: "failed", error: `the ${ANSIBLE_PACKAGE} package isn't installed${pkg?.error ? `: ${pkg.error}` : ""}` });
+		const spec = this.range.spec;
+		const ans = spec.ansible;
+		const text = (path, content, mode) => ({ path: `${ANSIBLE_DIR}/${path}`, content, ...(mode ? { mode } : {}) });
+		// Ansible runs its modules with /bin/sh: an image without one can't be provisioned.
+		if (this.isImage && !this.imageHasSh) return set({ state: "failed", error: `${this.imageName} has no /bin/sh, which Ansible needs` });
+		set({ state: "running", error: undefined, recap: undefined });
+		this.setState("provisioning");
+		await this.sh(`rm -rf ${this.root}${ANSIBLE_DIR}`);
+		await this.writeFiles([
+			...(ans.files ?? []).map((f) => ({ ...f, path: `${ANSIBLE_DIR}/${f.path}`, owner: undefined })),
+			text(".webrange-inventory.json", inventoryOf(spec)),
+			...(ans.vars && Object.keys(ans.vars).length ? [text(".webrange-vars.json", JSON.stringify(ans.vars), "600")] : []),
+		]);
+		const cmd = runCommand(spec, this.name);
+		const started = Date.now();
+		const r = this.isImage ? await this.enterSh(cmd) : await this.sh(cmd);
+		const tail = (await this.sh(`tail -n 40 ${this.root}${ANSIBLE_LOG}`)).stdout ?? "";
+		const recap = /^\S+\s+:\s+(ok=.*)$/m.exec(tail.slice(tail.lastIndexOf("PLAY RECAP")))?.[1]?.replace(/\s+/g, " ").trim();
+		const secs = Math.round((Date.now() - started) / 1000);
+		if (r.exitCode) {
+			const why = tail.split("\n").filter((l) => /^(fatal|ERROR|failed:)|\[ERROR\]/.test(l)).at(-1) ?? tail.trim().split("\n").at(-1) ?? "";
+			console.warn(`[${this.name}] ansible-playbook exited ${r.exitCode}:`, tail);
+			set({ state: "failed", recap, secs, error: `ansible-playbook exited ${r.exitCode}${why ? `: ${why.slice(0, 300)}` : ""}` });
+		} else set({ state: "ok", recap, secs });
+	}
+
+	/**
 	 * The image's own command (ENTRYPOINT + CMD), detached, as its user, in
 	 * its working directory and environment, like `docker run -d`. Its
 	 * output goes to /var/log/webrange-image.log in the host and
@@ -566,7 +618,7 @@ export class Box {
 	 * which starts the first time it's needed (an idle box runs nothing).
 	 */
 	async openTcp(host, port, { tls = false, servername = host } = {}) {
-		if (this.state !== "running" && this.state !== "installing") throw new Error(`${this.name} is not running`);
+		if (!["running", "installing", "provisioning"].includes(this.state)) throw new Error(`${this.name} is not running`);
 		// SNI is a DNS name: none for an IP literal (or one with spaces, which the helper's line can't carry).
 		const sni = tls && servername && !/^[\d.]+$|:|\s/.test(servername) ? servername.replace(/^\[|\]$/g, "") : null;
 		const opts = { tls, servername: sni };

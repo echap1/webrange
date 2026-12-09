@@ -14,6 +14,8 @@ const ip4 = (s) => s.split(".").reduce((a, b) => ((a << 8) | Number(b)) >>> 0, 0
 const ip4str = (n) => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
 
 /** Tools on the attacker box an import adds (Nix packages). */
+/** The largest file an imported Ansible project carries (bytes). */
+export const MAX_ANSIBLE_FILE = 256 << 10;
 export const ATTACKER_PACKAGES = ["nmap", "curl", "netcat-gnu", "tcpdump"];
 
 export class RangeBuilder {
@@ -24,6 +26,8 @@ export class RangeBuilder {
 		this.challenges = [];
 		this.notes = [];
 		this.ctf = null;
+		/** The range's Ansible project (ansibleProject), or null. */
+		this.ansible = null;
 		/** Files for the player (challenge downloads): put in the attacker box's home. */
 		this.handouts = [];
 	}
@@ -92,6 +96,25 @@ export class RangeBuilder {
 		if (mode) f.mode = String(mode);
 		if (owner) f.owner = String(owner);
 		return f;
+	}
+
+	/**
+	 * The range's Ansible project (ansible.js): `files` a Map of path in the
+	 * project -> bytes, `playbook` one of them, `groups` name -> members
+	 * (box names as this builder made them, or groups), `vars` extra vars,
+	 * `limit` a host pattern. One per range: a second is noted and dropped.
+	 * Files over MAX_ANSIBLE_FILE are left out (they'd ride in the link).
+	 */
+	ansibleProject({ files, playbook, groups = {}, vars = {}, limit = null, from }) {
+		if (this.ansible) return this.note(`${from}: a range runs one Ansible project, and ${this.ansible.from} came first; this one isn't imported.`);
+		const out = [];
+		const big = [];
+		for (const [path, bytes] of [...files].sort(([a], [b]) => (a < b ? -1 : 1))) {
+			if (bytes.length > MAX_ANSIBLE_FILE) big.push(path);
+			else out.push(RangeBuilder.file(path, bytes));
+		}
+		if (big.length) this.note(`Ansible files over ${MAX_ANSIBLE_FILE >> 10} KiB aren't carried (they'd go in the link): ${big.join(", ")}. Add them in Settings > Ansible if the play needs them.`);
+		this.ansible = { from, playbook, files: out, groups, vars, limit };
 	}
 
 	/** A challenge: flags are hashed unless they're regexes (given as { regex }) or the source asks to keep them. */
@@ -172,6 +195,16 @@ export class RangeBuilder {
 			}
 		}
 		const spec = { v: 1, networks: this.networks, boxes: this.boxes };
+		if (this.ansible) {
+			const { from, playbook, files, groups, vars, limit } = this.ansible;
+			const names = new Set(this.boxes.map((b) => b.name));
+			const g = Object.fromEntries(Object.entries(groups).map(([k, m]) => [k, [...new Set(m)].filter((x) => names.has(x) || (Object.hasOwn(groups, x) && x !== k))]));
+			spec.ansible = { playbook, files };
+			if (Object.keys(g).length) spec.ansible.groups = g;
+			if (Object.keys(vars).length) spec.ansible.vars = vars;
+			if (limit) spec.ansible.limit = limit;
+			this.note(`${from}: its playbook runs on the boxes it targets as they boot (Settings > Ansible), with Ansible from Nix, connection local. Modules that install packages (apt, yum, apk, package) or manage services (systemd, service) won't work on Alpine boxes without apk or a service manager: give those boxes Nix packages and start services in a startup script.`);
+		}
 		if (this.challenges.length || this.ctf) {
 			const names = new Set(this.challenges.map((c) => c.name));
 			for (const c of this.challenges) if (c.requires) {

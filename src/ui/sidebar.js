@@ -12,9 +12,16 @@ const BOX_STATE = {
 	pulling: "pulling",
 	building: "building",
 	installing: "installing",
+	provisioning: "provisioning",
 	running: "running",
 	failed: "failed",
 	stopped: "stopped",
+};
+const PROVISION = {
+	queued: "waits for its packages",
+	running: "running the playbook…",
+	ok: "done",
+	failed: "failed",
 };
 const PKG_STATE = {
 	queued: "queued",
@@ -122,7 +129,13 @@ export class Sidebar {
 				box.nics.length > 1 && h("dt", {}, "Routing"), box.nics.length > 1 && h("dd", {}, isRouter(box.spec) ? "forwards between its networks" : "off"),
 				h("dt", {}, "CPU"), h("dd", {}, box.archInfo.label),
 				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
+				box.provision && h("dt", {}, "Ansible"),
+				box.provision && h("dd", { className: "ansible", dataset: { state: box.provision.state }, title: [box.provision.error, `Output: ${box.isImage ? "(in the image) " : ""}/var/log/webrange-ansible.log`].filter(Boolean).join("\n") },
+					PROVISION[box.provision.state] ?? box.provision.state,
+					box.provision.recap ? h("small", {}, ` · ${box.provision.recap.replace(/ (unreachable|rescued|ignored)=0/g, "")}`) : "",
+					box.provision.secs != null ? h("small", {}, ` · ${box.provision.secs} s`) : ""),
 			),
+			box.provision?.state === "failed" && h("p", { className: "err" }, box.provision.error, h("br"), h("small", {}, "The whole output is in /var/log/webrange-ansible.log on the box.")),
 			h("div", { className: "actions" },
 				h("button", { onclick: () => this.app.newWindow(box) }, "New window"),
 				h("button", { onclick: () => this.app.newTab(box) }, "New tab"),

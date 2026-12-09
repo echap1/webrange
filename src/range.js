@@ -26,6 +26,8 @@
 //     helper?: "ws://127.0.0.1:7655",             // where the local helper listens (hostnet.js)
 //     forwards?: [{ port, box, to }],             // 127.0.0.1:port on the host -> box (to: port, or host:port seen from box)
 //     ctf?: { title?, description?, challenges: [{ name, flags, ... }] },  // CTF mode (ctf.js)
+//     ansible?: { playbook?, files: [{ path, content | base64, mode? }], groups?: { name: [box | group] }, vars? },
+//                                                 // provisioning run on the boxes it targets at boot (ansible.js)
 //   }
 //
 // Fragment form: #r=<base64url(deflate-raw(JSON))>. A missing or bad
@@ -33,6 +35,7 @@
 
 import { normalizeArch } from "./arch.js";
 import { ctfProblems } from "./ctf.js";
+import { ansibleProblems } from "./ansible.js";
 
 export const DEFAULT_RANGE = {
 	v: 1,
@@ -234,6 +237,7 @@ export function rangeProblems(spec) {
 		if (!m || !(m[2] >= 1 && m[2] <= 65535)) out.push(`${where}: to ${JSON.stringify(f.to ?? "")} is not a port or host:port`);
 	}
 	out.push(...ctfProblems(spec));
+	out.push(...ansibleProblems(spec));
 	return out;
 }
 
