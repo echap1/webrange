@@ -212,6 +212,30 @@ function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, comm
 	const plat = (p) => String(p).replace(/^linux\//, "");
 	const dft = df && text(df);
 	const jail = dft ? jailOf(dft, args) : null;
+	if (jail && jail.base) {
+		// A jail image built on directly (challenge files copied onto it, no system
+		// brought in): build it as written and run the challenge with socat on the
+		// jail's port instead of its nsjail entrypoint, which webrange can't run.
+		const listen = jailCommand(jail.jail, jail.prefix);
+		const r = buildFor(dft, ctx, { args });
+		box.build = r.build;
+		box.ports = [...r.ports, ...(listen ? [listen.port] : [])];
+		B.note(`${name}: ${jail.jail.image} is a sandbox (jail) image and the challenge is built on it directly; the box runs the challenge under ${jail.prefix} with socat on the jail's port instead of nsjail.`);
+		if (listen) {
+			box.command = listen.argv;
+			box.packages = ["socat"];
+			for (const n of listen.notes) B.note(`${name}: ${n}`);
+		} else B.note(`${name}: couldn't tell what the jail runs; set the box's command yourself.`);
+		const jenv = Object.assign({}, ...jail.jail.steps.filter((s) => s.op === "ENV").map((s) => s.env));
+		const e = {};
+		for (const [k, v] of Object.entries(jenv)) if (k.startsWith("JAIL_ENV_")) e[k.slice(9)] = v;
+		Object.assign(e, env ?? {});
+		if (Object.keys(e).length) box.env = e;
+		if (command != null) box.command = Array.isArray(command) ? command.map(String) : String(command);
+		if (memoryMiB) box.memoryMiB = memoryMiB;
+		if (platform || r.platform) box.platform = plat(platform ?? r.platform);
+		return withPorts(B, box);
+	}
 	if (jail && !jailTranslates(jail, parseStages(dft, args))) {
 		// A jail image whose system needs building: build it without the jail, and run the challenge with socat.
 		const u = unjailedDockerfile(dft, jail);
