@@ -11,6 +11,7 @@
 //     /_egress): it downloads from a web server this script runs, by address
 //     and by name (the builder's DNS answers with a placeholder address and
 //     the egress connects by name)
+//   - an amd64 stage (FROM --platform=linux/amd64) runs RUN through qemu-user
 //   - the built image runs: its CMD as its USER, terminals inside it
 // Then the cache: a reload boots the box with no builder at all; a changed
 // late step reruns from there only (the steps before are CACHED); and the
@@ -90,8 +91,13 @@ EOF
 WORKDIR $APP_HOME
 RUN wget -q -O by-address.txt http://${hostIp}:${webPort}/one && wget -q -O by-name.txt http://${webName}:${webPort}/two
 
+# An amd64 stage: its RUN steps go through qemu-user in the builder.
+FROM --platform=linux/amd64 ${P}alpine:3.20 AS x86
+RUN uname -m > /machine
+
 FROM base
 COPY --from=base /greeting /copied-greeting
+COPY --from=x86 /machine /x86-machine
 RUN ${last}
 USER app
 CMD ["/usr/local/bin/app.sh"]
@@ -183,6 +189,7 @@ check("COPY <<heredoc", (await run("cat /etc/heredoc.txt")) === "written by a he
 check("RUN downloads by address through the egress", /^downloaded \/one via /.test(await run("cat /srv/app/by-address.txt")), await run("cat /srv/app/by-address.txt"));
 check("RUN downloads by name (builder DNS, egress resolves)", /^downloaded \/two via downloads\.webrange\.test/.test(await run("cat /srv/app/by-name.txt")), await run("cat /srv/app/by-name.txt"));
 check("COPY --from an earlier stage", (await run("cat /copied-greeting")) === "hello, world");
+check("an amd64 stage's RUN ran (qemu-user in the builder)", (await run("cat /x86-machine")) === "x86_64", await run("cat /x86-machine"));
 check("last stage's RUN", (await run("cat /last")) === "first");
 await page.waitForTimeout(1500);
 check("CMD ran as USER app", (await run("cat /tmp/cmd-ran-as")) === "app");

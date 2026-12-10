@@ -38,6 +38,8 @@ const check = (label, cond, extra = "") => {
 const sha = async (s) => "sha256:" + (await import("node:crypto")).createHash("sha256").update(s).digest("hex");
 
 // --- Fixtures: path -> text ---------------------------------------------
+/** The start of an x86-64 ELF executable (e_machine 0x3e). */
+const X86_ELF = "\u007fELF\u0002\u0001\u0001" + "\u0000".repeat(9) + "\u0002\u0000\u003e\u0000" + "\u0001".repeat(44);
 const F = {
 	ctfcli: {
 		"web/login/challenge.yml": `name: Login bypass
@@ -110,6 +112,59 @@ COPY echo /app/run
 FROM pwn.red/jail
 COPY --from=app / /srv
 `,
+	},
+	// redpwnCTF 2021's layouts: pwn.red/jail as redpwn/jail with the system copied from an image, a
+	// prebuilt x86-64 binary, {{ nc }} in the description; a jail stage RUN on the jailed files; .dockerignore with "!".
+	redpwn: {
+		"pwn/beginner/challenge.yaml": `name: beginner
+description: |-
+  rob keeps making me write beginner pwn!
+
+  \`{{ nc }}\`
+provide:
+  - ./bin/beginner
+flag:
+  file: ./bin/flag.txt
+containers:
+  main:
+    build: .
+    ports:
+      - 5000
+expose:
+  main:
+    - target: 5000
+      tcp: 31199
+`,
+		"pwn/beginner/Dockerfile": `FROM redpwn/jail:v0.0.2
+
+COPY --from=ubuntu:20.04 / /srv
+COPY bin/beginner /srv/app/run
+COPY bin/flag.txt /srv/app/flag.txt
+`,
+		"pwn/beginner/bin/beginner": X86_ELF,
+		"pwn/beginner/bin/flag.txt": "flag{beginner}\n",
+		"misc/subst/challenge.yaml": `name: subst
+flag: flag{subst}
+containers:
+  main:
+    build: .
+    ports: [5000]
+expose:
+  main:
+    - target: 5000
+      tcp: 31000
+`,
+		"misc/subst/Dockerfile": `FROM redpwn/jail:v0.0.2
+COPY --from=python:3.9-slim / /srv
+COPY chall.py /srv/app/run
+COPY hook.sh /jail/hook.sh
+RUN sed -i 's/REDACTED/flag{subst}/g' /srv/app/run
+ENV JAIL_MEM=20M JAIL_ENV_LEVELS=3
+`,
+		"misc/subst/.dockerignore": "*\n!/chall.py\n!/hook.sh\n",
+		"misc/subst/chall.py": "#!/usr/local/bin/python\nprint('REDACTED')\n",
+		"misc/subst/hook.sh": "true\n",
+		"misc/subst/notes.txt": "not in the build\n",
 	},
 	ocs: {
 		"challenge.yml": `spec: 0.0.1
@@ -391,9 +446,22 @@ const chal = (r, n) => r.spec?.ctf?.challenges.find((c) => c.name === n);
 {
 	const r = R.rcds, c = chal(r, "echo"), b = box(r, "echo");
 	check("rcds: flag from file, hashed", c?.flags[0] === (await sha("flag{rcds_echo}")));
-	check("rcds: jail image -> the app stage with socat on 5000", b?.image === "debian:bookworm-slim" && b.packages?.includes("socat") && /TCP-LISTEN:5000.*EXEC:\/app\/run/.test(b.command ?? ""), JSON.stringify(b));
+	check("rcds: jail image -> the app stage with socat on 5000", b?.image === "debian:bookworm-slim" && b.packages?.includes("socat") && /TCP-LISTEN:5000.*EXEC:\/app\/run,chdir=\/app/.test(JSON.stringify(b.command ?? "")), JSON.stringify(b));
 	check("rcds: /srv/app/run copied as /app/run", b?.files?.some((f) => f.path === "/app/run" && f.mode === "755"), JSON.stringify(b?.files?.map((f) => [f.path, f.mode])));
 	check("rcds: memory, connection, category from folder", b?.memoryMiB === 128 && c.connection === "nc echo 5000" && c.category === "pwn", `${b?.memoryMiB} ${c?.connection} ${c?.category}`);
+}
+// redpwnCTF 2021
+{
+	const r = R.redpwn, b = box(r, "beginner"), c = chal(r, "beginner"), sb = box(r, "subst"), a = box(r, "attacker");
+	check("redpwn: redpwn/jail + COPY --from=<image> is a jail: the image is the box, nothing to build", b?.image === "ubuntu:20.04" && !b.build && b.files?.some((f) => f.path === "/app/run" && f.mode === "755") && b.files.some((f) => f.path === "/app/flag.txt"), JSON.stringify(b));
+	check("redpwn: socat on 5000 runs /app/run in /app, no shell needed", JSON.stringify(b?.command) === JSON.stringify(["/usr/local/bin/socat", "TCP-LISTEN:5000,reuseaddr,fork", "EXEC:/app/run,chdir=/app,stderr"]) && b.packages?.includes("socat"), JSON.stringify(b?.command));
+	check("redpwn: an x86-64 challenge binary makes the box amd64", b?.platform === "amd64", b?.platform);
+	check("redpwn: {{ nc }} in the description is the connection", /`nc beginner 5000`/.test(c?.description ?? "") && c.connection === "nc beginner 5000", c?.description);
+	check("redpwn: x86-64 handouts run on the attacker (qemu-user, x86-64 glibc), OpenBSD netcat", ["qemu-user", "glibc-x86_64", "gcc-lib-x86_64", "netcat-openbsd"].every((p) => a?.packages?.includes(p)) && !a.packages.includes("netcat-gnu"), JSON.stringify(a?.packages));
+	const df = sb?.build?.dockerfile ?? "";
+	check("redpwn: a jail stage RUN on the jailed files -> built without the jail", /^# The jail stage[^\n]*\nFROM python:3\.9-slim\nCOPY \["chall\.py","\/app\/run"\]\nRUN sed -i 's\/REDACTED\/flag\{subst\}\/g' \/app\/run\n$/.test(df) && !/hook|jail:/.test(df.replace(/^#.*\n/, "")), df);
+	check("redpwn: .dockerignore's ! exceptions", JSON.stringify(sb?.build?.context?.map((f) => f.path)) === JSON.stringify(["chall.py"]), JSON.stringify(sb?.build?.context?.map((f) => f.path)));
+	check("redpwn: JAIL_ENV_ variables reach the challenge; no platform from a script", sb?.env?.LEVELS === "3" && !sb.platform && JSON.stringify(sb.command)?.includes("EXEC:/app/run"), JSON.stringify(sb));
 }
 // OpenChallSpec
 {
@@ -403,8 +471,9 @@ const chal = (r, n) => r.spec?.ctf?.challenges.find((c) => c.name === n);
 // kCTF
 {
 	const r = R.kctf, c = chal(r, "pwn-easy"), b = box(r, "pwn-easy");
-	check("kctf: chroot stage is the box", b?.image === "ubuntu:24.04" && b.files?.some((f) => f.path === "/flag") && b.files.some((f) => f.path === "/home/user/chal"), JSON.stringify(b));
-	check("kctf: socat listener in the startup script", /useradd/.test(b?.init ?? "") && /exec socat TCP-LISTEN:1337,reuseaddr,fork EXEC:\/home\/user\/chal,stderr/.test(b?.init ?? ""), b?.init);
+	check("kctf: the chroot stage is built, without the nsjail stage", /^FROM ubuntu:24\.04 as chroot\nRUN \/usr\/sbin\/userdel[\s\S]*\nFROM chroot\n$/.test(b?.build?.dockerfile ?? "") && !/nsjail/.test(b.build.dockerfile)
+		&& JSON.stringify(b.build.context?.map((f) => f.path).sort()) === JSON.stringify(["chal", "flag"]), JSON.stringify(b?.build));
+	check("kctf: socat on 1337 runs the challenge in its folder", JSON.stringify(b?.command) === JSON.stringify(["/usr/local/bin/socat", "TCP-LISTEN:1337,reuseaddr,fork", "EXEC:/home/user/chal,chdir=/home/user,stderr"]) && b.packages?.includes("socat"), JSON.stringify(b?.command));
 	check("kctf: flag from challenge/flag, connection", c?.flags[0] === (await sha("CTF{kctf_flag}")) && c.connection === "nc pwn-easy 1337");
 }
 // compose
@@ -511,7 +580,7 @@ const chal = (r, n) => r.spec?.ctf?.challenges.find((c) => c.name === n);
 			const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 			const files = await readPicked([new File([bytes], fname)]);
 			const out = await importFiles(files);
-			return { paths: [...files.keys()].sort(), formats: out.formats, chal: out.spec.boxes.find((b) => b.name === "pwn-easy")?.files?.find((f) => f.path === "/home/user/chal") };
+			return { paths: [...files.keys()].sort(), formats: out.formats, chal: out.spec.boxes.find((b) => b.name === "pwn-easy")?.build?.context?.find((f) => f.path === "chal") };
 		}, { b64: bytes.toString("base64"), fname });
 		check(`${label}: unpacked with its top folder dropped, imported`, r.paths.includes("challenge/Dockerfile") && r.formats.includes("kCTF") && r.chal?.mode === "755", JSON.stringify(r));
 	}

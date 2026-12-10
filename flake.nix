@@ -160,7 +160,7 @@
       # store path in the pinned nixpkgs, for aarch64-linux (arm64 boxes) and
       # x86_64-linux (amd64 boxes). Other names resolve through the
       # nixpkgs-multiverse index.
-      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" "vulkan-tools" "wayland" "ansible" ];
+      pinnedPackages = [ "hello" "curl" "nmap" "tcpdump" "tshark" "socat" "netcat-gnu" "netcat-openbsd" "python3" "openssh" "iproute2" "strace" "file" "wireshark" "dejavu_fonts" "xwayland-satellite" "xterm" "qemu-user" "vulkan-tools" "wayland" "ansible" ];
       # amd64 (QEMU) boxes get the same names built for x86_64-linux, under bySystem.
       pinsOf = sys: let a = nixpkgs.legacyPackages.${sys}; in
         nixpkgs.lib.genAttrs pinnedPackages (n:
@@ -169,7 +169,12 @@
         pkgs.writeText "pins.json" (builtins.toJSON {
           system = "aarch64-linux";
           nixpkgs = nixpkgs.rev or "unknown";
-          packages = pinsOf "aarch64-linux";
+          # x86-64 glibc and libstdc++ for arm64 boxes: x86-64 programs (a CTF's
+          # handed-out binaries) run on them through qemu-user with these.
+          packages = pinsOf "aarch64-linux" // (let x = nixpkgs.legacyPackages.x86_64-linux; o = p: "${builtins.unsafeDiscardStringContext p.outPath}"; in {
+            "glibc-x86_64" = o x.glibc;
+            "gcc-lib-x86_64" = o x.stdenv.cc.cc.lib;
+          });
           bySystem."x86_64-linux" = pinsOf "x86_64-linux";
         });
 

@@ -227,7 +227,7 @@ await waitImported();
 let y = await yaml();
 check("kCTF challenge imported into the editor", /^# Source: acme\/ctf\/2024\/pwn\/easy \(https:\/\/github.com\/acme\/ctf\/tree\/HEAD\/2024\/pwn\/easy\)/.test(y) && /# Imported from kCTF/.test(y) && /pwn-easy/.test(y), y.slice(0, 300));
 let spec = await page.evaluate(() => window.webrange.settings.parsed.spec);
-const chal = spec?.boxes?.find((b) => b.name === "pwn-easy")?.files?.find((f) => f.path === "/home/user/chal");
+const chal = spec?.boxes?.find((b) => b.name === "pwn-easy")?.build?.context?.find((f) => f.path === "chal");
 check("executable bit from the tree kept", chal?.mode === "755", JSON.stringify(chal));
 check("imported config has no errors", (await page.evaluate(() => window.webrange.settings.parsed.problems.filter((p) => p.severity === "error").length)) === 0);
 check("banner names the source", /Imported acme\/ctf\/2024\/pwn\/easy from kCTF/.test(await page.textContent("dialog .imported")));

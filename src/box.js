@@ -95,6 +95,13 @@ q=/usr/local/bin/qemu-$arch
 [ -x $q ] || { echo "$1: $arch binary: add the qemu-user package to this box to run it" >&2; exit 126; }
 f=$1 a0=$2
 shift 2
+# x86-64 glibc programs: the loader is /lib64's link into the glibc-x86_64
+# package; libstdc++ and libgcc_s come from gcc-lib-x86_64 (the loader skips
+# the arm64 ones on this path).
+if [ $arch = x86_64 ] && [ -z "$LD_LIBRARY_PATH" ]; then
+	l=; for d in /nix/store/*-gcc-*-lib/lib; do [ -e "$d/libstdc++.so.6" ] && l=$l\${l:+:}$d; done
+	[ -n "$l" ] && exec $q -E LD_LIBRARY_PATH=$l -0 "$a0" "$f" "$@"
+fi
 exec $q -0 "$a0" "$f" "$@"
 EOF`,
 	"chmod 755 /etc/kw-qemu",
@@ -733,7 +740,11 @@ export class Box {
 		for (const [p] of roots) set(p, { state: "linking" });
 		// Programs go where every shell and exec() already look.
 		// In an image box, into the image's /usr/local/bin (its /nix/store is the host's).
-		const links = roots.map(([, r]) => linkCmd(r, this.root)).join("; ");
+		const links = [
+			...roots.map(([, r]) => linkCmd(r, this.root)),
+			// An x86-64 glibc (the glibc-x86_64 package) on an arm64 box: its loader where x86-64 programs look for it, for qemu-user.
+			...roots.filter(([, r]) => /-glibc-\d[\w.-]*$/.test(r) && this.arch === "arm64").map(([, r]) => `[ -e ${r}/lib/ld-linux-x86-64.so.2 ] && mkdir -p ${this.root}/lib64 && ln -sf ${r}/lib/ld-linux-x86-64.so.2 ${this.root}/lib64/`),
+		].join("; ");
 		const r = await this.sh(`sleep 1.1; mkdir -p ${this.root}/usr/local/bin; ${links}; true`);
 		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
 		this.range.onStoreChanged?.();

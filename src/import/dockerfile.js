@@ -2,28 +2,35 @@
 // the build context files it copies), built for real in the page
 // (src/build/): buildFor() below.
 //
-// Jail images are the exception: kCTF's nsjail image and pwn.red/jail
-// sandbox the challenge with namespaces a box doesn't give, so they are
-// translated instead (translateDockerfile), as near as a browser gets
-// without building them: FROM is the box's image, COPY/ADD from the build context become box
-// files, ENV its environment, package installs (apt, apk, yum, dnf) Nix
-// packages, other RUN steps and the CMD the box's startup script. Docker
-// builds with network access; boxes have none, so a RUN that downloads
-// can't work and is kept only as a comment.
+// Jail images are the exception: redpwn's pwn.red/jail (also published as
+// redpwn/jail) and kCTF's nsjail image sandbox the challenge with
+// namespaces, cgroups and seccomp that a box (an emulated machine, often
+// running the jail's amd64 binaries through qemu-user) can't give, so
+// nsjail never comes up and nothing answers on the port. What they jail is
+// an ordinary system: an earlier stage or an image copied whole under /srv
+// or /chroot (`COPY --from=ubuntu:20.04 / /srv`), plus the challenge files
+// under that prefix. jailOf() finds that, and the box runs that system
+// directly, with socat (from Nix) on the jail's port running the
+// challenge the way the jail would (redpwn: /app/run in /app). When the
+// system needs no build steps (the usual redpwn case: an image plus a few
+// COPYs), it's translated (translateDockerfile): the image is the box's
+// image and the copies its files, so nothing is built. Otherwise
+// unjailedDockerfile() gives the Dockerfile without the jail stage, which
+// is built for real.
 //
-// Multi-stage jail images (kCTF's nsjail challenge image, redpwn's
-// pwn.red/jail) put the real system in an earlier stage and copy it under
-// /chroot or /srv: that stage is the box, and the jail's TCP listener
-// becomes a socat (from Nix) on the same port.
+// Translation, as near as a browser gets without building: FROM is the
+// box's image, COPY/ADD from the build context become box files, ENV its
+// environment, package installs (apt, apk, yum, dnf) Nix packages, other
+// RUN steps and the CMD the box's startup script.
 
-import { RangeBuilder } from "./build.js";
+import { RangeBuilder, elfArch } from "./build.js";
 import { globMatch, hasGlob, parseDockerfile } from "../build/dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
 
 /** Distro package names that are called something else in nixpkgs (null: nothing to install). */
 const NIX_NAMES = {
 	"build-essential": ["gcc", "gnumake"], "python3-pip": null, "python-pip": null, "py3-pip": null, "python3-dev": null, "python3-venv": null,
-	"netcat": ["netcat-gnu"], "netcat-traditional": ["netcat-gnu"], "ncat": ["nmap"], "openssh-server": ["openssh"], "openssh-client": ["openssh"],
+	"netcat": ["netcat-openbsd"], "netcat-traditional": ["netcat-openbsd"], "netcat-openbsd": ["netcat-openbsd"], "ncat": ["nmap"], "openssh-server": ["openssh"], "openssh-client": ["openssh"],
 	"apache2": ["apacheHttpd"], "httpd": ["apacheHttpd"], "php-cgi": ["php"], "php-fpm": ["php"], "default-jre": ["jre"], "default-jdk": ["jdk"], "openjdk-17-jre": ["jre"],
 	"g++": ["gcc"], "xxd": ["xxd"], "vim-common": ["xxd"], "procps": ["procps"], "iproute2": ["iproute2"], "iputils-ping": ["iputils"], "dnsutils": ["dig"], "bind-tools": ["dig"],
 	"mysql-server": ["mariadb"], "mariadb-server": ["mariadb"], "postgresql": ["postgresql"], "redis-server": ["redis"], "nodejs": ["nodejs"], "npm": null,
@@ -45,16 +52,14 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 	if (!stages.length) return { notes: [`${name}: the Dockerfile has no FROM.`] };
 	let stage = stages.at(-1);
 	let prefix = "", jail = null;
-	// Jail images: the real system is an earlier stage copied whole under a prefix.
-	const whole = stage.steps.find((s) => (s.op === "COPY") && s.from && s.srcs.length === 1 && /^\/?$/.test(s.srcs[0].replace(/\/\.?$/, "")) );
-	if (whole && stages.find((s) => s.name === whole.from || String(s.index) === whole.from)) {
-		const inner = stages.find((s) => s.name === whole.from || String(s.index) === whole.from);
-		prefix = whole.dest.replace(/\/+$/, "");
-		jail = stage;
-		stage = inner;
-		note(`${name}: ${jail.image} is a sandbox (jail) image; the box runs the system it jails (${inner.image}) directly, with no sandbox.`);
+	const j = jailOf(stages);
+	if (j) {
+		({ prefix, jail } = j);
+		stage = j.inner;
+		note(`${name}: ${jail.image} is a sandbox (jail) image; the box runs the system it jails (${j.innerName}) directly, with socat on the jail's port instead of nsjail.`);
 	}
 	const out = { image: stage.image, files: [], env: {}, packages: [], ports: [] };
+	const copied = [];
 	if (/^scratch$/i.test(stage.image)) {
 		out.image = null;
 		note(`${name}: FROM scratch: it runs on the plain Alpine base instead.`);
@@ -70,21 +75,28 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 	for (const s of steps) {
 		const inJail = jail && jail.steps.includes(s);
 		switch (s.op) {
-			case "WORKDIR": if (!inJail) workdir = resolve(s.arg); break;
+			case "WORKDIR":
+				if (!inJail) workdir = resolve(s.arg);
+				else if (prefix && (s.arg.trim() + "/").startsWith(prefix + "/")) workdir = s.arg.trim().slice(prefix.length) || "/";
+				break;
 			case "USER": if (!inJail) user = s.arg.trim(); break;
-			case "ENV": if (!inJail) Object.assign(out.env, s.env); break;
+			case "ENV":
+				if (!inJail) Object.assign(out.env, s.env);
+				else for (const [k, v] of Object.entries(s.env)) if (k.startsWith("JAIL_ENV_")) out.env[k.slice(9)] = v;
+				break;
 			case "EXPOSE": out.ports.push(...s.arg.split(/\s+/).map((p) => parseInt(p, 10)).filter(Boolean)); break;
 			case "SHELL": shell = s.json ?? shell; break;
 			case "CMD": cmd = s; break;
 			case "ENTRYPOINT": entry = s; break;
 			case "COPY": case "ADD": {
-				if (inJail && s.from) break;
+				if (inJail && s === j.whole) break;
+				if (inJail && s.from) { note(`${name}: ${s.op} --from=${s.from} in the jail stage can't be copied without building it; skipped.`); break; }
 				if (s.from) { note(`${name}: COPY --from=${s.from} (a file from another build stage or image) can't be copied without building it; skipped.`); break; }
 				let dest = s.dest;
 				if (inJail) {
-					// Files the jail stage adds under the prefix land in the system itself.
-					if (prefix && dest.startsWith(prefix + "/")) dest = dest.slice(prefix.length);
-					else break;
+					// Files the jail stage adds under the prefix land in the system itself; others configure the jail.
+					if (prefix && (dest + (dest.endsWith("/") ? "" : "/")).startsWith(prefix + "/")) dest = dest.slice(prefix.length) || "/";
+					else if (dest.startsWith("/")) { if (/hook\.sh$/.test(dest)) note(`${name}: the jail's ${dest} isn't run (there's no jail).`); break; }
 				}
 				for (const src of s.srcs) {
 					if (/^https?:\/\//.test(src)) { note(`${name}: ADD ${src}: boxes can't download at boot; skipped.`); continue; }
@@ -95,6 +107,7 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 						if (/\.(tar|tar\.gz|tgz)$/.test(rel) && s.op === "ADD") note(`${name}: ADD ${rel} unpacks an archive in Docker; here it's copied as the archive.`);
 						const path = resolve(asDir || isDir(dest) ? `${dest.replace(/\/$/, "")}/${rel.split("/").pop()}` : dest);
 						out.files.push(RangeBuilder.file(path, one, s.chmod, s.chown));
+						copied.push(rel);
 						continue;
 					}
 					const under = ctx.list(rel === "." ? "" : rel);
@@ -102,12 +115,13 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 					for (const p of under) {
 						const sub = rel && rel !== "." ? p.slice(rel.length + 1) : p;
 						out.files.push(RangeBuilder.file(resolve(`${dest.replace(/\/$/, "")}/${sub}`), ctx(p), s.chmod, s.chown));
+						copied.push(p);
 					}
 				}
 				break;
 			}
 			case "RUN": {
-				if (inJail) break;
+				if (inJail) { note(`${name}: a RUN step in the jail stage (it sets up the jail) is skipped.`); break; }
 				const kept = [];
 				for (const part of s.arg.split(/\s*(?:&&|;)\s*/)) {
 					const m = PKG_CMD.exec(part.trim());
@@ -141,9 +155,10 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 	if (jail) {
 		const listen = jailCommand(jail);
 		if (listen) {
-			command = listen.command;
+			out.argv = listen.argv;
 			out.packages.push("socat");
 			out.ports.push(listen.port);
+			for (const n of listen.notes) note(`${name}: ${n}`);
 		} else note(`${name}: couldn't tell what the jail runs; set the box's command or startup script yourself.`);
 	} else if (cmd || entry) {
 		const argv = (x) => (x ? (x.json ?? [...shell, x.arg]) : []);
@@ -156,23 +171,143 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
 	out.cmd = command;
 	out.workdir = jail ? "/" : workdir;
 	out.notes = notes;
+	out.platform = platformFor(text, ctx, copied, args);
 	if (!Object.keys(out.env).length) delete out.env;
 	return out;
 }
 
-/** The jail's command as a socat listener: kCTF's `socat TCP-LISTEN:port … EXEC:"… -- cmd"`, or pwn.red/jail's /srv/app/run on 5000. */
-function jailCommand(jail) {
+/**
+ * The jail's command as a socat listener: { port, argv, notes }. kCTF's
+ * `socat TCP-LISTEN:port … EXEC:"… nsjail … -- cmd"` runs cmd in its folder;
+ * pwn.red/jail runs /app/run in /app on JAIL_PORT (5000). socat's own
+ * argv (no shell), so images without one (distroless) work too.
+ */
+export function jailCommand(jail) {
 	const cmd = jail.steps.filter((s) => s.op === "CMD").at(-1);
 	const text = cmd ? (cmd.json ? cmd.json.join(" ") : cmd.arg) : "";
 	const port = Number(/TCP-LISTEN:(\d+)/.exec(text)?.[1] ?? 0);
 	const exec = /--\s+([^"'\n]+?)["']?\s*$/.exec(/EXEC:["']?([^\n]*)/.exec(text)?.[1] ?? "")?.[1]?.trim();
-	if (port && exec) return { port, command: `socat TCP-LISTEN:${port},reuseaddr,fork EXEC:${shq(exec)},stderr` };
-	if (/pwn\.red\/jail/.test(jail.image)) {
+	const listen = (p, run, dir) => ({
+		port: p,
+		argv: [SOCAT, `TCP-LISTEN:${p},reuseaddr,fork`, `EXEC:${socatWord(run)},chdir=${socatWord(dir)},stderr`],
+		notes: [],
+	});
+	if (port && exec) {
+		const prog = splitArgs(exec)[0] ?? exec;
+		return listen(port, exec, prog.includes("/") ? prog.slice(0, prog.lastIndexOf("/")) || "/" : "/");
+	}
+	if (JAIL_IMAGE.test(jail.image) && !/kctf/.test(jail.image)) {
 		const env = Object.assign({}, ...jail.steps.filter((s) => s.op === "ENV").map((s) => s.env));
-		const p = Number(env.JAIL_PORT ?? 5000);
-		return { port: p, command: `socat TCP-LISTEN:${p},reuseaddr,fork EXEC:/app/run,stderr` };
+		const l = listen(Number(env.JAIL_PORT ?? 5000) || 5000, "/app/run", "/app");
+		if (Number(env.JAIL_POW)) l.notes.push(`the jail's proof-of-work (JAIL_POW=${env.JAIL_POW}) is left out.`);
+		return l;
 	}
 	return null;
+}
+
+/** Where a box's Nix programs are linked inside an image's root (box.js installPackages). */
+const SOCAT = "/usr/local/bin/socat";
+/** Text in a socat address: its separators (: , !) escaped. EXEC's spaces still split the command's arguments. */
+const socatWord = (s) => String(s).replace(/([\\:,!])/g, "\\$1");
+
+/** redpwn's and kCTF's jail images. */
+const JAIL_IMAGE = /(^|\/)(pwn\.red\/jail|redpwn\/jail)([:@]|$)|kctf-docker\/challenge|kctf.*nsjail/;
+
+/**
+ * A jail image's parts, or null: { jail (the last stage), whole (its COPY of
+ * the jailed system), prefix (/srv, /chroot), inner (the jailed system: a
+ * stage, or a stand-in stage for an image), innerName, fromImage }.
+ * A jail image is one whose last stage is FROM a known jail image, or that
+ * copies an earlier stage whole under a prefix.
+ */
+export function jailOf(stagesOrText, args = {}) {
+	const stages = typeof stagesOrText === "string" ? parseStages(stagesOrText, args) : stagesOrText;
+	const jail = stages.at(-1);
+	if (!jail) return null;
+	const whole = jail.steps.find((s) => s.op === "COPY" && s.from && s.srcs.length === 1 && /^\/?\.?$/.test(s.srcs[0].replace(/\/\.?$/, "")) && s.dest.replace(/\/+$/, ""));
+	if (!whole) return null;
+	const named = stages.find((s) => s !== jail && (s.name === whole.from?.toLowerCase() || String(s.index) === whole.from));
+	if (!named && !JAIL_IMAGE.test(jail.image)) return null;
+	const inner = named ?? { name: null, index: -1, image: whole.from, steps: [] };
+	return { jail, whole, prefix: whole.dest.replace(/\/+$/, ""), inner, innerName: named ? (named.name ? `stage ${named.name}, ${named.image}` : named.image) : whole.from, fromImage: !named };
+}
+
+/** The stages a stage builds on (FROM <earlier stage>), oldest first, ending with it. */
+function chainOf(stages, stage) {
+	const chain = [];
+	for (let s = stage; s; s = stages.find((x) => x.name === s.image && x.index < s.index)) chain.unshift(s);
+	return chain;
+}
+
+/**
+ * Whether a jail image's system can be translated (no build): the stages
+ * behind it only copy files and set config (no RUN, no ADD, no COPY --from).
+ */
+export function jailTranslates(j, stages) {
+	const steps = [...(j.fromImage ? [] : chainOf(stages, j.inner).flatMap((s) => s.steps)), ...j.jail.steps.filter((s) => s !== j.whole && (s.op === "COPY" || s.op === "ADD" || (s.op === "RUN" && s.arg.includes(j.prefix))))];
+	return !steps.some((s) => s.op === "RUN" || s.op === "ADD" || s.op === "ONBUILD" || (s.op === "COPY" && s.from));
+}
+
+/**
+ * A jail image's Dockerfile without the jail: the stages before it as
+ * written, then a last stage FROM the jailed system with the jail stage's
+ * files (those under the prefix) copied to the same places in it.
+ * Returns { dockerfile, env (JAIL_ENV_*), notes }.
+ */
+export function unjailedDockerfile(text, j) {
+	const lines = text.replace(/\r\n/g, "\n").split("\n");
+	let last = -1;
+	for (let i = 0; i < lines.length; i++) if (/^\s*FROM\s/i.test(lines[i])) last = i;
+	const out = [...lines.slice(0, Math.max(0, last))];
+	while (out.length && !out.at(-1).trim()) out.pop();
+	if (out.length) out.push("");
+	const notes = [], env = {};
+	const strip = (p) => {
+		const d = p.endsWith("/") ? p : `${p}/`;
+		return d.startsWith(`${j.prefix}/`) ? p.slice(j.prefix.length) || "/" : null;
+	};
+	out.push(`# The jail stage (${j.jail.image}), without the jail: its system with its files.`, `FROM ${j.whole.from}`);
+	for (const s of j.jail.steps) {
+		if (s === j.whole) continue;
+		if (s.op === "COPY" || s.op === "ADD") {
+			const dest = s.dest.startsWith("/") ? strip(s.dest) : s.dest;
+			if (dest == null) continue; // the jail's own config (hook.sh, nsjail.cfg)
+			const flags = [s.from && `--from=${s.from}`, s.chown && `--chown=${s.chown}`, s.chmod && `--chmod=${s.chmod}`].filter(Boolean);
+			out.push(`${s.op} ${flags.map((f) => `${f} `).join("")}${JSON.stringify([...s.srcs, dest])}`);
+		} else if (s.op === "WORKDIR") {
+			const d = strip(s.arg.trim());
+			if (d) out.push(`WORKDIR ${d}`);
+		} else if (s.op === "ENV") {
+			for (const [k, v] of Object.entries(s.env)) if (k.startsWith("JAIL_ENV_")) env[k.slice(9)] = v;
+		} else if (s.op === "RUN") {
+			// Steps on the jailed system (sed -i … /srv/app/run) run on it at its own paths; workarounds for the
+			// jail's missing /proc or /dev don't apply (the box has both).
+			const pre = j.prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			if (new RegExp(`${pre}/(proc|dev|sys)\\b`).test(s.arg)) notes.push(`RUN ${s.arg.slice(0, 60)}: a workaround for the jail's missing /proc or /dev, skipped.`);
+			else if (s.arg.includes(j.prefix)) out.push(`RUN ${s.arg.replace(new RegExp(`(?<![\\w./-])${pre}(?=/)`, "g"), "")}`);
+			else notes.push(`RUN ${s.arg.slice(0, 60)}: configures the jail, skipped.`);
+		}
+	}
+	return { dockerfile: `${out.join("\n")}\n`, env, notes };
+}
+
+/**
+ * The platform a Dockerfile's image is for, when it says or its files tell:
+ * FROM --platform on the last stage, else the architecture of the ELF
+ * binaries it copies from the build context (a CTF's prebuilt x86-64
+ * challenge binary). `files` are the context's paths it takes. Null when
+ * nothing tells (the box's own arch then).
+ */
+export function platformFor(text, ctx, files, args = {}) {
+	const lines = text.split(/\r?\n/).filter((l) => /^\s*FROM\s/i.test(l));
+	const p = /--platform=(\S+)/i.exec(lines.at(-1) ?? "")?.[1];
+	if (p && !/\$/.test(p)) return p.replace(/^linux\//, "");
+	const seen = new Map();
+	for (const f of files) {
+		const a = elfArch(ctx(f));
+		if (a) seen.set(a, (seen.get(a) ?? 0) + 1);
+	}
+	return [...seen].sort((x, y) => y[1] - x[1])[0]?.[0] ?? null;
 }
 
 const isDir = (p) => p.endsWith("/") || p === "." || p === "/";
@@ -271,19 +406,16 @@ export function startup(box, run, cmd, workdir = "/") {
 	return box;
 }
 
-/** Whether a Dockerfile is a jail image (its last stage copies a whole earlier stage under a prefix). */
+/** Whether a Dockerfile is a jail image (jailOf). */
 export function isJail(text, args = {}) {
-	const stages = parseStages(text, args);
-	const last = stages.at(-1);
-	if (!last) return false;
-	const whole = last.steps.find((s) => s.op === "COPY" && s.from && s.srcs.length === 1 && /^\/?$/.test(s.srcs[0].replace(/\/\.?$/, "")));
-	return !!(whole && stages.some((s) => s.name === whole.from || String(s.index) === whole.from)) || /pwn\.red\/jail|kctf.*nsjail/.test(last.image);
+	return !!jailOf(text, args);
 }
 
 /**
  * A Dockerfile and its context as a box's `build:`: the context files are
  * those its COPY and ADD steps take (the whole folder for COPY .), less what
- * .dockerignore leaves out. Returns { build, ports } (EXPOSEd ports).
+ * .dockerignore leaves out. Returns { build, ports (EXPOSEd), platform
+ * (platformFor, or null) }.
  */
 export function buildFor(text, ctx, { args = {}, target = null } = {}) {
 	let ins = [];
@@ -298,8 +430,16 @@ export function buildFor(text, ctx, { args = {}, target = null } = {}) {
 		const w = i.json ?? i.args.split(/\s+/).filter(Boolean);
 		for (const s of w.slice(0, -1)) if (!/^https?:\/\//.test(s)) srcs.push(s.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, ""));
 	}
-	const ignore = (asTextOrNull(ctx(".dockerignore")) ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#") && !l.startsWith("!")).map((l) => l.replace(/^\/+|\/+$/g, ""));
-	const ignored = (p) => ignore.some((g) => globMatch(g, p) || p.startsWith(`${g}/`) || (g.startsWith("**/") && globMatch(g.slice(3), p.split("/").pop())));
+	// .dockerignore: the last pattern that matches decides, and "!pattern" brings a path back.
+	const rules = (asTextOrNull(ctx(".dockerignore")) ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))
+		.map((l) => ({ keep: l.startsWith("!"), g: l.replace(/^!/, "").trim().replace(/^\/+|\/+$/g, "").replace(/^\.\//, "") })).filter((r) => r.g);
+	const matches = (g, p) => g === "*" || g === "**" || globMatch(g, p) || p.startsWith(`${g}/`) || (g.startsWith("**/") && (globMatch(g.slice(3), p.split("/").pop()) || globMatch(g.slice(3), p)))
+		|| (hasGlob(g) && p.split("/").some((_, i, a) => globMatch(g, a.slice(0, i + 1).join("/"))));
+	const ignored = (p) => {
+		let out = false;
+		for (const r of rules) if (matches(r.g, p)) out = !r.keep;
+		return out;
+	};
 	const wanted = (p) => srcs.some((s) => {
 		if (s === "" || s === ".") return true;
 		if (p === s || p.startsWith(`${s}/`)) return true;
@@ -316,12 +456,13 @@ export function buildFor(text, ctx, { args = {}, target = null } = {}) {
 		const f = RangeBuilder.file(p, bytes);
 		context.push(f);
 	}
+	const platform = platformFor(text, ctx, context.map((f) => f.path), args);
 	const build = { dockerfile: text.endsWith("\n") ? text : `${text}\n` };
 	if (context.length) build.context = context;
 	const a = Object.fromEntries(Object.entries(args ?? {}).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)));
 	if (Object.keys(a).length) build.args = a;
 	if (target) build.target = String(target);
-	return { build, ports };
+	return { build, ports, platform };
 }
 
 function asTextOrNull(b) {

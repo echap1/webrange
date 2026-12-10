@@ -23,8 +23,8 @@
 
 import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { configFromSpec } from "../config.js";
-import { RangeBuilder, asText, slug } from "./build.js";
-import { buildFor, isJail, startup, translateDockerfile } from "./dockerfile.js";
+import { ATTACKER_PACKAGES, RangeBuilder, asText, slug } from "./build.js";
+import { buildFor, jailCommand, jailOf, jailTranslates, parseStages, startup, translateDockerfile, unjailedDockerfile } from "./dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
 
 export { readPicked } from "./archive.js";
@@ -165,23 +165,43 @@ function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, comm
 	const df = ctx?.(dockerfile);
 	let box = { name, nics, from };
 	let run = [], cmd = null, workdir = "/";
-	if (df && !isJail(text(df), args)) {
+	const plat = (p) => String(p).replace(/^linux\//, "");
+	const dft = df && text(df);
+	const jail = dft ? jailOf(dft, args) : null;
+	if (jail && !jailTranslates(jail, parseStages(dft, args))) {
+		// A jail image whose system needs building: build it without the jail, and run the challenge with socat.
+		const u = unjailedDockerfile(dft, jail);
+		const listen = jailCommand(jail.jail);
+		const r = buildFor(u.dockerfile, ctx, { args });
+		box.build = r.build;
+		box.ports = [...r.ports, ...(listen ? [listen.port] : [])];
+		B.note(`${name}: ${jail.jail.image} is a sandbox (jail) image; the box builds the system it jails (${jail.innerName}) and runs the challenge in it directly, with socat on the jail's port instead of nsjail.`);
+		for (const n of [...u.notes, ...(listen?.notes ?? [])]) B.note(`${name}: ${n}`);
+		if (listen) {
+			box.command = listen.argv;
+			box.packages = ["socat"];
+		} else B.note(`${name}: couldn't tell what the jail runs; set the box's command yourself.`);
+		const e = { ...u.env, ...(env ?? {}) };
+		if (Object.keys(e).length) box.env = e;
+		if (command != null) box.command = Array.isArray(command) ? command.map(String) : String(command);
+		if (memoryMiB) box.memoryMiB = memoryMiB;
+		if (platform || r.platform) box.platform = plat(platform ?? r.platform);
+		return withPorts(B, box);
+	}
+	if (dft && !jail) {
 		// Built for real in the page, like docker compose build.
-		const r = buildFor(text(df), ctx, { args, target });
+		const r = buildFor(dft, ctx, { args, target });
 		box.build = r.build;
 		box.ports = r.ports;
 		if (env && Object.keys(env).length) box.env = env;
 		if (command != null) box.command = Array.isArray(command) ? command.map(String) : String(command);
 		if (memoryMiB) box.memoryMiB = memoryMiB;
-		if (platform) box.platform = String(platform).replace(/^linux\//, "");
-		const ports = box.ports;
-		delete box.ports;
-		const out = B.box(box);
-		out.ports = ports;
-		return out;
+		if (platform || r.platform) box.platform = plat(platform ?? r.platform);
+		return withPorts(B, box);
 	}
+	let argv = null;
 	if (df) {
-		const t = translateDockerfile(text(df), ctx, { args, name });
+		const t = translateDockerfile(dft, ctx, { args, name });
 		for (const n of t.notes) B.note(n);
 		box.image = t.image ?? undefined;
 		if (t.env) box.env = t.env;
@@ -189,14 +209,21 @@ function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, comm
 		if (t.files?.length) box.files = t.files;
 		run = t.run ?? [];
 		cmd = t.cmd;
+		argv = t.argv ?? null;
 		workdir = t.workdir;
 		box.ports = t.ports;
+		if (t.platform && !platform) platform = t.platform;
 	} else if (image) box.image = String(image);
 	else B.note(`${name}: no image and no Dockerfile among the imported files; it's a plain Alpine box.`);
 	if (env && Object.keys(env).length) box.env = { ...(box.env ?? {}), ...env };
 	if (command != null) cmd = Array.isArray(command) ? joinArgs(command.map(String)) : String(command);
 	if (memoryMiB) box.memoryMiB = memoryMiB;
-	if (platform) box.platform = String(platform).replace(/^linux\//, "");
+	if (platform) box.platform = plat(platform);
+	if (argv && command == null) {
+		// A jail's listener: socat's own argv, so the image needs no shell.
+		if (box.image) box.command = argv;
+		else box.init = joinArgs(argv);
+	}
 	startup(box, run, cmd, workdir);
 	if (!box.image && box.env) {
 		box.init = `${Object.entries(box.env).map(([k, v]) => `export ${k}=${shq(v)}`).join("\n")}\n${box.init ?? ""}`.trim();
@@ -210,6 +237,15 @@ function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, comm
 }
 
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+/** Add a box, keeping its ports (for connections) off the spec. */
+function withPorts(B, box) {
+	const ports = box.ports;
+	delete box.ports;
+	const out = B.box(box);
+	out.ports = ports;
+	return out;
+}
 
 /** "512m", "1g", 536870912 -> MiB (64–4096), or null. */
 function mib(v) {
@@ -381,9 +417,12 @@ function rcds(B, js, ctx, dir) {
 		if (b) B.handout(name, typeof f === "string" ? path : f.as, b);
 		else B.note(`Challenge "${name}": download ${path} isn't among the imported files.`);
 	}
+	connection ??= connectionFor(box);
+	// rCDS fills {{ nc }} and {{ link }} in descriptions with the deployed address.
+	const desc = js.description == null ? null : String(js.description).replace(/\{\{\s*(nc|link|url)\s*\}\}/g, (m) => connection ?? m);
 	B.challenge({
-		name, category: js.category ?? dir.split("/").slice(-2, -1)[0], description: [js.description, js.author && `Author: ${list(js.author).join(", ")}`].filter(Boolean).join("\n\n"),
-		points: js.value, box: box?.name, connection: connection ?? connectionFor(box), flags,
+		name, category: js.category ?? dir.split("/").slice(-2, -1)[0], description: [desc, js.author && `Author: ${list(js.author).join(", ")}`].filter(Boolean).join("\n\n"),
+		points: js.value, box: box?.name, connection, flags,
 	});
 }
 
@@ -487,7 +526,7 @@ function kypoTopology(B, js, files, dir) {
 		B.box({
 			name: kali && !/attack|kali/.test(h.name) ? `${h.name}` : h.name,
 			nics: nicsFor(h.name, list(js.net_mappings), "host"),
-			packages: kali ? ["nmap", "curl", "netcat-gnu", "tcpdump", "hydra", "john"] : undefined,
+			packages: kali ? [...ATTACKER_PACKAGES, "hydra", "john"] : undefined,
 			memoryMiB: /large|xlarge/.test(h.flavor ?? "") ? 1024 : undefined,
 			from: dir,
 			kypo: h.name,

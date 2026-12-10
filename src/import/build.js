@@ -16,7 +16,14 @@ const ip4str = (n) => `${n >>> 24}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 
 /** Tools on the attacker box an import adds (Nix packages). */
 /** The largest file an imported Ansible project carries (bytes). */
 export const MAX_ANSIBLE_FILE = 256 << 10;
-export const ATTACKER_PACKAGES = ["nmap", "curl", "netcat-gnu", "tcpdump"];
+// netcat-openbsd: GNU netcat 0.7.1 exits at once, having sent nothing, on arm64 boxes.
+export const ATTACKER_PACKAGES = ["nmap", "curl", "netcat-openbsd", "tcpdump"];
+/**
+ * What an arm64 box needs to run another machine's programs: qemu-user,
+ * and for x86-64 the glibc and libstdc++ that dynamically linked ones load
+ * (pins in flake.nix; box.js links the loader at /lib64).
+ */
+export const FOREIGN_PACKAGES = { amd64: ["qemu-user", "glibc-x86_64", "gcc-lib-x86_64"] };
 
 export class RangeBuilder {
 	constructor(format) {
@@ -192,6 +199,13 @@ export class RangeBuilder {
 			if (a) {
 				a.files = [...(a.files ?? []), ...this.handouts.map((h) => RangeBuilder.file(h.path, h.bytes, null, "user"))];
 				this.note(`Challenge downloads are in ${a.name}'s home folder (/home/user/<challenge>/).`);
+				// Handed-out programs for another machine (x86-64 binaries on the arm64 box): run them through qemu-user.
+				const own = a.arch && /amd64|x86/.test(a.arch) ? "amd64" : "arm64";
+				const foreign = [...new Set(this.handouts.map((h) => elfArch(h.bytes)).filter((x) => x && x !== own))];
+				if (foreign.length && !a.image) {
+					a.packages = [...new Set([...(a.packages ?? []), ...foreign.flatMap((x) => FOREIGN_PACKAGES[x] ?? ["qemu-user"])])];
+					this.note(`Some downloads are ${foreign.join(", ")} programs: ${a.name} runs them through qemu-user${foreign.includes("amd64") ? ", with x86-64 glibc and libstdc++" : ""} (run them as usual, e.g. ./chall).`);
+				}
 			}
 		}
 		const spec = { v: 1, networks: this.networks, boxes: this.boxes };
@@ -228,6 +242,17 @@ export function asText(bytes) {
 	} catch {
 		return null;
 	}
+}
+
+/** ELF e_machine -> Docker architecture. */
+const ELF_ARCH = { 0x3e: "amd64", 0xb7: "arm64", 0x03: "386", 0x28: "arm", 0xf3: "riscv64", 0x15: "ppc64le", 0x16: "s390x" };
+
+/** A file's architecture if it's an ELF program or library, else null. */
+export function elfArch(b) {
+	if (!b || b.length < 20 || b[0] !== 0x7f || b[1] !== 0x45 || b[2] !== 0x4c || b[3] !== 0x46) return null;
+	if (b[4] !== 1 && b[4] !== 2) return null;
+	const m = b[5] === 2 ? (b[18] << 8) | b[19] : b[18] | (b[19] << 8);
+	return ELF_ARCH[m] ?? null;
 }
 
 const isExecutable = (b) => (b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46) || (b[0] === 0x23 && b[1] === 0x21);
