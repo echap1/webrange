@@ -50,7 +50,8 @@ if [ "$mode" = vm ]; then
 		udhcpc -b -q -t 20 -T 1 -i "$i" -s /usr/share/udhcpc/default.script >/dev/null 2>&1 && break
 	done
 	# amd64 programs on an arm64 VM: Rosetta (vfkit on Apple silicon) when
-	# the host shares it, else QEMU's user emulator.
+	# the host shares it, else QEMU's user emulator (tonistiigi/binfmt's, which
+	# wants argv[0] preserved: flag P).
 	if [ "$(uname -m)" = aarch64 ]; then
 		x86magic='\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00'
 		x86mask='\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
@@ -58,7 +59,7 @@ if [ "$mode" = vm ]; then
 		if mount -t virtiofs rosetta /run/rosetta 2>/dev/null && [ -x /run/rosetta/rosetta ]; then
 			printf "%s\n" ":rosetta:M::$x86magic:$x86mask:/run/rosetta/rosetta:CF" > /proc/sys/fs/binfmt_misc/register && log "amd64 programs run with Rosetta"
 		elif [ -x /usr/local/bin/qemu-x86_64 ]; then
-			printf "%s\n" ":qemu-x86_64:M::$x86magic:$x86mask:/usr/local/bin/qemu-x86_64:CF" > /proc/sys/fs/binfmt_misc/register && log "amd64 programs run with QEMU"
+			printf "%s\n" ":qemu-x86_64:M::$x86magic:$x86mask:/usr/local/bin/qemu-x86_64:PCF" > /proc/sys/fs/binfmt_misc/register && log "amd64 programs run with QEMU"
 		fi
 	fi
 	# The host's proxy and extra CA certificates, for pulls (corporate networks).
