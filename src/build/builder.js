@@ -625,7 +625,7 @@ class Build {
 		this.status(step, total, label, false);
 		const k = ++this.steps;
 		const U = `/b/s${k}`;
-		const mount = await box.sh(mountScript(st.lowers, U, network));
+		const mount = await box.sh(mountScript(st.lowers, U, network, this.emulated.size > 0));
 		if (mount.exitCode) throw new Error(`${label}: preparing the step failed: ${mount.stderr.trim()}`);
 		let failed = null;
 		try {
@@ -722,7 +722,7 @@ function ownerLines(chown) {
 }
 
 /** The step's root: an overlay over the lowers with a fresh upper, with /proc, /sys, /dev and the resolver inside. */
-function mountScript(lowers, U, network) {
+function mountScript(lowers, U, network, nix = false) {
 	const lowerdir = [...lowers].reverse().join(":");
 	return [
 		"set -e",
@@ -735,6 +735,13 @@ function mountScript(lowers, U, network) {
 		"[ -L $R/proc ] || mount -t proc proc $R/proc",
 		"[ -L $R/sys ] || mount --rbind /sys $R/sys",
 		"[ -L $R/dev ] || mount --rbind /dev $R/dev",
+		// Foreign (amd64) steps: qemu-user and the libraries it loads are in the Nix store, which the
+		// kernel's binfmt handler looks for inside the step's root.
+		...(nix ? [
+			"[ -d $R/nix ] || { mkdir -p $R/nix; echo nix >> /b/made; }",
+			"[ -d $R/nix/store ] || { mkdir -p $R/nix/store; echo nix/store >> /b/made; }",
+			"mount --bind /nix/store $R/nix/store",
+		] : []),
 		"[ -d $R/etc ] || [ -L $R/etc ] || { mkdir -p $R/etc; echo etc >> /b/made; }",
 		"for f in resolv.conf hosts hostname; do",
 		"  [ -L $R/etc/$f ] && continue",
@@ -751,7 +758,7 @@ function unmountScript(U) {
 		// Anything the step left running (a daemon) goes first.
 		"for p in /proc/[0-9]*; do r=$(readlink $p/root 2>/dev/null) || continue; case $r in $R|$R/*) kill -9 ${p#/proc/} 2>/dev/null;; esac; done",
 		"for f in resolv.conf hosts hostname; do umount $R/etc/$f 2>/dev/null; done",
-		"umount -l $R/dev 2>/dev/null; umount -l $R/sys 2>/dev/null; umount $R/proc 2>/dev/null",
+		"umount -l $R/dev 2>/dev/null; umount -l $R/sys 2>/dev/null; umount $R/proc 2>/dev/null; umount -l $R/nix/store 2>/dev/null",
 		"umount $R 2>/dev/null || umount -l $R",
 		// Mount points and files made only to run the step don't belong in its layer.
 		"sort -r /b/made | while read p; do case $p in etc/*) [ -s $U/u/$p ] || rm -f $U/u/$p;; *) rmdir $U/u/$p 2>/dev/null;; esac; done; :",

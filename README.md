@@ -651,7 +651,8 @@ unpacked.
 `.tar.gz`), **Import folder…**, or a drop on the config editor, turns
 another format into a WebRange config. A folder or archive may hold many
 challenges; they become one range. Flags are stored hashed, an `attacker`
-box with `nmap`, `curl`, `netcat` and `tcpdump` is added on every network
+box with `nmap`, `curl`, `netcat` (OpenBSD's; GNU netcat 0.7.1 doesn't
+work on arm64) and `tcpdump` is added on every network
 unless the source has one, challenge downloads go in its home folder, and
 everything that couldn't carry over is listed above the editor and as
 comments at the top of the config. Check it, then Apply.
@@ -690,9 +691,9 @@ proxy, which relays `api.github.com`, `raw.githubusercontent.com` and
 | --- | --- | --- |
 | CTFd / ctfcli | `challenge.yml` | Name, category, description, value, static and regex flags (case-insensitive), hints, requirements, files, `connection_info`; `image: .` builds from the Dockerfile beside it, a registry image runs as it is, a `docker-compose.yml` beside it is imported. |
 | CTFd export | the admin export `.zip` (`db/*.json`, `uploads/`) | Every challenge, flag, hint, requirement and file, and the CTF's name. Not the services behind them. |
-| rCDS (redpwn) | `challenge.yaml` with `containers` / `expose` / `provide` | Containers (build or image, env, memory), the exposed port as the connection, flag (string, `file:` or `regex:`), provided files. |
+| rCDS (redpwn) | `challenge.yaml` with `containers` / `expose` / `provide` | Containers (build or image, env, memory), the exposed port as the connection (also in place of `{{ nc }}` in the description), flag (string, `file:` or `regex:`), provided files. |
 | OpenChallSpec | `challenge.yml` with `spec: 0.0.1` | Title, categories, flags (text and regex), hints, score, `service` or `deployment` containers, downloads, `unlocked_by`. |
-| kCTF | `challenge.yaml` + `challenge/Dockerfile`, `challenge/flag` | The chroot stage as the box, its files, the challenge on port 1337 through `socat` instead of nsjail, the flag. |
+| kCTF | `challenge.yaml` + `challenge/Dockerfile`, `challenge/flag` | The chroot stage built as the box, the challenge on port 1337 through `socat` instead of nsjail, the flag. |
 | docker-compose | `docker-compose.yml`, `compose.yaml` | Services (image or build, command, entrypoint, environment, memory, platform, bind-mounted files), networks with their `ipam` subnets, fixed `ipv4_address`es. |
 | KYPO / CyberRangeCZ | `topology.yml`, `training.json`, `provisioning/` | Hosts, routers, networks, addresses; training levels as challenges in order, with answers, hints and scores, info levels in the description; `provisioning/` as the [Ansible](#ansible-provisioning) project, with KYPO's `hosts`, `routers` and topology groups. |
 | Vagrant | `Vagrantfile` | Machines, hostnames, `private_network` addresses, memory, `shell` provisioners as startup scripts (package installs as Nix packages), `ansible` / `ansible_local` provisioners as the [Ansible](#ansible-provisioning) project (playbook, `groups`, `extra_vars`, the machines that run it as `limit`). |
@@ -703,12 +704,28 @@ proxy, which relays `api.github.com`, `raw.githubusercontent.com` and
 Dockerfile and the context files its `COPY` and `ADD` steps take (less
 what `.dockerignore` leaves out), and compose's build `args` and `target`
 (see [Building from a Dockerfile](#building-from-a-dockerfile)). Jail
-images (kCTF's nsjail image, `pwn.red/jail`) are the exception, since a
-box can't give nsjail the namespaces it wants: they are translated
-instead, into the system they jail with `socat` on the same port and no
-sandbox (`FROM` is the box's image, `COPY` / `ADD` box files, distro
-package installs Nix packages, other `RUN` steps and the `CMD` its startup
-script).
+images (kCTF's nsjail image, redpwn's `pwn.red/jail`, also published as
+`redpwn/jail`) are the exception: nsjail needs namespaces, cgroups and
+seccomp a box can't give it (and the jail is amd64-only), so it would
+never listen. The box runs the system they jail instead, with no sandbox:
+the stage or image copied under `/srv` or `/chroot` (`COPY
+--from=ubuntu:20.04 / /srv`), the jail stage's files under that prefix in
+the same places, and `socat` on the jail's port running the challenge
+the way the jail does (redpwn: `/app/run` in `/app`, `JAIL_ENV_`
+variables; kCTF: the command after nsjail's `--`). When that system is an
+image plus a few files, nothing is built: the image is the box's image
+and the files its files. When it needs `RUN` steps (an earlier stage that
+installs things, a `RUN sed` on the jailed files), the Dockerfile is
+built without the jail stage. The jail's proof-of-work, time and memory
+limits are left out.
+
+The box's machine follows the challenge: an x86-64 binary among the files
+a Dockerfile copies (a CTF's prebuilt challenge), or `FROM
+--platform=linux/amd64`, makes it `platform: amd64` (an arm64 box running
+the amd64 image through qemu-user, which boots in seconds). x86-64
+programs handed out to the player (a rev challenge's binary) run on the
+arm64 attacker box too: it gets `qemu-user` and the x86-64 glibc and
+libstdc++ (`glibc-x86_64`, `gcc-lib-x86_64`), so `./chall` just works.
 
 What none of them get: Windows machines (KYPO, Vagrant and Ludus images),
 per-player flags generated at deploy time (KYPO variant answers, CTFd
@@ -844,11 +861,12 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port; tabs (window.open, _blank, +, ×), zoom per site from keys pressed in the page, find with counts, view source with find, attachment and download-attribute downloads, history search and history kept after the window closes. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
-| `node scripts/build.mjs` | Dockerfile builds: a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
+| `node scripts/build.mjs` | Dockerfile builds: an amd64 stage's `RUN` through qemu-user, a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
 | `node scripts/library.mjs` | Challenge library: a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
 | `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology, training and provisioning, Vagrant with shell and Ansible provisioners, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags, and imported Ansible projects keep their groups, vars and limit; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
+| `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image, an x86-64 file among its files) runs that image as an amd64 box with `socat` on 5000; `nc` from the attacker gets the challenge's greeting (with its `JAIL_ENV_` variable, in `/app`, on x86_64), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 40 s. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs). |
 | `node scripts/ansible.mjs` | Ansible provisioning: a role, templates with facts and extra vars, `vars_files`, `group_vars`, a file's mode, a handler, `import_playbook`, a user, plays picking boxes by group and network group, the startup script after the play, a box no play targets left without Ansible, a failing play shown on its box, a play inside a container image, the sidebar's status. | Downloads Ansible (~140 MB); about 10 min. `PROFILE=dir` with a fixed `PORT` keeps the download between runs; `NO_IMAGE=1`, `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 
