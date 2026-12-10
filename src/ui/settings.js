@@ -56,7 +56,20 @@ export class Settings {
 		this.app = app;
 		// A <dialog> opened with show(), not showModal(): no backdrop, nothing else blocked.
 		this.dialog = h("dialog", { className: "win settings", style: { "--vm": "#3daee9" }, "aria-label": "Range settings", onclose: () => this.onClosed() });
-		this.dialog.addEventListener("pointerdown", () => this.focus(), true);
+		this.dialog.addEventListener("pointerdown", (e) => {
+			this.focus();
+			if (e.button === 0) this.pointerDown = true;
+		}, true);
+		const up = () => {
+			if (!this.pointerDown) return;
+			this.pointerDown = false;
+			// After the click event (it fires right after pointerup), so its handler sees the old DOM.
+			setTimeout(() => this.renderPending && this.draft && this.dialog.open && this.render());
+		};
+		this.dialog.addEventListener("change", () => { this.changing = true; }, true);
+		this.dialog.addEventListener("change", () => { this.changing = false; });
+		addEventListener("pointerup", up, true);
+		addEventListener("pointercancel", up, true);
 		this.dialog.addEventListener("focusin", () => this.focus());
 		this.dialog.addEventListener("keydown", (e) => {
 			// Escape closes it, unless something inside (a menu, the package search, the editor) used it.
@@ -159,6 +172,7 @@ export class Settings {
 
 	onClosed() {
 		this.draft = null;
+		this.shown = null;
 		this.editor?.destroy();
 		this.editor = null;
 	}
@@ -185,6 +199,20 @@ export class Settings {
 	}
 
 	render() {
+		// A change event (an input losing focus) while a click is under way: redrawing now would
+		// replace the button under the pointer and the click would never land. Redraw once it has.
+		// Same for a change from Tab: the focus is on its way to the next field, which a redraw now
+		// would take away. Redraw on the next tick, when the focus has landed.
+		if (this.pointerDown || this.changing) {
+			if (!this.renderPending && !this.pointerDown) setTimeout(() => this.renderPending && this.draft && this.dialog.open && this.render());
+			this.renderPending = true;
+			return;
+		}
+		this.renderPending = false;
+		// Same page as before (not another section or box): keep scroll positions and the focus.
+		const shown = `${this.section}:${this.section === "boxes" ? this.boxIdx : ""}`;
+		const keep = shown === this.shown ? this.snapshot() : null;
+		this.shown = shown;
 		this.syncYaml();
 		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
 			: this.section === "ctf" ? this.ctfView() : this.section === "readme" ? this.readmeView() : this.section === "ansible" ? this.ansibleView() : this.section === "config" ? this.configView() : this.storageView();
@@ -197,6 +225,39 @@ export class Settings {
 		);
 		this.renderChrome();
 		if (this.section === "config") this.editor.mounted();
+		if (keep) this.restore(keep);
+	}
+
+	/** Where each scrolled box is and what has the focus, by DOM path, so a redraw can put them back. */
+	snapshot() {
+		const path = (el) => {
+			const p = [];
+			for (; el && el !== this.dialog; el = el.parentElement) p.unshift([...el.parentElement.children].indexOf(el));
+			return el ? p : null;
+		};
+		const scrolls = [];
+		for (const el of this.dialog.querySelectorAll("*")) if (el.scrollTop || el.scrollLeft) scrolls.push([path(el), el.scrollTop, el.scrollLeft]);
+		const a = document.activeElement;
+		const focus = a && a !== this.dialog && this.dialog.contains(a) && !a.closest(".cm-editor") ? {
+			path: path(a), tag: a.tagName,
+			sel: typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd, a.selectionDirection] : null,
+		} : null;
+		return { scrolls, focus };
+	}
+
+	restore({ scrolls, focus }) {
+		const at = (p) => p.reduce((el, i) => el?.children[i], this.dialog);
+		if (focus) {
+			const el = at(focus.path);
+			if (el?.tagName === focus.tag) {
+				el.focus({ preventScroll: true });
+				if (focus.sel) try { el.setSelectionRange(...focus.sel); } catch {}
+			}
+		}
+		for (const [p, top, left] of scrolls) {
+			const el = at(p);
+			if (el) { el.scrollTop = top; el.scrollLeft = left; }
+		}
 	}
 
 	/** Nav counts and footer (problems, Apply): redrawn on every YAML keystroke without touching the editor. */
