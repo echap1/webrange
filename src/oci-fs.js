@@ -168,24 +168,4 @@ export class OciFs {
 	statfs() {
 		return { bsize: 4096, blocks: 0, bfree: 0, files: 0, ffree: 0 };
 	}
-
-	/**
-	 * The merged image as a flat list for an engine that can't serve an
-	 * async file system (amd64 boxes: qemu-worker.js writeImage), parents
-	 * before children: { path, mode, dir?, symlink?, data? }. Owners don't
-	 * survive that trip, so they come back as `owners`: "uid:gid path" lines
-	 * for everything not owned by root, for the guest to chown.
-	 */
-	async entries() {
-		const out = [], owners = [];
-		const paths = [...this.nodes.keys()].filter((p) => p).sort();
-		for (const p of paths) {
-			const n = this.nodes.get(p);
-			if (n.u || n.g) owners.push(`${n.u}:${n.g} ${p}`);
-			if (n.t === "d") out.push({ path: p, mode: n.m, dir: true });
-			else if (n.t === "l") out.push({ path: p, symlink: n.l });
-			else out.push({ path: p, mode: n.m, data: n.s ? new Uint8Array(await n.read(n.o, n.s)) : new Uint8Array(0) });
-		}
-		return { entries: out, owners };
-	}
 }

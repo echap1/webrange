@@ -220,7 +220,9 @@ check("env removed", JSON.stringify((await draftBox("web")).env) === JSON.string
 await field("Platform").locator("input").fill("linux/arm/v7");
 await field("Platform").locator("input").blur();
 await field("CPU").locator("select").selectOption("arm64");
-check("arm64 is the default: arch dropped", (await draftBox("web")).arch == null);
+check("image box: arm64 chosen is kept (not automatic)", (await draftBox("web")).arch === "arm64");
+await field("CPU").locator("select").selectOption({ value: "" });
+check("image box: Automatic drops arch", (await draftBox("web")).arch == null);
 await page.screenshot({ path: `${shots}settings-image-edited.png` });
 
 await page.click("dialog nav [data-section=config]");

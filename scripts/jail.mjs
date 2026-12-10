@@ -6,7 +6,7 @@
 //     the image is the box, socat listens on the jail's port and runs
 //     /app/run in /app, JAIL_ENV_ variables reach it
 //   - an x86-64 binary among the challenge files makes the box amd64
-//     (an arm64 box running the image through qemu-user)
+//     (an amd64 box: a whole x86 PC under QEMU, box.js autoArch)
 //   - the attacker box's `nc` gets the challenge's prompt and answer back,
 //     and reads the flag (the challenge prints it)
 //   - an x86-64 glibc program handed out to the player runs on the arm64
@@ -105,6 +105,8 @@ const sh = (name, cmd, user = "root") => page.evaluate(async ([n, c, u]) => {
 	return (r.stdout + r.stderr).trim();
 }, [name, cmd, user]);
 
+// The box is running once its service has started; give socat (an x86 box's, under QEMU) a moment to listen.
+await sh("attacker", "for i in $(seq 30); do nc -z echoer 5000 && break; sleep 1; done");
 const talk = await sh("attacker", "(sleep 4; echo hello there) | timeout 60 nc echoer 5000", "user");
 check("nc from the attacker: the challenge's greeting (JAIL_ENV_, /app, amd64)", /^howdy from \/app on x86_64$/m.test(talk), talk);
 check("nc from the attacker: the challenge reads what's sent and answers", /^you said: hello there$/m.test(talk) && /^flag\{jail_free\}$/m.test(talk), talk);

@@ -358,8 +358,10 @@ long scripts; they're still only a URL.
 
 Both kinds sit on the same switches, take the same config keys, and open
 the same terminal windows. amd64 boxes are for things that must be x86
-from the kernel up; to just run an x86 program or image, an arm64 box can
-run it through qemu-user (below), which boots much faster.
+from the kernel up; to just run an x86 program, an arm64 box can run it
+through qemu-user (below), which boots much faster. An x86-64-only
+container image gets an amd64 box unless the box says `arch: arm64`: it
+boots a minute or two later, but serves several times faster.
 
 ## Nix packages
 
@@ -422,12 +424,14 @@ image boxes keep whatever package manager their image ships.
   send no CORS headers, so the page pulls through a small pass-through
   proxy: `nix run` and `scripts/serve.mjs` serve one at `/_registry/`.
   See [Deploying](#deploy) for static hosts.
-- **Architectures:** an arm64 box (the default) runs the image's
-  **arm64** build natively. An image with no arm64 build (or with
-  `platform: amd64` and the like) runs on the arm64 box through
-  **qemu-user**: it works, but slower. A box with **`arch: amd64`** runs the
-  image's amd64 build on the x86 QEMU engine instead, a whole x86 machine
-  (boots in minutes, not seconds).
+- **Architectures:** a box without `arch` runs the image's **arm64**
+  build natively on arm64. An image with **only an amd64 build** (or
+  `platform: amd64`) makes it an **amd64** box instead, a whole x86 machine
+  on the QEMU engine: it boots a minute or two later, but the image's
+  programs run far faster than under qemu-user (WordPress pages in 0.13 s
+  rather than 3 s; new processes about 20 times faster). `arch: arm64`
+  keeps such an image on arm64 under **qemu-user** (up sooner, slower);
+  other machines' images (386, arm/v7, riscv64) always run that way.
 
 ### Building from a Dockerfile
 
@@ -721,8 +725,9 @@ limits are left out.
 
 The box's machine follows the challenge: an x86-64 binary among the files
 a Dockerfile copies (a CTF's prebuilt challenge), or `FROM
---platform=linux/amd64`, makes it `platform: amd64` (an arm64 box running
-the amd64 image through qemu-user, which boots in seconds). x86-64
+--platform=linux/amd64`, makes it `platform: amd64`, so it runs on an
+amd64 box (a whole x86 PC under QEMU: a minute or two to boot, then each
+connection's process starts far faster than under qemu-user). x86-64
 programs handed out to the player (a rev challenge's binary) run on the
 arm64 attacker box too: it gets `qemu-user` and the x86-64 glibc and
 libstdc++ (`glibc-x86_64`, `gcc-lib-x86_64`), so `./chall` just works.
@@ -860,6 +865,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
 | `node scripts/browser.mjs` | Web browser windows: a page, its CSS, links, redirects, cookies, a form POST, gzip and chunked bodies, loaded from a box through a router; the server sees the box's address; script navigations, window.open and pushState stay in the view; the page is on its own origin and can't reach the tab; a strict CSP page still runs the runtime; document.cookie both ways, HttpOnly hidden; cookies kept across a reload; a WebSocket echo (text, binary, 70 KB, clean close); two fetches share one kept-alive connection; Basic auth sign-in, retry and user:password@host; absolute URLs in attributes, srcset, style, CSS and script go through the view, page text untouched; HTTPS and wss: from the box with a padlock that turns verified once the box trusts the range CA, and an error page for TLS to a plain-HTTP port; tabs (window.open, _blank, +, ×), zoom per site from keys pressed in the page, find with counts, view source with find, attachment and download-attribute downloads, history search and history kept after the window closes. | `X86=1`: browse from an amd64 box (about 4 min). `VIEW_PORT=0`: no view origin (the two isolation checks then fail, by design). Downloads python3 for the test's web server; needs `openssl` on the host for the test certificates. |
 | `node scripts/x86.mjs` | An amd64 box between two arm64 boxes: CPU, ping, names and bulk TCP both ways, routing through the x86 box, x86_64 `nmap` from Nix, typing in its terminal. | About 4 minutes. |
+| `node scripts/x86-bench.mjs` | Not a pass/fail test: times an x86-64 image (`IMAGE`, default `vulhub/wordpress:6.9.4`) under qemu-user on arm64 and on an amd64 box: range up, its web service answering another box, request latency, and work inside the image. | Needs Docker Hub (`NODE_USE_ENV_PROXY=1` behind a proxy). About 15 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/build.mjs` | Dockerfile builds: an amd64 stage's `RUN` through qemu-user, a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
@@ -1074,12 +1080,15 @@ and the guest control channel to the console.
   (pinned `qemu-user`, registered with binfmt_misc's `F` flag so it works
   inside the image's root): slower, but no download beyond the first.
   An image box with `arch: amd64` instead runs its amd64 image on the
-  x86 QEMU engine, a whole x86 machine: the page hands the merged image to
-  the QEMU worker as a file list, the guest copies it into a tmpfs root
-  (QEMU-wasm's 9p share can't be an overlay's lower layer) and puts its
-  owners back, and the x86 build of `enter` does the rest as on arm64.
-  It boots like any amd64 box (minutes, not seconds), but every program
-  is x86 from the kernel up.
+  x86 QEMU engine, a whole x86 machine, and so does an image box with no
+  `arch` whose image is amd64 only (or `platform: amd64`): `arch: arm64`
+  keeps qemu-user. The QEMU worker merges the layers into an ext2 disk
+  image in memory (`src/ext2.js`, with 512 MiB free to write into), the
+  guest mounts it from a virtio disk and uses it as the image's root as it
+  is (owners, hard links and xattrs native), and the x86 build of `enter`
+  does the rest as on arm64. It boots like any amd64 box (a minute or two
+  more than arm64), but every program is x86 from the kernel up, which runs
+  services far faster than qemu-user: `scripts/x86-bench.mjs` times both.
   Registries send no CORS headers, so the page pulls through a
   pass-through proxy named by `<meta name="webrange-registry-proxy">` in
   `index.html`: `scripts/serve.mjs` (and `nix run`) serves one at
@@ -1171,8 +1180,9 @@ and the guest control channel to the console.
   start their services. amd64 images under qemu-user are much slower than
   arm64 ones, and some don't work there: the old MariaDB in
   `vulnerables/web-dvwa` deadlocks at startup (prefer images with an
-  arm64 build, such as `mariadb:11`, which runs natively, or use
-  `arch: amd64`).
+  arm64 build, such as `mariadb:11`, which runs natively, or leave `arch`
+  unset or `amd64`). Hard links on amd64 image boxes' disks work; the
+  disk has 512 MiB free for the box's writes.
 - **Dockerfile builds**: `RUN --mount` (cache, secret and bind mounts)
   is ignored, `ONBUILD` triggers are recorded but never run, and
   `HEALTHCHECK` does nothing. Extended attributes (file capabilities)

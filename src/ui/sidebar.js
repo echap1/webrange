@@ -127,7 +127,7 @@ export class Sidebar {
 					h("dd", { title: box.macOf(i) }, h("span", { className: "mono" }, c.ip), ` on ${c.net}`),
 				]) : [h("dt", {}, "Network"), h("dd", {}, "none")]),
 				box.nics.length > 1 && h("dt", {}, "Routing"), box.nics.length > 1 && h("dd", {}, isRouter(box.spec) ? "forwards between its networks" : "off"),
-				h("dt", {}, "CPU"), h("dd", {}, box.archInfo.label),
+				h("dt", {}, "CPU"), h("dd", { title: box.autoArched ? "The image is x86-64 only, so the box is a whole x86-64 PC (faster than qemu-user once up). Set arch: arm64 to run it under qemu-user instead." : "" }, box.archInfo.label, box.autoArched ? h("small", {}, " · for its x86-64 image") : ""),
 				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
 				box.provision && h("dt", {}, "Ansible"),
 				box.provision && h("dd", { className: "ansible", dataset: { state: box.provision.state }, title: [box.provision.error, `Output: ${box.isImage ? "(in the image) " : ""}/var/log/webrange-ansible.log`].filter(Boolean).join("\n") },

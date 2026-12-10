@@ -34,12 +34,15 @@ ip link set lo up
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro nix /nix 2>/dev/null ||
 	echo "webrange: no store share" >&2
 
-# A root file system the page gave this box (a Docker image, say), if any.
-if cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\0' '\n' | grep -qx image; then
+# A container image the page gave this box, if any: an ext2 disk (src/ext2.js)
+# on a virtio disk (ext4 mounts it), which box.js makes the root. Modules load
+# only when there is one (virtio-blk: PCI 1af4:1001 or 1af4:1042).
+if grep -qsx -e 0x1001 -e 0x1042 /sys/bus/pci/devices/*/device; then
+	modprobe -q virtio_blk && modprobe -q ext4 || echo "webrange: no disk modules" >&2
 	mkdir -p /webrange/image
-	# noxattr: QEMU-wasm's 9p answers xattr lookups with an emscripten errno
-	# Linux doesn't know, which overlayfs (box.js lays one over this) treats as fatal.
-	mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ro,noxattr image /webrange/image
+	for i in $(seq 100); do [ -e /sys/block/vda/dev ] && break; sleep 0.1; done
+	[ -b /dev/vda ] || mknod /dev/vda b $(tr : ' ' < /sys/block/vda/dev)
+	mount -t ext4 -o noatime /dev/vda /webrange/image || echo "webrange: can't mount the image disk" >&2
 fi
 
 chown -R user:user /home/user 2>/dev/null
