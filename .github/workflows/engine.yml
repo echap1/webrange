@@ -136,6 +136,12 @@ jobs:
         with: { node-version: 22 }
       - uses: actions/download-artifact@v4
         with: { pattern: "*-x86_64", path: dist, merge-multiple: true }
+      - name: The bundled QEMU runs
+        shell: bash
+        run: |
+          mkdir q && tar -xzf dist/qemu-windows-x86_64.tar.gz -C q && ls q/qemu | head -100
+          q/qemu/qemu-system-x86_64.exe --version; echo "exit $?"
+          q/qemu/qemu-system-x86_64.exe -accel help; echo "exit $?"
       - run: node scripts/vm.mjs
         env:
           WEBRANGE_ENGINE_URL: "${{ github.workspace }}\\dist"

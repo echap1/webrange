@@ -276,7 +276,7 @@ export class HelperVm {
 					this.version = st.version;
 					break;
 				}
-				if (this.exited) throw new Error(`the VM stopped while starting${this.consoleTail()}`);
+				if (this.exited) throw new Error(`the VM stopped while starting (${this.exitText ?? "?"})${this.consoleTail() || `\n${readTail(path.join(this.vmDir, "hypervisor.log"))}`}`);
 				if (Date.now() - t0 > limit) throw new Error(`the VM didn't start in ${limit / 60000} minutes (${st.error})${this.consoleTail()}`);
 				await sleep(500);
 			}
@@ -455,6 +455,8 @@ export class HelperVm {
 		});
 		p.on("exit", (code, sig) => {
 			this.exited = true;
+			// (Windows: 3221225781 = 0xC0000135, a DLL is missing.)
+			this.exitText = sig ?? `exit ${code}${code > 0x7fffffff ? ` = 0x${code.toString(16).toUpperCase()}` : ""}`;
 			if (this.proc === p) this.proc = null;
 			fs.rmSync(path.join(this.vmDir, "pid"), { force: true });
 			if (this.state === "ready") {
@@ -535,7 +537,7 @@ export class HelperVm {
 			// A hypervisor that isn't there makes QEMU exit at once: try the next way.
 			const quit = await Promise.race([new Promise((r) => p.once("exit", () => r(true))), sleep(4000).then(() => false)]);
 			if (!quit) break;
-			this.log(`  QEMU with ${t.detail} didn't start: ${readTail(path.join(this.vmDir, "hypervisor.log"))}`);
+			this.log(`  QEMU with ${t.detail} didn't start (${this.exitText}): ${readTail(path.join(this.vmDir, "hypervisor.log"))}`);
 		}
 		return { host: "127.0.0.1", port, text: `the helper's VM (QEMU, 127.0.0.1:${port})` };
 	}
