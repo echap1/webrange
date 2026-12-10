@@ -47,7 +47,7 @@ const noToken = await new Promise((resolve) => {
 check("the API refuses requests without the token", noToken === 403, String(noToken));
 
 const runOut = async (image, cmd, platform) => {
-	const c = await d.json("POST", "/containers/create", { Image: image, Cmd: ["sh", "-c", cmd], ...(platform ? { Platform: platform } : {}) });
+	const c = await d.json("POST", `/containers/create${platform ? `?platform=${encodeURIComponent(platform)}` : ""}`, { Image: image, Cmd: ["sh", "-c", cmd] });
 	await d.json("POST", `/containers/${c.Id}/start`);
 	await d.json("POST", `/containers/${c.Id}/wait`);
 	const r = await d.req("GET", `/containers/${c.Id}/logs?stdout=1&stderr=1`);
