@@ -7,12 +7,24 @@
 set -euo pipefail
 out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR}")
 mkdir -p "$out"
-pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu >/dev/null
+pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-binutils >/dev/null
 b=$(mktemp -d)/qemu
 mkdir -p "$b/share"
 cp /ucrt64/bin/qemu-system-x86_64.exe /ucrt64/bin/qemu-img.exe "$b/"
-# The DLLs they load from MSYS2 (Windows' own come from the system).
-for f in "$b"/*.exe; do ldd "$f"; done | awk '/\/ucrt64\// { print $3 }' | sort -u | while read -r l; do cp "$l" "$b/"; done
+# Every DLL they load from MSYS2, all the way down (Windows' own come from
+# the system). objdump's import lists, not ldd: ldd stops short.
+todo=("$b"/*.exe)
+while [ ${#todo[@]} -gt 0 ]; do
+	f=${todo[0]}; todo=("${todo[@]:1}")
+	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
+		[ -e "$b/$dll" ] && continue
+		src=/ucrt64/bin/$dll
+		[ -e "$src" ] || continue
+		cp "$src" "$b/"
+		todo+=("$b/$dll")
+	done
+done
+ls "$b" | wc -l
 mkdir -p "$b/share"
 for f in /ucrt64/share/qemu/*; do
 	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png) ;; *) cp -a "$f" "$b/share/" ;; esac

@@ -139,9 +139,9 @@ jobs:
       - name: The bundled QEMU runs
         shell: bash
         run: |
-          mkdir q && tar -xzf dist/qemu-windows-x86_64.tar.gz -C q && ls q/qemu | head -100
-          q/qemu/qemu-system-x86_64.exe --version; echo "exit $?"
-          q/qemu/qemu-system-x86_64.exe -accel help; echo "exit $?"
+          mkdir q && tar -xzf dist/qemu-windows-x86_64.tar.gz -C q
+          q/qemu/qemu-system-x86_64.exe --version
+          q/qemu/qemu-img.exe --version
       - run: node scripts/vm.mjs
         env:
           WEBRANGE_ENGINE_URL: "${{ github.workspace }}\\dist"
