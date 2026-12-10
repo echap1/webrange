@@ -249,6 +249,27 @@ await field("CPU").locator("select").selectOption({ value: "" });
 check("image box: Automatic drops arch", (await draftBox("web")).arch == null);
 await page.screenshot({ path: `${shots}settings-image-edited.png` });
 
+// Redraws keep the page where it was: scroll position, focus, and a click that ends an edit.
+const bodyTop = () => page.evaluate(() => document.querySelector("dialog.settings .body").scrollTop);
+await page.evaluate(() => { document.querySelector("dialog.settings .body").scrollTop = 200; });
+const scrolled = await bodyTop();
+await field("CPU").locator("select").selectOption("arm64");
+check("redraw keeps the scroll position", scrolled === 200 && (await bodyTop()) === scrolled, `${scrolled} -> ${await bodyTop()}`);
+await field("CPU").locator("select").selectOption({ value: "" });
+await field("Platform").locator("input").fill("linux/amd64");
+const envRows = await page.locator("dialog .envrow").count();
+await page.click("dialog .envs button:has-text('Add variable')"); // no blur first: the change and the click together
+check("click that ends an edit still lands", (await page.locator("dialog .envrow").count()) === envRows + 1 && (await draftBox("web")).platform === "linux/amd64");
+await page.locator("dialog .envrow").last().locator("button").click();
+await field("Platform").locator("input").fill("linux/arm/v7");
+await page.keyboard.press("Tab");
+await page.waitForTimeout(50);
+check("Tab after an edit keeps the focus in the form", await page.evaluate(() => {
+	const a = document.activeElement;
+	return a !== document.body && a.closest("dialog.settings .body") != null;
+}));
+check("redraw after Tab keeps the scroll position", (await bodyTop()) > 0);
+
 await page.click("dialog nav [data-section=config]");
 const out = await settingsYaml();
 console.log(out);
