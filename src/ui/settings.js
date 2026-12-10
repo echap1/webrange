@@ -298,9 +298,9 @@ export class Settings {
 	library() {
 		return (this.challengeLibrary ??= new ChallengeLibrary({
 			onClose: () => { this.browsing = false; this.render(); },
-			onImport: (files, { from, url, skipped }) => this.importMap(files, {
+			onImport: (files, { from, url, skipped, notes = [] }) => this.importMap(files, {
 				source: `${from} (${url})`,
-				notes: skipped?.length ? [`Left out as too big to fetch: ${skipped.join(", ")}.`] : [],
+				notes: [...notes, ...(skipped?.length ? [`Left out as too big to fetch: ${skipped.join(", ")}.`] : [])],
 			}),
 		}));
 	}

@@ -659,13 +659,23 @@ comments at the top of the config. Check it, then Apply.
 **Browse challenges…** (beside Import, or from the CTF tab) does the same
 for ready-made challenges on GitHub, without downloading anything
 yourself. Pick a repository (Google CTF, Google's kCTF templates,
-redpwnCTF 2021, TJCTF 2024, the CyberRangeCZ KYPO library, CTF Archives)
+redpwnCTF 2021, TJCTF 2024, the CyberRangeCZ KYPO library, Vulhub, CTF Archives)
 or paste any `owner/repo` or github.com folder link, and its challenge
 folders are listed (any folder with a `challenge.yml`, compose file,
 `topology.yml`, `Vagrantfile`, `*.clab.yml`, or else a `Dockerfile`), with
 a filter, or folder by folder for repositories too big to list at once.
 Click one and its folder is fetched and imported. The catalog is
 `src/import/library.js`.
+
+**Vulhub** is in the list too: hundreds of real vulnerable apps (Log4Shell,
+Struts, Spring, Drupal, Redis...), one docker-compose per CVE. Its catalog
+comes from Vulhub's `environments.toml` on the raw host, so listing it
+costs no API calls; filter by product, CVE or name, or pick a tag (RCE,
+SQL Injection, Deserialization...). Click an environment to read its README
+(the setup and the proof of concept, English or Chinese, with its
+screenshots), then **Import** fetches the folder without the screenshots.
+If GitHub's allowance is spent, the compose file and README still come from
+the raw host. Most Vulhub images are amd64 only.
 
 Listing a repository is one GitHub API call; files come from
 `raw.githubusercontent.com`, which isn't counted. Both send CORS headers,

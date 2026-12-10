@@ -5,7 +5,8 @@
 //   const repo = new GitHubRepo({ owner, repo, ref, path })
 //   await repo.load()            -> { truncated, challenges: [{ path, marker, format, size, files }] }
 //   await repo.dir(path)         -> entries of one folder (large repos, browsed folder by folder)
-//   await repo.fetchFolder(path, { onProgress }) -> Map(path -> Uint8Array), paths relative to the folder
+//   await repo.fetchFolder(path, { onProgress, skip }) -> Map(path -> Uint8Array), paths relative to the folder
+//   await repo.raw(path)         -> one file's bytes (raw host, no API call)
 //
 // GitHub's API (api.github.com) and raw file host (raw.githubusercontent.com)
 // both send CORS headers, so the page asks them directly: each visitor then
@@ -152,6 +153,10 @@ export class GitHubRepo {
 	get name() { return `${this.owner}/${this.repo}`; }
 	get url() { return `https://github.com/${this.name}${this.ref || this.path ? `/tree/${this.ref || "HEAD"}${this.path ? `/${this.path}` : ""}` : ""}`; }
 	api(p) { return `${API}repos/${this.owner}/${this.repo}/${p}`; }
+	rawUrl(p) { return `${RAW}${this.owner}/${this.repo}/${encPath(this.ref || "HEAD")}/${encPath(p)}`; }
+
+	/** One file's bytes from the raw host (no API call; cached for the session). */
+	raw(p) { return cached(`raw ${this.name}@${this.ref}:${p}`, () => get(this.rawUrl(p), { auth: false })); }
 
 	/** The whole file list (one API call), and the challenge folders in it under `path`. */
 	async load() {
@@ -188,8 +193,8 @@ export class GitHubRepo {
 	 * executables flagged. Fetched from the raw host, a few at a time. Big
 	 * files are skipped and listed in `skipped`.
 	 */
-	async fetchFolder(path, { sha, onProgress = () => {} } = {}) {
-		const blobs = (await this.blobsUnder(path, sha)).filter((b) => b.mode !== "120000" && b.mode !== "160000");
+	async fetchFolder(path, { sha, skip = null, onProgress = () => {} } = {}) {
+		const blobs = (await this.blobsUnder(path, sha)).filter((b) => b.mode !== "120000" && b.mode !== "160000" && !skip?.test(b.path));
 		const skipped = [];
 		let total = 0;
 		const want = [];
@@ -200,14 +205,13 @@ export class GitHubRepo {
 			want.push(b);
 		}
 		if (!want.length) throw new Error(`${path || this.name} has no files to import`);
-		const ref = this.ref || "HEAD";
 		const out = new Map();
 		let done = 0, bytes = 0;
 		onProgress({ done, count: want.length, bytes, total });
 		const queue = [...want];
 		const worker = async () => {
 			for (let b; (b = queue.shift()); ) {
-				const data = await get(`${RAW}${this.owner}/${this.repo}/${encPath(ref)}/${encPath(b.path)}`, { auth: false });
+				const data = await get(this.rawUrl(b.path), { auth: false });
 				if (b.mode === "100755") data.executable = true;
 				out.set(b.path.slice(path ? path.length + 1 : 0), data);
 				done++;

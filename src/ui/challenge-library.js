@@ -8,12 +8,15 @@
 import { fill, h, mb } from "./dom.js";
 import { LIBRARY } from "../import/library.js";
 import { GitHubRepo, githubToken, markerOf, orgRepos, parseSource } from "../import/github.js";
+import { markdown, vulhubCatalog, vulhubMatch } from "../import/vulhub.js";
 
 /** List rows shown at once; the filter narrows the rest. */
 const SHOW = 300;
 
 const lastOf = (p) => p.split("/").pop();
 const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+/** Screenshots in a Vulhub folder are for its README only: they aren't downloaded on import. */
+const PICTURES = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 
 export class ChallengeLibrary {
 	constructor({ onImport, onClose }) {
@@ -21,7 +24,8 @@ export class ChallengeLibrary {
 		this.onClose = onClose;
 		this.sel = null;       // index into LIBRARY, or "custom"
 		this.custom = "";
-		this.view = null;      // { kind: "list" | "dir" | "org", ... }
+		this.view = null;      // { kind: "list" | "dir" | "org" | "vulhub" | "vulhub-env", ... }
+		this.tag = "";         // Vulhub: the tag the list is narrowed to
 		this.filter = "";
 		this.status = null;    // { loading } | { error } | { busy, done, count, bytes, total }
 		this.sourcesEl = h("aside", { className: "sources" });
@@ -83,7 +87,37 @@ export class ChallengeLibrary {
 		const about = entry?.about && h("p", { className: "about" }, entry.about);
 		const statusEl = this.statusEl();
 		if (!v) return void fill(this.mainEl, head, about, statusEl);
-		if (v.kind === "list") {
+		if (v.kind === "vulhub") {
+			this.listEl = h("ul", { className: "items vulhub" });
+			fill(this.mainEl, head, about,
+				h("div", { className: "inline tools" },
+					h("input", { type: "search", className: "filter", placeholder: `Filter ${v.catalog.environments.length} environments by product, CVE or name…`, value: this.filter,
+						oninput: (e) => { this.filter = e.target.value; this.renderList(); } }),
+					h("select", { className: "tag", title: "Only this kind of vulnerability or app", onchange: (e) => { this.tag = e.target.value; this.renderList(); } },
+						h("option", { value: "" }, "All tags"),
+						v.catalog.tags.map((t) => h("option", { value: t, selected: t === this.tag }, t)))),
+				statusEl, this.listEl);
+			this.renderList();
+		} else if (v.kind === "vulhub-env") {
+			const env = v.env;
+			const folder = `https://github.com/${v.repo.name}/tree/${v.repo.ref || "HEAD"}/${env.path}`;
+			fill(this.mainEl,
+				h("div", { className: "head" },
+					h("button", { className: "link back", title: "Back to all environments", onclick: () => { this.view = v.back; this.renderMain(); } }, "← Vulhub"),
+					h("h2", {}, env.name),
+					h("a", { href: folder, target: "_blank", rel: "noopener" }, "on GitHub ↗"),
+					h("span", { className: "spacer" }), close),
+				h("div", { className: "inline here found envbar" },
+					h("span", { className: "chips" },
+						env.cve.map((c) => h("span", { className: "fmt cve" }, c)),
+						env.tags.map((t) => h("span", { className: "fmt" }, t)),
+						h("span", { className: "where" }, env.path)),
+					h("span", { className: "spacer" }),
+					h("button", { className: "link", title: "Show the README in the other language, when there is one", onclick: () => this.openVulhubEnv(v.repo, v.back, env, v.lang === "zh" ? "en" : "zh") }, v.lang === "zh" ? "English" : "中文"),
+					h("button", { className: "primary", disabled: !!this.status?.busy, onclick: () => this.importVulhub(v.repo, env) }, "Import")),
+				statusEl,
+				h("article", { className: "readme" }, v.readme ?? h("p", { className: "hint" }, "No README.")));
+		} else if (v.kind === "list") {
 			this.listEl = h("ul", { className: "items" });
 			fill(this.mainEl, head, about,
 				h("div", { className: "inline tools" },
@@ -123,8 +157,19 @@ export class ChallengeLibrary {
 
 	renderList() {
 		const v = this.view;
-		if (!this.listEl || v?.kind !== "list") return;
 		const words = this.filter.toLowerCase().split(/\s+/).filter(Boolean);
+		if (this.listEl && v?.kind === "vulhub") {
+			const hits = v.catalog.environments.filter((e) => (!this.tag || e.tags.includes(this.tag)) && vulhubMatch(e, words));
+			return void fill(this.listEl,
+				hits.slice(0, SHOW).map((e) => h("li", {},
+					h("button", { dataset: { path: e.path }, title: `${e.name}: read how it's exploited, then import`, onclick: () => this.openVulhubEnv(v.repo, v, e) },
+						h("span", { className: "name" }, e.name),
+						h("span", { className: "fmt" }, e.cve[0] ? `${e.cve[0]}${e.cve.length > 1 ? ` +${e.cve.length - 1}` : ""}` : "no CVE"),
+						h("span", { className: "where" }, [e.path, ...e.tags].join(" · "))))),
+				hits.length > SHOW && h("li", { className: "hint" }, `and ${hits.length - SHOW} more: filter to narrow`),
+				!hits.length && h("li", { className: "hint" }, "Nothing matches."));
+		}
+		if (!this.listEl || v?.kind !== "list") return;
 		const hits = v.items.filter((c) => words.every((w) => c.path.toLowerCase().includes(w) || c.marker.toLowerCase().includes(w)));
 		const base = v.repo.path;
 		fill(this.listEl,
@@ -165,7 +210,15 @@ export class ChallengeLibrary {
 		this.sel = i;
 		this.view = null;
 		this.filter = "";
+		this.tag = "";
 		this.renderSources();
+		if (s.vulhub) {
+			const repo = new GitHubRepo(parseSource(s.vulhub));
+			return this.run(`Loading the ${s.title} catalog…`, async () => {
+				const catalog = await vulhubCatalog(repo);
+				if (this.sel === i) this.view = { kind: "vulhub", repo, catalog };
+			});
+		}
 		if (s.org) {
 			return this.run(`Listing ${s.org}'s repositories…`, async () => {
 				const items = await orgRepos(s.org, s.match ? new RegExp(s.match) : null);
@@ -218,23 +271,65 @@ export class ChallengeLibrary {
 		});
 	}
 
-	async importFolder(repo, path, sha) {
+	async importFolder(repo, path, sha, fetch = (onProgress) => repo.fetchFolder(path, { sha, onProgress })) {
 		this.status = { busy: path ? lastOf(path) : repo.name };
 		this.renderMain();
 		try {
-			const files = await repo.fetchFolder(path, { sha, onProgress: (p) => {
+			const files = await fetch((p) => {
 				Object.assign(this.status, p);
 				const el = this.mainEl.querySelector(".status");
 				if (el) el.replaceWith(this.statusEl());
-			} });
+			});
 			const url = `https://github.com/${repo.name}/tree/${repo.ref || "HEAD"}${path ? `/${path}` : ""}`;
 			this.status = null;
-			await this.onImport(files, { from: `${repo.name}${path ? `/${path}` : ""}`, url, skipped: files.skipped });
+			await this.onImport(files, { from: `${repo.name}${path ? `/${path}` : ""}`, url, skipped: files.skipped, notes: files.notes });
 		} catch (e) {
 			console.error("challenge library:", e);
 			this.status = { error: `Couldn't fetch ${path || repo.name}: ${e.message}` };
 		}
 		this.renderMain();
+	}
+
+	/** One Vulhub environment: its README (how to exploit it) and an Import button. `lang` "zh" shows the Chinese README. */
+	openVulhubEnv(repo, back, env, lang = "en") {
+		const sel = this.sel;
+		return this.run(`Opening ${env.path}…`, async () => {
+			let text = null;
+			for (const f of lang === "zh" ? ["README.zh-cn.md", "README.md"] : ["README.md", "README.zh-cn.md"]) {
+				try { text = new TextDecoder().decode(await repo.raw(`${env.path}/${f}`)); lang = f === "README.md" ? "en" : "zh"; break; } catch (e) { if (e.status !== 404) throw e; }
+			}
+			const ref = repo.ref || "HEAD";
+			// Relative links: pictures from the raw host, other files on GitHub.
+			const link = (u, image) => {
+				if (/^[a-z][\w+.-]*:|^#/i.test(u)) return u;
+				const p = new URL(u, `https://x/${env.path}/`).pathname.slice(1);
+				return image ? repo.rawUrl(decodeURIComponent(p)) : `https://github.com/${repo.name}/blob/${ref}/${p}`;
+			};
+			if (this.sel === sel) this.view = { kind: "vulhub-env", repo, back, env, lang, readme: text == null ? null : markdown(text, { link }) };
+			this.mainEl.scrollTop = 0;
+		});
+	}
+
+	/**
+	 * A Vulhub environment's folder, without its screenshots. When GitHub's API
+	 * can't list it (no allowance left, or blocked), its docker-compose.yml and
+	 * README come straight from the raw host: most environments need nothing more.
+	 */
+	async importVulhub(repo, env) {
+		return this.importFolder(repo, env.path, undefined, async (onProgress) => {
+			try {
+				await repo.load();
+				return await repo.fetchFolder(env.path, { skip: PICTURES, onProgress });
+			} catch (e) {
+				const files = new Map();
+				for (const f of ["docker-compose.yml", "README.md"]) {
+					try { files.set(f, await repo.raw(`${env.path}/${f}`)); } catch {}
+				}
+				if (!files.has("docker-compose.yml")) throw e;
+				files.notes = [`Only docker-compose.yml and README.md were fetched: listing the folder failed (${e.message}). If the compose file mounts other files from the folder, they're missing.`];
+				return files;
+			}
+		});
 	}
 
 	/** An organization's repository, whole, as one challenge. */
