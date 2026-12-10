@@ -102,6 +102,7 @@ export const SCHEMA = {
 				requires: { type: "list", of: str, doc: "Challenges to solve before this one opens (by name)." },
 			} }, doc: "The challenges, each with its flags." },
 		}, doc: "Makes the range a CTF: a Challenges window lists the challenges and checks the flags players submit. Progress is kept in this browser." },
+		readme: { ...str, doc: "Notes for whoever opens the range, shown in its README window (Markdown: headings, lists, code, links, and pictures by https address). Importing a challenge that has a README.md fills it in. Use | for several lines." },
 		ansible: { type: "map", map: {
 			playbook: { ...str, doc: "The playbook to run, a path among files (default: site.yml, playbook.yml or main.yml, else the first top-level .yml)." },
 			files: { type: "list", of: { type: "map", required: ["path"], map: {

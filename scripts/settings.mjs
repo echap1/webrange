@@ -380,6 +380,52 @@ const probs = await page.evaluate(async (t) => {
 }, ANSIBLE.replace("playbook: site.yml", "playbook: nope.yml").replace("stack: [web, db]", "stack: [web, dbx]").replace("path: db.yml", "path: /db.yml"));
 check("ansible: problems found and located", probs.length === 3 && probs.every(([, l]) => l > 20), JSON.stringify(probs));
 
+// README: readme: in Settings > README and back, applied in place (no restart), shown in its window.
+await page.click("dialog nav [data-section=config]");
+await page.evaluate(() => window.webrange.settings.editor.setText(window.webrange.config, true));
+await page.waitForTimeout(300);
+await page.click("dialog nav [data-section=readme]");
+check("readme: README tab, empty", (await page.locator("dialog .readmeview textarea").inputValue()) === "");
+const README = "# Practice range\n\nStart on **attacker**: `nmap 10.10.0.20`.\n\n![map](https://example.com/map.png)\n\n- [bad](javascript:alert(1)) <script>alert(1)</script>\n";
+await page.fill("dialog .readmeview textarea", README);
+await page.locator("dialog .readmeview textarea").blur();
+check("readme: preview rendered", (await page.textContent("dialog .readmeview .preview h3")) === "Practice range"
+	&& (await page.getAttribute("dialog .readmeview .preview img", "src")) === "https://example.com/map.png"
+	&& (await page.locator("dialog .readmeview .preview script, dialog .readmeview .preview a[href^=javascript]").count()) === 0);
+check("readme: applies without a restart", /README changes apply to the running range/.test(await page.textContent("dialog footer")));
+await page.click("dialog nav [data-section=config]");
+const rout = await settingsYaml();
+check("readme: in the YAML as a block", rout.includes("readme: |\n  # Practice range\n"), rout.slice(rout.indexOf("readme")));
+await page.click("dialog nav [data-section=readme]");
+const gen = await page.evaluate(() => window.webrange.generation);
+await page.click("dialog footer button.primary");
+await page.waitForSelector(".readmewin:not([hidden]) .rbody h3");
+check("readme: README window shows it", (await page.textContent(".readmewin .rbody h3")) === "Practice range" && (await page.textContent(".readmewin .titlebar .title")) === "Practice range"
+	&& (await page.getAttribute(".readmewin .rbody img", "src")) === "https://example.com/map.png");
+check("readme: no restart", (await page.evaluate(() => window.webrange.generation)) === gen);
+check("readme: top bar button shown", await page.isVisible("#readme.on"));
+await page.click("#readme");
+check("readme: button hides the window", await page.isHidden(".readmewin") && !(await page.isVisible("#readme.on")));
+await page.click("#readme");
+check("readme: and shows it again", await page.isVisible(".readmewin"));
+await page.waitForFunction(() => window.webrange.config.includes("readme:"));
+const linked = await page.evaluate(async () => {
+	const { decodeConfig } = await import("/src/config.js");
+	return decodeConfig(location.hash);
+});
+check("readme: in the range link", linked?.includes("# Practice range"));
+await page.screenshot({ path: `${shots}readme-window.png` });
+await page.reload();
+await page.waitForSelector(".readmewin:not([hidden]) .rbody h3", { timeout: 20000 });
+check("readme: opens with the range", (await page.textContent(".readmewin .rbody h3")) === "Practice range");
+await page.click("#settings");
+await page.click("dialog nav [data-section=readme]");
+await page.fill("dialog .readmeview textarea", "");
+await page.locator("dialog .readmeview textarea").blur();
+await page.click("dialog footer button.primary");
+await page.waitForFunction(() => !document.querySelector(".readmewin"));
+check("readme: cleared, the window and button go", await page.isHidden("#readme") && !(await page.evaluate(() => window.webrange.config.includes("readme:"))));
+
 await browser.close();
 console.log(ok ? "ALL OK" : "SOME CHECKS FAILED");
 process.exit(ok ? 0 : 1);

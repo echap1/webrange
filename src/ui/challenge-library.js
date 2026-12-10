@@ -2,13 +2,14 @@
 // from a public repository (import/library.js, or any GitHub URL), and it is
 // fetched (import/github.js) and imported like a picked folder.
 //
-//   new ChallengeLibrary({ onImport: async (files, { from, url, skipped }) => {} , onClose })
+//   new ChallengeLibrary({ onImport: async (files, { from, url, link, skipped }) => {} , onClose })
 //   .dom    stays the same element across Settings re-renders
 
 import { fill, h, mb } from "./dom.js";
 import { LIBRARY } from "../import/library.js";
 import { GitHubRepo, githubToken, markerOf, orgRepos, parseSource } from "../import/github.js";
-import { markdown, vulhubCatalog, vulhubMatch } from "../import/vulhub.js";
+import { vulhubCatalog, vulhubMatch } from "../import/vulhub.js";
+import { markdown } from "./markdown.js";
 
 /** List rows shown at once; the filter narrows the rest. */
 const SHOW = 300;
@@ -281,8 +282,13 @@ export class ChallengeLibrary {
 				if (el) el.replaceWith(this.statusEl());
 			});
 			const url = `https://github.com/${repo.name}/tree/${repo.ref || "HEAD"}${path ? `/${path}` : ""}`;
+			// Where the README's relative pictures and links point: pictures from the raw host (they aren't all downloaded), other files on GitHub.
+			const link = (p, image) => {
+				const full = path ? `${path}/${p}` : p;
+				return image ? repo.rawUrl(full) : `https://github.com/${repo.name}/blob/${repo.ref || "HEAD"}/${full.split("/").map(encodeURIComponent).join("/")}`;
+			};
 			this.status = null;
-			await this.onImport(files, { from: `${repo.name}${path ? `/${path}` : ""}`, url, skipped: files.skipped, notes: files.notes });
+			await this.onImport(files, { from: `${repo.name}${path ? `/${path}` : ""}`, url, link, skipped: files.skipped, notes: files.notes });
 		} catch (e) {
 			console.error("challenge library:", e);
 			this.status = { error: `Couldn't fetch ${path || repo.name}: ${e.message}` };

@@ -406,6 +406,15 @@ check("Vulhub: environment imported", /# Source: vulhub\/vulhub\/log4j\/CVE-2021
 const fetched = api.calls.slice(api.calls.findIndex((c) => c.startsWith("api.github.com/repos/vulhub/vulhub/git/trees/")));
 check("…without its screenshots", fetched.some((c) => c.endsWith("/docker-compose.yml")) && !fetched.some((c) => c.endsWith("/1.png")), JSON.stringify(fetched));
 check("…and with no errors", (await page.evaluate(() => window.webrange.settings.parsed.problems.filter((p) => p.severity === "error").length)) === 0);
+const imported = await page.evaluate(() => window.webrange.settings.parsed.spec.readme ?? "");
+check("…with its README as readme:, pictures from the raw host, links to GitHub", /^# Apache Log4j2 lookup feature JNDI injection/.test(imported)
+	&& imported.includes("![](https://raw.githubusercontent.com/vulhub/vulhub/HEAD/log4j/CVE-2021-44228/1.png)")
+	&& imported.includes("(https://github.com/vulhub/vulhub/blob/HEAD/log4j/CVE-2021-44228/README.zh-cn.md)")
+	&& imported.includes("[two](javascript:alert(1))") && /\nreadme: \|/.test(y), imported.slice(0, 400));
+await page.click("dialog nav [data-section=readme]");
+check("…shown in Settings > README", (await page.locator("dialog .readmeview textarea").inputValue()) === imported
+	&& (await page.getAttribute("dialog .readmeview .preview img", "src")) === "https://raw.githubusercontent.com/vulhub/vulhub/HEAD/log4j/CVE-2021-44228/1.png");
+await page.click("dialog nav [data-section=config]");
 // Back to the list: filter kept. The API's allowance spent: compose + README from the raw host.
 await page.click("dialog .configview button:has-text('Browse challenges')");
 await page.waitForSelector("dialog .library .readme");
