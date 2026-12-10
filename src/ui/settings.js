@@ -10,6 +10,9 @@
 //             base system, memory, Nix packages, files, startup script
 //   Networks  add / remove networks and set their subnets and host LAN; the
 //             local helper's address and port forwards (Your computer)
+//   CTF       the ctf: section: title, description, challenges and flags
+//   README    the range's notes (readme:, Markdown), with a preview
+//   Ansible   the ansible: section: playbook, project files, groups, vars
 //   Config    the whole range as a YAML file (config.js), in a code editor
 //   Storage   where the shared Nix store and container images live, keeping and clearing them
 //
@@ -35,12 +38,14 @@ import { netGroup, playbookOf, targetsOf } from "../ansible.js";
 import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { importFiles, readPicked } from "../import/index.js";
 import { ChallengeLibrary } from "./challenge-library.js";
+import { markdown } from "./markdown.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
 const DEFAULT_MEMORY = 256;
 /** Platforms an image box can ask for, for the platform field's suggestions. */
 const PLATFORMS = ["arm64", "amd64", "linux/arm/v7", "linux/arm/v6", "386", "ppc64le", "s390x", "riscv64"];
-const strip = (spec) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
+/** The spec without what applies to a running range in place (packages, the README): any other change restarts it. */
+const strip = ({ readme, ...spec }) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
 
 export class Settings {
 	/**
@@ -181,7 +186,7 @@ export class Settings {
 	render() {
 		this.syncYaml();
 		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
-			: this.section === "ctf" ? this.ctfView() : this.section === "ansible" ? this.ansibleView() : this.section === "config" ? this.configView() : this.storageView();
+			: this.section === "ctf" ? this.ctfView() : this.section === "readme" ? this.readmeView() : this.section === "ansible" ? this.ansibleView() : this.section === "config" ? this.configView() : this.storageView();
 		this.navEl = h("nav", {});
 		this.footEl = h("footer", {});
 		fill(this.dialog,
@@ -205,6 +210,7 @@ export class Settings {
 			nav("boxes", `Boxes (${this.draft.boxes.length})`),
 			nav("networks", `Networks (${this.draft.networks.length})`),
 			nav("ctf", this.draft.ctf ? `CTF (${this.draft.ctf.challenges?.length ?? 0})` : "CTF"),
+			nav("readme", "README"),
 			nav("ansible", this.draft.ansible ? `Ansible (${this.draft.ansible.files?.length ?? 0})` : "Ansible"),
 			nav("config", h("span", {}, "Config file", broken && h("span", { className: "badge bad", title: "Has errors" }, "!"))),
 			nav("storage", "Storage"),
@@ -217,7 +223,7 @@ export class Settings {
 			errors.length
 				? h("ul", { className: "problems" }, errors.slice(0, 3).map((p) => h("li", {}, where(p), " ", p.message)), errors.length > 3 && h("li", {}, `and ${errors.length - 3} more`))
 				: h("span", { className: "note" },
-					!this.dirty() ? "No changes." : structural ? "Applying restarts every box (Nix packages stay cached)." : "Package changes apply to the running boxes.",
+					!this.dirty() ? "No changes." : structural ? "Applying restarts every box (Nix packages stay cached)." : "Package and README changes apply to the running range.",
 					warnings.length > 0 && h("span", { className: "warn" }, ` ${warnings.length} warning${warnings.length > 1 ? "s" : ""} in the config file (`, where(warnings[0]), ").")),
 			h("span", { className: "spacer" }),
 			h("button", { onclick: () => this.close() }, "Cancel"),
@@ -298,8 +304,8 @@ export class Settings {
 	library() {
 		return (this.challengeLibrary ??= new ChallengeLibrary({
 			onClose: () => { this.browsing = false; this.render(); },
-			onImport: (files, { from, url, skipped, notes = [] }) => this.importMap(files, {
-				source: `${from} (${url})`,
+			onImport: (files, { from, url, link, skipped, notes = [] }) => this.importMap(files, {
+				source: `${from} (${url})`, link,
 				notes: [...notes, ...(skipped?.length ? [`Left out as too big to fetch: ${skipped.join(", ")}.`] : [])],
 			}),
 		}));
@@ -319,9 +325,9 @@ export class Settings {
 	}
 
 	/** Import a map of files (path -> bytes) into the config editor; `source` names where they came from, in the YAML's head. */
-	async importMap(files, { source, notes = [] } = {}) {
+	async importMap(files, { source, link, notes = [] } = {}) {
 		try {
-			const r = await importFiles(files);
+			const r = await importFiles(files, { link });
 			const yaml = source ? `# Source: ${source}\n${r.yaml}` : r.yaml;
 			this.imported = { formats: r.formats, notes: [...notes, ...r.notes], source };
 			this.section = "config";
@@ -818,6 +824,29 @@ export class Settings {
 					h("div", {}, h("button", { onclick: addVar }, "+ Add variable"))),
 				h("small", {}, "Extra vars (ansible-playbook -e): they win over every other variable. A value other than text is written as JSON, e.g. [1, 2] or true.")),
 		);
+	}
+
+	// --- README -------------------------------------------------------------
+
+	/** The range's readme: (Markdown), shown in its README window; written here with a live preview. */
+	readmeView() {
+		if (!this.parsed.spec) return this.blocked();
+		const d = this.draft;
+		const preview = h("article", { className: "readme preview" });
+		const show = () => fill(preview, d.readme ? markdown(d.readme) : h("p", { className: "muted" }, "Nothing yet: with no README, the range has no README window."));
+		show();
+		return h("div", { className: "readmeview" },
+			h("p", { className: "hint" }, "Notes for whoever opens this range, in its README window: what it's for, where to start, how to exploit it. Markdown: # headings, lists, ``` code ```, [links](https://…) and ![pictures](https://…). Importing a challenge with a README.md fills this in, pictures and all. It travels in the link, so keep it to text."),
+			h("div", { className: "split2" },
+				h("label", { className: "field" }, h("span", {}, "README"),
+					h("textarea", { className: "mono", rows: 24, spellcheck: true, value: d.readme ?? "", placeholder: "# My range\n\nStart on attacker: the target is at 10.10.0.20.",
+						oninput: (e) => {
+							const t = e.target.value;
+							if (t.trim()) d.readme = t.endsWith("\n") ? t : `${t}\n`;
+							else delete d.readme;
+							show();
+						}, onchange: () => this.renderChrome() })),
+				h("div", { className: "field" }, h("span", {}, "Preview"), preview)));
 	}
 
 	// --- CTF ----------------------------------------------------------------

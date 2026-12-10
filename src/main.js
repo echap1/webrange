@@ -18,6 +18,7 @@ import { BrowserWindow } from "./ui/browser-window.js";
 import { BrowseService } from "./browse/client.js";
 import { Settings } from "./ui/settings.js";
 import { CtfWindow } from "./ui/ctf-window.js";
+import { ReadmeWindow } from "./ui/readme-window.js";
 import { showMenu } from "./ui/menu.js";
 import { HostNet, usesHelper } from "./hostnet.js";
 import { targetsOf } from "./ansible.js";
@@ -74,6 +75,7 @@ class App {
 		this.settings = new Settings(this);
 		$("#settings").onclick = () => this.openSettings();
 		$("#ctf").onclick = () => this.ctfWin?.toggle();
+		$("#readme").onclick = () => this.readmeWin?.toggle();
 		$("#share").onclick = async () => {
 			await this.save();
 			await navigator.clipboard.writeText(location.href).then(
@@ -139,6 +141,10 @@ class App {
 		this.ctfWin?.listeners.add(() => this.renderCtf());
 		this.ctfWin?.show();
 		this.renderCtf();
+		// The README (readme:): open from the start too, below the Challenges window when there is one.
+		this.readmeWin?.destroy();
+		this.readmeWin = null;
+		this.setReadme(spec.readme);
 		boxes.forEach((b, i) => this.newWindow(b, { geo: this.tileGeo(i) }));
 		await Promise.allSettled(boxes.map((b) => b.ready));
 		if (gen !== this.generation) return;
@@ -154,6 +160,42 @@ class App {
 		if (!this.ctfWin) return;
 		btn.textContent = `Challenges · ${this.ctfWin.summary()}`;
 		btn.classList.toggle("on", this.ctfWin.shown);
+	}
+
+	/** The README window for `text` (none when empty), and the top bar's README button. */
+	setReadme(text) {
+		const was = this.readmeWin;
+		this.spec.readme = text || undefined;
+		if (!text) {
+			was?.destroy();
+			this.readmeWin = null;
+		} else if (was) {
+			was.render();
+		} else {
+			const W = this.desktop.clientWidth || 1200, H = this.desktop.clientHeight || 700;
+			let geo;
+			const ctf = this.ctfWin?.shown && this.ctfWin.el;
+			if (ctf) {
+				// Share the Challenges window's column: it keeps the top half.
+				const top = Math.max(240, Math.floor((H - 48) / 2));
+				ctf.style.height = `${top}px`;
+				geo = { x: ctf.offsetLeft, y: 16 + top + 16, w: ctf.offsetWidth, h: Math.max(200, H - top - 48) };
+			} else {
+				const w = Math.min(540, W - 32);
+				geo = { x: Math.max(16, W - w - 16), y: 16, w, h: Math.min(720, H - 32) };
+			}
+			this.readmeWin = new ReadmeWindow(this, geo);
+			this.readmeWin.listeners.add(() => this.renderReadme());
+			this.readmeWin.show();
+		}
+		this.renderReadme();
+	}
+
+	/** The top bar's README button: shown when the range has a README. */
+	renderReadme() {
+		const btn = $("#readme");
+		btn.hidden = !this.readmeWin;
+		btn.classList.toggle("on", !!this.readmeWin?.shown);
 	}
 
 	/** Stop everything and boot `spec` instead (in this page; the Nix store stays). */
@@ -186,6 +228,7 @@ class App {
 			if (bspec.packages) box.spec.packages = [...want]; // the config's order
 			else delete box.spec.packages;
 		}
+		this.setReadme(draft.readme);
 		// The jobs' saves are queued behind this one, so they all see the new config.
 		this.config = config;
 		await this.save();
@@ -206,8 +249,9 @@ class App {
 	tileGeo(i) {
 		let W = this.desktop.clientWidth || 1200;
 		const H = this.desktop.clientHeight || 700;
-		// Leave the Challenges window its column, if there's room.
-		if (this.ctfWin?.shown && W - this.ctfWin.el.offsetWidth - 16 >= 2 * 380 + 48) W -= this.ctfWin.el.offsetWidth + 16;
+		// Leave the Challenges and README windows their column, if there's room.
+		const side = [this.ctfWin, this.readmeWin].find((w) => w?.shown)?.el;
+		if (side && W - side.offsetWidth - 16 >= 2 * 380 + 48) W -= side.offsetWidth + 16;
 		const w = Math.max(380, Math.min(720, Math.floor((W - 48) / 2)));
 		const hgt = Math.max(260, Math.min(460, Math.floor((H - 48) / 2)));
 		const col = i % 2, row = Math.floor(i / 2), extra = row > 1 ? (row - 1) * 30 : 0;
@@ -317,6 +361,7 @@ class App {
 			{ label: "Close All Windows", disabled: !this.windows.size, action: () => [...this.windows].forEach((w) => w.close()) },
 			"-",
 			this.ctfWin && { label: "Challenges", action: () => this.ctfWin.show() },
+			this.readmeWin && { label: "README", action: () => this.readmeWin.show() },
 			{ label: "Copy Range Link", action: () => $("#share").click() },
 			{ label: "Settings…", action: () => this.openSettings() },
 		];

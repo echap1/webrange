@@ -1,6 +1,10 @@
 // Importing other CTF and cyber range formats as a WebRange config.
 //
-//   importFiles(files: Map<path, bytes>) -> { yaml, spec, notes, formats }
+//   importFiles(files: Map<path, bytes>, { link }) -> { yaml, spec, notes, formats }
+//
+// A README beside the challenge becomes the range's `readme:` (the README
+// window); `link(path, image)` gives a URL for a file of the import (its
+// raw GitHub address), so the README's relative pictures and links still work.
 //
 // Formats, found by file name and content anywhere in what was picked (a
 // folder or archive can hold many challenges; they become one range):
@@ -26,6 +30,7 @@ import { configFromSpec } from "../config.js";
 import { ATTACKER_PACKAGES, RangeBuilder, asText, slug } from "./build.js";
 import { buildFor, jailCommand, jailOf, jailTranslates, parseStages, startup, translateDockerfile, unjailedDockerfile } from "./dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
+import { absoluteLinks } from "../ui/markdown.js";
 
 export { readPicked } from "./archive.js";
 
@@ -49,7 +54,7 @@ const text = (b) => new TextDecoder().decode(b);
 const list = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
 /** Turn imported files into a WebRange config. Throws when nothing in them is a known format. */
-export async function importFiles(files) {
+export async function importFiles(files, { link = null } = {}) {
 	const paths = [...files.keys()];
 	// A WebRange config on its own: open it as it is.
 	if (paths.length === 1 && /\.ya?ml$/i.test(paths[0])) {
@@ -146,6 +151,8 @@ export async function importFiles(files) {
 		delete b.vagrant;
 	}
 	const spec = B.spec();
+	const readme = readmeOf(files, link);
+	if (readme) spec.readme = readme;
 	const head = [
 		` Imported from ${[...formats].join(", ")} by WebRange.`,
 		...(B.notes.length ? [" Notes on the import (what couldn't carry over):", ...B.notes.map((n) => `  - ${n}`)] : []),
@@ -153,6 +160,43 @@ export async function importFiles(files) {
 	let yaml = configFromSpec(spec);
 	yaml = head.map((l) => `#${l}`).join("\n") + "\n" + yaml.replace(/^# WebRange range config.*\n/, "");
 	return { yaml, spec, notes: B.notes, formats: [...formats] };
+}
+
+/** Biggest README kept: it travels in the link. */
+const README_MAX = 64 * 1024;
+
+/**
+ * The README of what was imported: the shallowest README.md (or README,
+ * README.txt) in it, or, for a folder of challenges, each of theirs under a
+ * heading. Relative targets go through `link`; without it they stay
+ * relative (the README window shows those as plain text).
+ */
+function readmeOf(files, link) {
+	const all = [...files.keys()].filter((p) => /^readme(\.(md|markdown|txt))?$/i.test(base(p)));
+	if (!all.length) return null;
+	const depth = (p) => p.split("/").length;
+	const top = Math.min(...all.map(depth));
+	const picked = all.filter((p) => depth(p) === top).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+	// One README per folder: README.md over README.
+	const byDir = new Map();
+	for (const p of picked) if (!byDir.has(dirOf(p)) || /\.md$/i.test(p)) byDir.set(dirOf(p), p);
+	const parts = [...byDir.values()].map((p) => {
+		const dir = dirOf(p);
+		let t = asText(files.get(p));
+		if (t == null) return null;
+		t = t.replace(/\r\n?/g, "\n").trim();
+		if (link) t = absoluteLinks(t, (u, image) => {
+			const [path, hash = ""] = u.split("#");
+			let target;
+			try { target = norm(join(dir, decodeURIComponent(path))); } catch { return u; }
+			return `${link(target, image)}${hash ? `#${hash}` : ""}`;
+		});
+		return byDir.size > 1 ? `# ${dir.split("/").pop() || "README"}\n\n${t}` : t;
+	}).filter(Boolean);
+	let text = parts.join("\n\n---\n\n");
+	if (!text) return null;
+	if (text.length > README_MAX) text = `${text.slice(0, README_MAX).replace(/\n[^\n]*$/, "")}\n\n*(The README is cut here: the rest was too long to carry in the range link.)*`;
+	return `${text}\n`;
 }
 
 // --- Services --------------------------------------------------------------
