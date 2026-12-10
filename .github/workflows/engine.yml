@@ -1,0 +1,179 @@
+# The helper's own VM (engine/, helper/vm.mjs): builds its images and the
+# QEMU bundles, boots them on Linux and Windows, and on main publishes them as
+# the GitHub release the helper downloads from (ENGINE_RELEASE in helper/vm.mjs).
+name: helper VM
+
+on:
+  push:
+    branches: [main]
+    paths: [engine/**, helper/**, scripts/vm.mjs, scripts/helper-bin.mjs, .github/workflows/engine.yml]
+  pull_request:
+    paths: [engine/**, helper/**, scripts/vm.mjs, scripts/helper-bin.mjs, .github/workflows/engine.yml]
+  workflow_dispatch:
+
+env:
+  RELEASE: engine-v1
+
+jobs:
+  guest:
+    name: VM image (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - run: engine/build-guest.sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-${{ matrix.arch }}
+          path: out/*
+          compression-level: 0
+
+  qemu-linux:
+    name: QEMU for Linux (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: engine/build-qemu-linux.sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-linux-${{ matrix.arch }}
+          path: out/*
+          compression-level: 0
+
+  qemu-windows:
+    name: QEMU for Windows
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with: { msystem: UCRT64, update: true }
+      - run: engine/build-qemu-windows.sh out
+      - uses: actions/upload-artifact@v4
+        with: { name: qemu-windows-x86_64, path: out/*, compression-level: 0 }
+
+  # The helper as one file per OS (Bun), so nobody needs Node. macOS binaries are
+  # built and ad-hoc signed on a Mac (Apple silicon runs nothing unsigned).
+  helper-bin:
+    name: One-file helper (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          - { os: linux-windows, runner: ubuntu-24.04, targets: linux-x64 linux-arm64 windows-x64 }
+          - { os: macos, runner: macos-15, targets: darwin-arm64 darwin-x64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun scripts/helper-bin.mjs out ${{ matrix.targets }}
+      - name: Sign (macOS)
+        if: matrix.os == 'macos'
+        run: for f in out/*; do codesign --force --sign - "$f"; done
+      - run: |
+          f=out/webrange-helper-$([ "$RUNNER_OS" = macOS ] && echo darwin-arm64 || echo linux-x64)
+          "$f" --help | head -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helper-${{ matrix.os }}
+          path: out/*
+
+  # Boot the VM the way the helper does, with the bundled QEMU (no system QEMU on the runners).
+  test-linux:
+    name: Boot test (Linux ${{ matrix.arch }}, ${{ matrix.kvm && 'KVM' || 'software CPU' }})
+    needs: [guest, qemu-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04, kvm: true }
+          - { arch: x86_64, runner: ubuntu-24.04, kvm: false }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, kvm: false }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ matrix.arch }}"
+          path: dist
+          merge-multiple: true
+      - name: KVM for the runner's user
+        if: matrix.kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: No KVM
+        if: ${{ !matrix.kvm }}
+        run: sudo chmod 0600 /dev/kvm || true
+      - run: node scripts/vm.mjs
+        env:
+          WEBRANGE_ENGINE_URL: "${{ github.workspace }}/dist"
+          AMD64: "${{ matrix.arch == 'aarch64' && '1' || '' }}"
+        timeout-minutes: 30
+
+  test-windows:
+    name: Boot test (Windows, bundled QEMU)
+    needs: [guest, qemu-windows]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "*-x86_64", path: dist, merge-multiple: true }
+      - run: node scripts/vm.mjs
+        env:
+          WEBRANGE_ENGINE_URL: "${{ github.workspace }}\\dist"
+          VM_BACKEND: qemu
+        timeout-minutes: 40
+
+  release:
+    name: Publish (${{ github.ref_name }})
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [test-linux, test-windows, helper-bin]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: manifest.json
+        working-directory: dist
+        run: |
+          python3 - > manifest.json <<'PY'
+          import hashlib, json, os, time
+          files = {}
+          for f in sorted(os.listdir(".")):
+              if f == "manifest.json": continue
+              h = hashlib.sha256()
+              with open(f, "rb") as fh:
+                  for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
+              files[f] = {"sha256": h.hexdigest(), "size": os.path.getsize(f)}
+          print(json.dumps({"release": os.environ["RELEASE"], "commit": os.environ["GITHUB_SHA"], "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "files": files}, indent=1))
+          PY
+          cat manifest.json
+      - name: Upload to the release
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+        run: |
+          gh release view "$RELEASE" >/dev/null 2>&1 || gh release create "$RELEASE" --title "Helper VM ($RELEASE)" --latest=false \
+            --notes "The helper's own VM (engine/ in the repository) and QEMU bundles, rebuilt from main by .github/workflows/engine.yml. The helper (helper/vm.mjs) downloads these itself."
+          # Files first, manifest last: a helper that reads the new manifest finds the new files.
+          gh release upload "$RELEASE" dist/*.tar.gz dist/webrange-helper-* --clobber
+          gh release upload "$RELEASE" dist/manifest.json --clobber

@@ -1,0 +1,30 @@
+#!/bin/busybox sh
+# The VM's first program (in its initramfs): load the kernel modules the VM
+# needs, find its disks by what is on them, mount the read-only root
+# (squashfs) under a tmpfs overlay, and hand over to /etc/webrange/start.sh.
+/bin/busybox mkdir -p /proc /sys /dev /bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo "webrange: loading modules"
+while read -r m; do insmod "/lib/modules/$m" 2>/dev/null; done < /modules.order
+root=
+for i in $(seq 1 100); do
+	for d in /dev/vd? ; do
+		[ -b "$d" ] || continue
+		[ "$(head -c 4 "$d" 2>/dev/null)" = hsqs ] && root=$d
+	done
+	[ -n "$root" ] && break
+	sleep 0.1
+done
+if [ -z "$root" ]; then echo "webrange: no root disk"; ls /dev; sleep 5; poweroff -f; fi
+mkdir -p /lower /rw /newroot
+mount -t squashfs -o ro "$root" /lower
+mount -t tmpfs -o mode=755 rw /rw
+mkdir -p /rw/upper /rw/work
+mount -t overlay overlay -o lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work /newroot
+mkdir -p /newroot/run/webrange
+echo "$root" > /newroot/run/webrange/root-disk
+for f in proc sys dev; do mount --move /$f /newroot/$f; done
+exec switch_root /newroot /etc/webrange/start.sh vm

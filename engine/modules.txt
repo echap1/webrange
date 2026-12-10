@@ -1,0 +1,65 @@
+# Kernel modules the VM loads at boot (with what they depend on); the rest
+# of the kernel's modules are left out of the image.
+# Disks, console, entropy, vsock, the Rosetta share (virtiofs)
+virtio_pci
+virtio_mmio
+virtio_blk
+virtio_net
+virtio_console
+virtio_rng
+virtio_balloon
+vmw_vsock_virtio_transport
+virtiofs
+squashfs
+ext4
+overlay
+qemu_fw_cfg
+# Docker: networks, NAT (nftables: this kernel has no legacy xtables), the
+# pump's raw sockets
+af_packet
+bridge
+br_netfilter
+veth
+macvlan
+ipvlan
+vxlan
+dummy
+tun
+nf_tables
+nft_chain_nat
+nft_compat
+nft_ct
+nft_masq
+nft_nat
+nft_reject_inet
+nft_fib_inet
+nf_nat
+nf_conntrack
+nf_conntrack_netlink
+nf_reject_ipv4
+nf_reject_ipv6
+xt_addrtype
+xt_conntrack
+xt_MASQUERADE
+xt_nat
+xt_mark
+xt_comment
+xt_multiport
+xt_tcpudp
+xt_set
+xt_physdev
+xt_u32
+xt_bpf
+xt_REDIRECT
+xt_LOG
+ip_set
+ip_set_hash_net
+ipt_REJECT
+ip6t_REJECT
+nf_log_syslog
+sch_netem
+sch_htb
+cls_u32
+act_mirred
+nfnetlink_queue
+tcp_bbr

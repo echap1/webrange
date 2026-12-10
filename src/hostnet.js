@@ -142,6 +142,11 @@ export class HelperLink {
 		}
 		if (m.t === "accept") return void this.onAccept?.(m.port, m.id >>> 0);
 		if (m.t === "d.exit") return void this.onBoxExit?.(m);
+		if (m.t === "d.vm") {
+			// The helper's VM (helper/vm.mjs) started, failed or stopped.
+			if (this.hello) this.hello.vm = m.vm;
+			return void this.onChange?.();
+		}
 		if (m.t === "listening" || m.t === "listen-err") return void this.onListen?.(m);
 		const h = this.conns.get(m.id >>> 0);
 		if (!h) return;

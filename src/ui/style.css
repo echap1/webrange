@@ -395,6 +395,8 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .backends label.radio { display: block; font-weight: normal; }
 .backends label.radio input { margin: 0 6px 0 0; vertical-align: -2px; }
 .backends label.radio small { color: var(--muted, #868e96); }
+.backends.engines { margin: 2px 0 6px 22px; padding-left: 8px; border-left: 2px solid var(--line, #dee2e6); }
+.backends.engines > span { color: var(--muted, #868e96); font-size: 0.9em; }
 .hoststatus p { margin: 8px 0; }
 table.fwds input[type=number] { width: 90px; }
 .hostline .led { flex: none; }

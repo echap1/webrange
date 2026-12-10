@@ -29,8 +29,41 @@ const BACKEND_KEY = "webrange.backend";
 /** The backends a user can pick for container image boxes. */
 export const BACKENDS = {
 	browser: { label: "In this browser", doc: "Emulated in the page: nothing to install, but amd64 images and heavy services (JVM, Python web servers) are slow." },
-	local: { label: "On your computer (Docker)", doc: "Real Docker containers through the local helper: native speed, any image. Needs Docker and the helper running." },
+	local: { label: "On your computer", doc: "Real containers through the local helper: native speed, any image. In your Docker, or in the helper's own VM when you have none." },
 };
+
+/** Which Docker the helper uses for them (a choice of this browser too). */
+const ENGINE_KEY = "webrange.engine";
+
+/** The Dockers a user can pick: the helper's own VM (helper/vm.mjs) or the one on their computer. */
+export const ENGINES = {
+	auto: { label: "Automatic", doc: "Your Docker when it is running, else the helper's VM." },
+	vm: { label: "The helper's VM", doc: "A small Linux VM the helper runs, with Docker inside: nothing to install, no admin rights. It downloads about 100 MB the first time." },
+	docker: { label: "Your Docker", doc: "The Docker already on this computer: Docker Desktop, OrbStack, Colima, Rancher Desktop, Podman's Docker API or Docker Engine." },
+};
+
+export function getEngine() {
+	try {
+		const v = localStorage.getItem(ENGINE_KEY);
+		return v in ENGINES ? v : "auto";
+	} catch {
+		return "auto";
+	}
+}
+
+export function setEngine(v) {
+	try {
+		if (v === "auto" || !(v in ENGINES)) localStorage.removeItem(ENGINE_KEY);
+		else localStorage.setItem(ENGINE_KEY, v);
+	} catch {}
+}
+
+/** The engine a choice comes to with this helper: "auto" is your Docker when it answers, else the VM (a helper without one: your Docker). */
+export function engineFor(hello, pref = getEngine()) {
+	if (pref === "vm" || pref === "docker") return pref;
+	if (!hello?.vm || (hello.vm.error && hello.vm.state !== "failed")) return "docker";
+	return hello.docker && !hello.docker.error ? "docker" : "vm";
+}
 
 export function getBackend() {
 	try {
@@ -77,6 +110,10 @@ export class LocalDocker {
 		this.macs = new Set();
 		this.boxes = new Map();
 		this.upPromise = null;
+		/** The choice when the range started (Settings changes apply on restart), and what it came to once the helper answered. */
+		this.pref = getEngine();
+		this.engine = null;
+		this.vmStarting = null;
 		this.link.onBoxExit = (m) => {
 			if (m.range !== this.key) return;
 			this.boxes.get(m.box)?.vm?.exitedWith({ kind: "exited", reason: `its command exited${m.code != null ? ` (code ${m.code})` : ""}` });
@@ -84,25 +121,62 @@ export class LocalDocker {
 		this.link.onDown = () => {
 			for (const b of this.boxes.values()) b.vm?.exitedWith({ kind: "helper", reason: "the helper stopped" });
 			this.upPromise = null;
+			this.vmStarting = null;
 		};
 	}
 
-	/** Docker on the user's computer as the helper reports it ({ version, os, arch } or { error }), or null before it answers. */
+	/**
+	 * The Docker the range's boxes run in, as the helper reports it, or null
+	 * before it answers: { engine: "docker", version, os, arch } (this
+	 * computer's) or { engine: "vm", state, backend, detail, version, os, arch }
+	 * (the helper's VM), with error when it can't be used.
+	 */
 	get docker() {
-		return this.link.hello?.docker ?? (this.link.hello ? { error: "the helper is too old for boxes on your computer: update it" } : null);
+		const h = this.link.hello;
+		if (!h) return null;
+		const engine = this.engine ?? engineFor(h, this.pref);
+		if (engine === "vm") {
+			if (!h.vm) return { engine, error: "the helper is too old for its own VM: update it" };
+			return { ...h.vm, engine, error: h.vm.state === "failed" || h.vm.state === "off" ? h.vm.error : undefined };
+		}
+		return { ...(h.docker ?? { error: "the helper is too old for boxes on your computer: update it" }), engine };
 	}
 
-	/** Wait for the helper and its Docker; throws a message for the box when either isn't there. */
-	async ready() {
+	/** Wait for the helper and its Docker (booting the helper's VM if that's the one); throws a message for the box when either isn't there. */
+	async ready(onStatus) {
 		if (!this.link.up) await this.link.whenUp(HELPER_WAIT_MS).catch(() => {
 			throw new Error(`boxes on your computer need the local helper, which isn't running at ${this.link.url} (start it with: nix run github:echap1/webrange#helper, or node helper/webrange-helper.mjs), or set Settings > Networks > Your computer > Container boxes run: In this browser`);
 		});
+		this.engine ??= engineFor(this.link.hello, this.pref);
 		const d = this.docker;
-		if (d?.error) throw new Error(`boxes on your computer need Docker: ${d.error}`);
-		return d;
+		if (this.engine === "docker") {
+			if (d?.error) throw new Error(`boxes on your computer need Docker: ${d.error}${this.pref === "docker" ? " (or pick the helper's VM: Settings > Networks > Your computer)" : ""}`);
+			return d;
+		}
+		if (d?.error && d.state !== "failed") throw new Error(`boxes on your computer: ${d.error}`);
+		if (d?.state !== "ready") {
+			const waiters = (this.vmWaiters ??= new Set());
+			if (onStatus) waiters.add(onStatus);
+			try {
+				await (this.vmStarting ??= this.call({ t: "d.vm-start" }, (m) => {
+					if (m.status) for (const f of waiters) f(m.status);
+				}).catch((e) => {
+					this.vmStarting = null;
+					throw e;
+				}));
+			} finally {
+				waiters.delete(onStatus);
+			}
+		}
+		return this.docker;
 	}
 
-	/** A request to the helper's Docker side: resolves its answer, progress to onProgress. */
+	/** A message to the helper's Docker side, for the range's engine. */
+	send(msg) {
+		this.link.json({ ...msg, engine: this.engine ?? "docker" });
+	}
+
+	/** A request to the helper's Docker side (the range's engine): resolves its answer, progress to onProgress. */
 	call(msg, onProgress) {
 		return new Promise((resolve, reject) => {
 			const id = this.link.nextId++ & 0x7fffffff;
@@ -111,7 +185,7 @@ export class LocalDocker {
 				progress: onProgress,
 				close: (why) => reject(new Error(why ?? "the helper went away")),
 			});
-			this.link.json({ ...msg, id });
+			this.send({ ...msg, id });
 		});
 	}
 
@@ -184,7 +258,7 @@ export class LocalDocker {
 		this.link.onBoxExit = null;
 		this.link.onDown = null;
 		for (const n of this.nets.values()) this.link.conns.delete(n.fid);
-		if (this.upPromise) this.link.json({ t: "d.down", range: this.key, id: this.link.nextId++ & 0x7fffffff });
+		if (this.upPromise) this.send({ t: "d.down", range: this.key, id: this.link.nextId++ & 0x7fffffff });
 	}
 }
 
@@ -254,7 +328,13 @@ export class LocalVm {
 	/** Pull or build the box's image (progress on the box), run it, and wait until it's up. */
 	async boot() {
 		const box = this.box, spec = box.spec, local = this.local;
-		await local.ready();
+		await local.ready((status) => {
+			// The helper's VM is downloading or booting.
+			box.vmStatus = status;
+			if (box.state !== "starting") box.setState("starting");
+			else box.changed();
+		});
+		box.vmStatus = null;
 		let image;
 		if (spec.build) {
 			box.setState("building");
@@ -370,7 +450,7 @@ export class LocalVm {
 				exited: (m) => pty.end({ type: "exited", code: m.code }),
 				close: () => pty.end({ type: "terminated" }),
 			});
-			link.json({
+			this.local.send({
 				t: "d.exec", id, range: this.local.key, box: this.name, argv, tty: true, cols: options.cols ?? 80, rows: options.rows ?? 24,
 				env: ["TERM=xterm-256color", ...Object.entries(options.env ?? {}).map(([k, v]) => `${k}=${v}`)],
 				...(options.user ? { user: options.user === "root" ? "0" : options.user } : {}),
@@ -412,7 +492,7 @@ export class LocalVm {
 				end: () => { try { ctl.close(); } catch {} },
 				close: () => { try { ctl.close(); } catch {} },
 			});
-			link.json({ t: "d.tcp", id, range: this.local.key, box: this.name, host, port, tls, servername });
+			this.local.send({ t: "d.tcp", id, range: this.local.key, box: this.name, host, port, tls, servername });
 		});
 	}
 
@@ -430,7 +510,7 @@ export class LocalVm {
 
 	terminate() {
 		this.local.boxes.delete(this.name);
-		this.local.link.json({ t: "d.rm", id: this.local.link.nextId++ & 0x7fffffff, range: this.local.key, box: this.name });
+		this.local.send({ t: "d.rm", id: this.local.link.nextId++ & 0x7fffffff, range: this.local.key, box: this.name });
 		this.exitedWith({ kind: "terminated" });
 	}
 }
@@ -466,7 +546,7 @@ class LocalPty {
 	resize(cols, rows) {
 		this.cols = cols;
 		this.rows = rows;
-		this.vm.local.link.json({ t: "d.resize", id: this.id, cols, rows });
+		this.vm.local.send({ t: "d.resize", id: this.id, cols, rows });
 	}
 	async close() {
 		this.vm.local.link.close(this.id);

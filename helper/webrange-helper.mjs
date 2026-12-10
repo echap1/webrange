@@ -11,9 +11,11 @@
 //
 // No dependencies beyond Node 18+.
 //
-// Boxes on your computer: when Docker runs here, the helper can also run a
-// range's container image boxes as real Docker containers, for pages that
-// choose "Your computer" in Settings (docker.mjs; --no-docker turns it off).
+// Boxes on your computer: the helper can also run a range's container image
+// boxes as real Docker containers, for pages that choose "Your computer" in
+// Settings (docker.mjs). In the Docker already on this computer, if there is
+// one (--no-docker turns that off), or in the helper's own VM, which needs
+// nothing installed (vm.mjs; --no-vm turns it off). The page picks which.
 //
 // Who may use it: only pages whose Origin is local (http://localhost:*,
 // http://127.0.0.1:*, http://[::1]:*) or one given with --origin. Browsers
@@ -40,7 +42,11 @@
 //   Docker (docker.mjs), page -> helper: {t:"d.pull"|"d.build"|"d.up"|"d.run"|"d.exec"|"d.tcp"|"d.logs"|"d.rm"|"d.down", id, ...}
 //                          {t:"d.resize", id, cols, rows}; helper -> page: {t:"d.res", id, ok|error, ...}  {t:"d.progress", id, ...}
 //                          {t:"d.exited", id, code} (a terminal's command ended)  {t:"d.exit", range, box, code} (a box's container stopped)
-//                          hello carries docker: {version, os, arch} or {error}
+//                          hello carries docker: {version, os, arch} or {error} (this computer's Docker)
+//                          and vm: {state, backend, arch, ...} (the helper's VM, vm.mjs). A d.* message's
+//                          engine ("docker" or "vm") says which runs it (default docker).
+//                          {t:"d.vm-start", id} boots the VM (d.progress {status} while it does);
+//                          helper -> page {t:"d.vm", vm} when the VM's state changes.
 
 import { createServer, STATUS_CODES } from "node:http";
 import { createHash } from "node:crypto";
@@ -49,6 +55,7 @@ import { createSocket } from "node:dgram";
 import { networkInterfaces, platform } from "node:os";
 import { execFile } from "node:child_process";
 import { Docker, DockerSession, AGENT_IMAGE } from "./docker.mjs";
+import { HelperVm } from "./vm.mjs";
 
 const VERSION = "2";
 const MAX_BUFFERED = 1 << 20; // pause sockets while this much waits for the page
@@ -64,15 +71,26 @@ function usage(code = 0) {
   --only           allow only the --allow ranges, not this computer's subnets
   --origin URL     also accept pages from URL's origin, e.g. https://range.example.org
                    (repeatable). Local pages (http://localhost:*) are always accepted.
-  --no-docker      don't run boxes in Docker for pages that ask (the "Your computer" backend)
+  --no-docker      don't use this computer's Docker for pages that ask (the "Your computer" backend)
+  --no-vm          don't offer the helper's own VM to pages either
+  --vm-start       boot the helper's VM now, not when a page first needs it
+  --vm-cpus N      the VM's CPUs (default: half of this computer's, at most 4)
+  --vm-memory MiB  the VM's memory (default: a quarter of this computer's, 1-4 GiB)
+  --vm-disk GiB    the most the VM's disk grows to (default 64)
+  --vm-backend B   vfkit (macOS), qemu (Linux, Windows) or wsl (Windows); default: the OS's
   --quiet          don't log connections
 
 Docker: found through $DOCKER_HOST or the usual sockets. Agent containers use
-$WEBRANGE_AGENT_IMAGE (default python:3.12-alpine).`);
+$WEBRANGE_AGENT_IMAGE (default python:3.12-alpine).
+
+The helper's VM: a small Linux VM with Docker in it, for computers without
+Docker (macOS: Virtualization framework; Linux: QEMU, KVM when /dev/kvm is
+usable; Windows: WSL2, else QEMU). Downloaded once (about 100 MB) from
+$WEBRANGE_ENGINE_URL (default: this project's GitHub release); no admin rights.`);
 	process.exit(code);
 }
 
-const opts = { port: Number(process.env.WEBRANGE_HELPER_PORT ?? 7655), allow: [], origins: [], only: false, quiet: false, docker: true };
+const opts = { port: Number(process.env.WEBRANGE_HELPER_PORT ?? 7655), allow: [], origins: [], only: false, quiet: false, docker: true, vm: true, vmStart: false, vmCpus: 0, vmMemory: 0, vmDisk: 0, vmBackend: null };
 for (let i = 2; i < process.argv.length; i++) {
 	const a = process.argv[i], next = () => process.argv[++i] ?? usage(2);
 	if (a === "--port") opts.port = Number(next());
@@ -81,6 +99,12 @@ for (let i = 2; i < process.argv.length; i++) {
 	else if (a === "--only") opts.only = true;
 	else if (a === "--quiet") opts.quiet = true;
 	else if (a === "--no-docker") opts.docker = false;
+	else if (a === "--no-vm") opts.vm = false;
+	else if (a === "--vm-start") opts.vmStart = true;
+	else if (a === "--vm-cpus") opts.vmCpus = Number(next());
+	else if (a === "--vm-memory") opts.vmMemory = Number(next());
+	else if (a === "--vm-disk") opts.vmDisk = Number(next());
+	else if (a === "--vm-backend") opts.vmBackend = next();
 	else if (a === "-h" || a === "--help") usage();
 	else { console.error(`unknown option ${a}`); usage(2); }
 }
@@ -157,15 +181,47 @@ server.listen(opts.port, "127.0.0.1", () => {
 	console.log(`webrange-helper listening on ws://127.0.0.1:${opts.port}/`);
 	console.log(`  boxes may reach: ${allow.map((c) => c.text).join(", ") || "nothing (add --allow CIDR)"}`);
 	console.log(`  pages accepted from: local origins${opts.origins.length ? `, ${opts.origins.join(", ")}` : ""}`);
-	if (!docker) return console.log("  boxes on this computer: off (--no-docker)");
+	if (vm) {
+		const st = vm.status();
+		console.log(`  boxes on this computer, helper's VM: ${st.backend}, ${st.arch}, ${st.cpus} CPUs, ${st.memoryMiB} MiB; starts when a page needs it${opts.vmStart ? " (starting now)" : ""}`);
+		if (opts.vmStart) vm.start().catch(() => {});
+	} else console.log("  boxes on this computer, helper's VM: off (--no-vm)");
+	if (!docker) return console.log("  boxes on this computer, your Docker: off (--no-docker)");
 	docker.check().then(async (st) => {
-		if (st.error) return console.log(`  boxes on this computer: ${st.error}; pages will be told when they ask`);
+		if (st.error) return console.log(`  boxes on this computer, your Docker: ${st.error}`);
 		const n = await docker.cleanup();
-		console.log(`  boxes on this computer: Docker ${st.version} (${st.os}/${st.arch}) at ${st.endpoint}${n ? `; removed ${n} leftover container(s)/network(s)` : ""}`);
+		console.log(`  boxes on this computer, your Docker: Docker ${st.version} (${st.os}/${st.arch}) at ${st.endpoint}${n ? `; removed ${n} leftover container(s)/network(s)` : ""}`);
 	});
 });
 
 const docker = opts.docker ? new Docker() : null;
+/** Every page's session, to tell them when the VM's state changes. */
+const sessions = new Set();
+const vm = opts.vm ? new HelperVm({
+	cpus: opts.vmCpus, memoryMiB: opts.vmMemory, diskGiB: opts.vmDisk, backend: opts.vmBackend,
+	log: (m) => console.log(m),
+	onStatus: () => {
+		const st = vm.status();
+		if (st.state !== "ready") vmCleaned = false;
+		for (const s of sessions) s.sendJson({ t: "d.vm", vm: st });
+	},
+}) : null;
+let vmCleaned = false;
+
+// Stop the VM with the helper (Docker in it shuts down cleanly first).
+let exiting = false;
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+	process.on(sig, async () => {
+		if (exiting) process.exit(1);
+		exiting = true;
+		if (vm?.proc) {
+			console.log("stopping the helper's VM...");
+			await vm.stop();
+		}
+		process.exit(0);
+	});
+}
+process.on("exit", () => vm?.kill());
 
 function log(msg) {
 	if (!opts.quiet) console.log(`${new Date().toISOString().slice(11, 19)} ${msg}`);
@@ -189,10 +245,16 @@ class Session {
 		sock.on("close", () => this.teardown());
 		sock.on("error", () => this.teardown());
 		log(`page connected from ${origin}`);
-		this.docker = docker ? new DockerSession(docker, this) : null;
+		/** engine ("docker" | "vm") -> DockerSession */
+		this.dockers = new Map();
+		if (docker) this.dockers.set("docker", new DockerSession(docker, this));
+		sessions.add(this);
 		// Docker may have started (or stopped) since the helper did: ask for each page.
 		(docker ? docker.check() : Promise.resolve({ error: "off (the helper runs with --no-docker)" })).then((st) => {
-			this.sendJson({ t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st, agentImage: AGENT_IMAGE });
+			this.sendJson({
+				t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st,
+				vm: vm ? vm.status() : { state: "off", error: "off (the helper runs with --no-vm)" }, agentImage: AGENT_IMAGE,
+			});
 		});
 	}
 
@@ -266,7 +328,8 @@ class Session {
 		this.torn = this.closed = true;
 		for (const c of this.conns.values()) c.kind === "tcp" ? c.s.destroy() : c.kind === "udp" ? c.s.close() : c.close?.();
 		for (const l of this.listeners.values()) l.close();
-		this.docker?.teardown();
+		for (const d of this.dockers.values()) d.teardown();
+		sessions.delete(this);
 		this.listeners.clear();
 		if (this.conns.size || !opts.quiet) log(`page from ${this.origin} went away (${this.conns.size} connection(s) closed)`);
 		this.conns.clear();
@@ -294,10 +357,7 @@ class Session {
 		let m;
 		try { m = JSON.parse(payload.toString()); } catch { return; }
 		const id = m.id >>> 0;
-		if (typeof m.t === "string" && m.t.startsWith("d.")) {
-			if (!this.docker) return this.sendJson({ t: "d.res", id, error: "the helper runs with --no-docker" });
-			return void this.docker.message(m);
-		}
+		if (typeof m.t === "string" && m.t.startsWith("d.")) return void this.dockerMessage(id, m);
 		switch (m.t) {
 			case "tcp": return this.openTcp(id, String(m.host), Number(m.port));
 			case "udp": return this.openUdp(id, String(m.host), Number(m.port));
@@ -388,6 +448,39 @@ class Session {
 			log(`udp ${host}:${port}`);
 			this.sendJson({ t: "ok", id });
 		});
+	}
+
+	/** A d.* message: to this computer's Docker or the helper's VM (booted first if it has to be). */
+	async dockerMessage(id, m) {
+		const fail = (error) => this.sendJson({ t: "d.res", id, error });
+		if (m.engine !== "vm") {
+			const d = this.dockers.get("docker");
+			if (!d) return fail("the helper runs with --no-docker");
+			if (m.t === "d.vm-start") return fail("not the VM");
+			return void d.message(m);
+		}
+		if (!vm) return fail("the helper runs with --no-vm");
+		// The VM is up: hand the message on now, as for your Docker (stream data may follow it at once).
+		const up = this.dockers.get("vm");
+		if (m.t !== "d.vm-start" && vm.state === "ready" && up && up.docker === vm.docker) return void up.message(m);
+		let api;
+		try {
+			api = await vm.start((status) => this.sendJson({ t: "d.progress", id, status }));
+		} catch (e) {
+			return fail(`the helper's VM didn't start: ${e.message}`);
+		}
+		if (!vmCleaned) {
+			vmCleaned = true;
+			const n = await api.cleanup().catch(() => 0);
+			if (n) log(`removed ${n} leftover container(s)/network(s) in the helper's VM`);
+		}
+		let d = this.dockers.get("vm");
+		if (d?.docker !== api) {
+			d?.teardown();
+			this.dockers.set("vm", (d = new DockerSession(api, this)));
+		}
+		if (m.t === "d.vm-start") return this.sendJson({ t: "d.res", id, ok: true, vm: vm.status() });
+		d.message(m);
 	}
 
 	/** ICMP echo needs privileges a helper shouldn't have: ask the system's ping (one probe). */

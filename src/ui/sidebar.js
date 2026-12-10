@@ -5,11 +5,12 @@
 
 import { fill, h, mb } from "./dom.js";
 import { isRouter } from "../range.js";
-import { hostWarnings } from "./settings.js";
+import { dockerText, hostWarnings } from "./settings.js";
 
 const BOX_STATE = {
 	booting: "booting",
 	pulling: "pulling",
+	starting: "starting VM",
 	building: "building",
 	installing: "installing",
 	provisioning: "provisioning",
@@ -121,6 +122,7 @@ export class Sidebar {
 				h("span", { className: "pill", dataset: { state: box.state } }, BOX_STATE[box.state] ?? box.state),
 			),
 			box.error && h("p", { className: "err" }, box.error),
+			box.state === "starting" && h("p", { className: "muted" }, `The helper's VM: ${box.vmStatus ?? "starting"}. Once, while the helper runs.`),
 			box.state === "booting" && box.arch === "amd64" && !box.local && h("p", { className: "muted" }, "x86-64 boxes boot an emulated PC: this takes about a minute. ",
 				box.isImage && "With Docker on your computer, image boxes can run there instead, at full speed (Settings > Networks > Your computer)."),
 			h("dl", {},
@@ -190,11 +192,12 @@ export class Sidebar {
 		const fw = hn ? [...hn.forwards].filter(([, f]) => f.state === "listening").map(([p]) => p) : [];
 		const d = local?.docker;
 		const warn = up && (hostWarnings(hn).length || d?.error);
+		const dname = d?.engine === "vm" ? "VM" : "Docker";
 		const waits = [hn && "host LAN and forwards", local && "boxes on your computer"].filter(Boolean).join(" and ");
 		fill(this.hostEl,
 			h("span", { className: `led ${up ? (warn ? "meh" : "ok") : "warn"}` }),
-			h("span", { title: up ? [hn && `Host LAN: ${hn.lan.map((c) => c.text).join(", ")}`, d && (d.error ? `Docker: ${d.error}` : `Docker ${d.version} (${d.os}/${d.arch})`), ...hostWarnings(hn)].filter(Boolean).join("\n") : link.error ?? "" },
-				up ? `Helper: connected${local ? (d?.error ? " · no Docker" : " · Docker") : ""}${fw.length ? ` · forwarding ${fw.map((p) => `:${p}`).join(" ")}` : ""}${warn ? " · see Details" : ""}`
+			h("span", { title: up ? [hn && `Host LAN: ${hn.lan.map((c) => c.text).join(", ")}`, d && (d.error ? `${dname}: ${d.error}` : dockerText(d)), ...hostWarnings(hn)].filter(Boolean).join("\n") : link.error ?? "" },
+				up ? `Helper: connected${local ? (d?.error ? ` · no ${dname}` : d?.engine === "vm" && d.state !== "ready" ? ` · VM ${d.state === "starting" ? "starting" : "off"}` : ` · ${dname}`) : ""}${fw.length ? ` · forwarding ${fw.map((p) => `:${p}`).join(" ")}` : ""}${warn ? " · see Details" : ""}`
 					: `Helper: not running (${waits} wait for it)`),
 			h("button", { className: "link", onclick: () => this.app.openSettings(null, "networks") }, "Details"),
 		);
