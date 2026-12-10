@@ -19,7 +19,7 @@
 //                         context?: [{ path: "rel/path", content? | base64?, mode? }],  // its build context
 //                         args?: { NAME: "value" }, target?: "stage" },
 //               files?: [{ path: "/abs/path",  // written at boot, before init (box.js writeFiles)
-//                          content?: "text" | base64?: "bytes as base64",
+//                          content?: "text" | base64?: "bytes as base64" | url?: "https://...",  // url: fetched at boot (web-file.js)
 //                          mode?: "644", owner?: "user[:group]" }],
 //               hostLan?: true | false | ["192.168.1.0/24"] }],   // reach the host's LAN (hostnet.js); overrides the network's
 //     networks[].hostLan?: true | ["cidr", ...],  // every box on it reaches the host's LAN through the helper
@@ -218,8 +218,9 @@ export function rangeProblems(spec) {
 			if (!FILE_PATH_RE.test(f.path ?? "")) out.push(`${where}: path must be absolute, like /etc/motd (no trailing /)`);
 			else if (paths.has(f.path)) out.push(`${where}: files lists it twice`);
 			paths.add(f.path);
-			if (f.content != null && f.base64 != null) out.push(`${where}: give content or base64, not both`);
+			if ([f.content, f.base64, f.url].filter((x) => x != null).length > 1) out.push(`${where}: give one of content, base64 or url`);
 			if (f.base64 != null && !isBase64(f.base64)) out.push(`${where}: base64 is not valid base64`);
+			if (f.url != null && !/^https?:\/\/[^\s/]+\/?\S*$/.test(String(f.url))) out.push(`${where}: url ${JSON.stringify(f.url)} is not an http(s) address`);
 			if (f.mode != null && !/^[0-7]{3,4}$/.test(String(f.mode))) out.push(`${where}: mode ${JSON.stringify(f.mode)} is not an octal mode like 644 or 0755`);
 			if (f.owner != null && !/^[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/.test(f.owner)) out.push(`${where}: owner ${JSON.stringify(f.owner)} is not user or user:group`);
 		}
@@ -255,9 +256,15 @@ const isBase64 = (s) => {
 	return t.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(t);
 };
 
-/** A `files:` entry's bytes: its base64 decoded, or its content as UTF-8. */
+/** A `files:` entry's bytes: its base64 decoded, or its content as UTF-8 (or, for a url: entry, `bytes` once fetched: web-file.js). */
 export function fileBytes(f) {
-	if (f.base64 != null) return Uint8Array.from(atob(String(f.base64).replace(/\s+/g, "")), (c) => c.charCodeAt(0));
+	if (f.bytes instanceof Uint8Array) return f.bytes;
+	if (f.base64 != null) {
+		const bin = atob(String(f.base64).replace(/\s+/g, ""));
+		const out = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+		return out;
+	}
 	return new TextEncoder().encode(f.content ?? "");
 }
 

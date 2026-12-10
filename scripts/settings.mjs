@@ -184,11 +184,35 @@ await fileRow(2).locator("input.path").fill("/usr/local/bin/tool");
 await fileRow(2).locator("input.path").blur();
 const bin = Buffer.alloc(300, 0); bin.write("\x7fELF", 0, "latin1"); bin[299] = 0xff;
 await fileRow(2).locator("input[type=file]").setInputFiles({ name: "tool", mimeType: "application/octet-stream", buffer: bin });
-await page.waitForTimeout(200);
+await page.waitForFunction(() => window.webrange.settings.draft.boxes.find((b) => b.name === "solo").files[2].base64 != null, null, { timeout: 5000 }).catch(() => {});
 up = (await draftBox("solo")).files[2];
 check("binary upload becomes base64, path kept", up.content == null && up.base64?.replace(/\s/g, "") === bin.toString("base64") && up.path === "/usr/local/bin/tool", JSON.stringify(up).slice(0, 120));
+// A big binary: its base64 stays out of the form (Ethan: the editor hung on huge files) until asked for.
+await field("Files").locator("button:has-text('Add file')").click();
+const huge = Buffer.alloc(3_000_000);
+for (let i = 0, x = 9; i < huge.length; i++) huge[i] = (x = (x * 1103515245 + 12345) >>> 0) >>> 24;
+let t = Date.now();
+await fileRow(3).locator("input[type=file]").setInputFiles({ name: "huge.bin", mimeType: "application/octet-stream", buffer: huge });
+await page.waitForFunction(() => /3,000,000 bytes/.test(document.querySelectorAll("dialog .filerow")[3]?.textContent ?? ""), null, { timeout: 30_000 });
+check(`3 MB binary upload shown in ${Date.now() - t} ms, base64 hidden`, (await fileRow(3).locator("textarea").count()) === 0 && (await fileRow(3).locator("button:has-text('Show base64')").count()) === 1);
+t = Date.now();
+await fileRow(1).locator("input.mode").fill("640");
+await fileRow(1).locator("input.mode").blur();
+check(`a form edit with it there redraws quickly (${Date.now() - t} ms)`, Date.now() - t < 1500 && (await draftBox("solo")).files[1].mode === "640");
+await fileRow(3).locator("button:has-text('Show base64')").click();
+check("Show base64 shows it", (await fileRow(3).locator("textarea").inputValue()).replace(/\s/g, "") === huge.toString("base64"));
+await fileRow(3).locator("button:has-text('Hide')").click();
+check("Hide hides it again", (await fileRow(3).locator("textarea").count()) === 0);
+// From the web instead: url:, downloaded at boot.
+await fileRow(3).locator("select").selectOption("url");
+await fileRow(3).locator("input[type=url]").fill("https://raw.githubusercontent.com/echap1/webrange/main/README.md");
+await fileRow(3).locator("input[type=url]").blur();
+up = (await draftBox("solo")).files[3];
+check("web address form: url:, no bytes", up.url === "https://raw.githubusercontent.com/echap1/webrange/main/README.md" && up.base64 == null && up.content == null, JSON.stringify(up));
+await fileRow(3).locator("input.path").fill("/opt/README.md");
+await fileRow(3).locator("input.path").blur();
 await fileRow(1).locator("button.x").click();
-check("file removed", JSON.stringify((await draftBox("solo")).files.map((f) => f.path)) === JSON.stringify(["/etc/motd", "/usr/local/bin/tool"]));
+check("file removed", JSON.stringify((await draftBox("solo")).files.map((f) => f.path)) === JSON.stringify(["/etc/motd", "/usr/local/bin/tool", "/opt/README.md"]));
 await field("Files").scrollIntoViewIfNeeded();
 await field("Files").screenshot({ path: `${shots}settings-files.png` });
 
@@ -236,7 +260,8 @@ const parsed = await page.evaluate(async (t) => {
 check("the YAML parses with no problems", parsed.ok && !parsed.problems.length, parsed.problems.join("; "));
 check("the YAML is exactly the form's draft", parsed.same);
 check("comment kept", out.includes("# a comment that must survive form edits"));
-check("YAML has the edited files", /path: \/etc\/motd\n\s+content: \|\n\s+welcome\n\s+to solo\n/.test(out) && /path: \/usr\/local\/bin\/tool\n\s+base64: \|-?\n\s+f0VMRg/.test(out) && !/blob\.bin/.test(out));
+check("YAML has the edited files", /path: \/etc\/motd\n\s+content: \|\n\s+welcome\n\s+to solo\n/.test(out) && /path: \/usr\/local\/bin\/tool\n\s+base64: \|-?\n\s+f0VMRg/.test(out) && !/blob\.bin/.test(out)
+	&& /path: \/opt\/README\.md\n\s+url: "?https:\/\/raw\.githubusercontent\.com\/echap1\/webrange\/main\/README\.md/.test(out));
 check("YAML has the edited keys", /command:\n\s+- nginx\n\s+- -g\n\s+- daemon off;/.test(out) && /MY_VAR: "?hello world"?/.test(out) && /platform: linux\/arm\/v7/.test(out) && !/arch:/.test(out));
 check("YAML has the host LAN and forward edits", /hostLan: \[ ?192\.168\.1\.0\/24, 10\.0\.0\.5 ?\]/.test(out) && /to: 22\n/.test(out) && /to: "?10\.0\.1\.20:80"?/.test(out) && /port: 2223/.test(out), out.match(/forwards:[\s\S]*?networks:/)?.[0]);
 

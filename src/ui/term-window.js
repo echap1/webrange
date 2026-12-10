@@ -18,6 +18,7 @@
 import { WTerm } from "../../vendor/deps/dist/deps.mjs";
 import { $, dragBy, h, raise } from "./dom.js";
 import { menuBar } from "./menu.js";
+import { attachDrop, pickFiles, showUpload } from "./upload.js";
 
 const FONT_PX = 13;
 const SGR = { dim: "\x1b[2m", red: "\x1b[31m", off: "\x1b[0m" };
@@ -90,6 +91,7 @@ export class TermWindow {
 		dragBy($(".titlebar", this.el), this.el);
 		app.desktop.append(this.el);
 		new ResizeObserver(() => this.active?.fit()).observe(this.body);
+		attachDrop(this);
 		this.focus(false);
 		this.renderTitle();
 	}
@@ -100,6 +102,8 @@ export class TermWindow {
 		return [
 			{ label: "New Tab", shortcut: "Ctrl+Shift+T", action: () => this.addTab() },
 			{ label: "New Window", shortcut: "Ctrl+Shift+N", action: () => this.app.newWindow(this.box) },
+			"-",
+			{ label: "Upload Files…", disabled: !this.active, action: () => pickFiles((files) => showUpload(this, files)) },
 			"-",
 			{ label: "Close Tab", shortcut: "Ctrl+Shift+W", disabled: !this.active, action: () => this.active && this.closeTab(this.active) },
 			{ label: "Close Window", shortcut: "Ctrl+Shift+Q", action: () => this.close() },
@@ -317,6 +321,8 @@ class TermTab {
 			onResize: (cols, rows) => this.pty?.resize(cols, rows),
 		});
 		this.pending = [];
+		/** Resolves with the shell's pty once it's up (null if it never comes): uploads wait for it. */
+		this.shellUp = new Promise((r) => (this.resolveShell = r));
 		this.inited = this.term.init().catch((e) => console.error("wterm", e));
 	}
 
@@ -374,9 +380,10 @@ class TermTab {
 			clearTimeout(wait);
 			this.term.write(`\r\n${SGR.red}${box.name} failed to start: ${e.message}${SGR.off}\r\n`);
 			this.ended = true;
+			this.resolveShell(null);
 			return this.renderLabel();
 		}
-		if (this.disposed) return;
+		if (this.disposed) return void this.resolveShell(null);
 		this.fit();
 		let pty;
 		try {
@@ -385,15 +392,17 @@ class TermTab {
 			clearTimeout(wait);
 			this.term.write(`\r\n${SGR.red}could not open a shell: ${e.message}${SGR.off}\r\n`);
 			this.ended = true;
+			this.resolveShell(null);
 			return this.renderLabel();
 		}
 		clearTimeout(wait);
-		if (this.disposed) return void pty.close().catch(() => {});
+		if (this.disposed) return void (pty.close().catch(() => {}), this.resolveShell(null));
 		this.term.write("\r\x1b[2K");
 		this.pty = pty;
 		pty.resize(this.term.cols, this.term.rows);
 		for (const d of this.pending.splice(0)) pty.write(d);
 		pty.output.pipeTo(new WritableStream({ write: (b) => this.term.write(b) })).catch(() => {});
+		this.resolveShell(pty);
 		TitleWatch.add(this);
 		pty.ended.then(() => {
 			TitleWatch.remove(this);
@@ -449,6 +458,7 @@ class TermTab {
 	dispose() {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.resolveShell(null);
 		TitleWatch.remove(this);
 		this.pty?.close().catch(() => {});
 		this.term.destroy?.();

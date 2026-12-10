@@ -9,6 +9,8 @@ import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
 import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
 import { LocalVm, runsLocally } from "./local.js";
+import { resolveSh } from "./upload.js";
+import { withUrlBytes } from "./web-file.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
@@ -199,9 +201,9 @@ export class Box {
 		return this.spec.image ?? "the built image";
 	}
 
-	/** Where the box's root is in its Alpine host: "" for plain boxes, the image's root for image boxes. */
+	/** Where the box's root is in its Alpine host: "" for plain and local boxes, the image's root for in-browser image boxes. */
 	get root() {
-		return this.isImage ? IMAGE_ROOT : "";
+		return this.isImage && !this.local ? IMAGE_ROOT : "";
 	}
 
 	/**
@@ -306,6 +308,9 @@ export class Box {
 	}
 
 	async boot() {
+		// url: files download while the box boots (web-file.js); writing them waits for them.
+		this.filesReady = withUrlBytes(this.spec.files ?? []);
+		this.filesReady.catch(() => {});
 		if (this.local) return this.bootLocal();
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
@@ -529,7 +534,10 @@ export class Box {
 	 * chunks, small enough for any exec. Owner names are looked up in the
 	 * root's own passwd and group files (an image's users, not the host's).
 	 */
-	async writeFiles(files = this.spec.files ?? []) {
+	async writeFiles(files = null) {
+		files ??= await (this.filesReady ?? withUrlBytes(this.spec.files ?? [])).catch((e) => {
+			throw new Error(`files: ${e.message}`);
+		});
 		const R = this.root, tmp = "/tmp/.webrange-file.b64";
 		for (const f of files) {
 			const b64 = bytesToBase64(fileBytes(f));
@@ -538,16 +546,8 @@ export class Box {
 			const write = [
 				"set -e",
 				// The parent directory, with symlinks resolved inside the root (an image's /var/run -> /run is its own /run).
-				`R=${shq(R)} rest=${shq(f.path.replace(/^\/+/, ""))} cur= n=0`,
-				"while [ -n \"$rest\" ]; do",
-				"  c=${rest%%/*}; case $rest in */*) rest=${rest#*/};; *) rest=;; esac",
-				"  [ -n \"$rest\" ] || { name=$c; break; }",
-				"  case $c in ''|.) continue;; ..) cur=${cur%/*}; continue;; esac",
-				"  if [ -L \"$R$cur/$c\" ]; then",
-				"    n=$((n+1)); [ $n -lt 40 ] || { echo 'too many symlinks' >&2; exit 1; }",
-				"    t=$(readlink \"$R$cur/$c\"); case $t in /*) cur=;; esac; rest=$t/$rest",
-				"  else cur=$cur/$c; mkdir -p \"$R$cur\"; fi",
-				"done",
+				`R=${shq(R)} rest=${shq(f.path.replace(/^\/+/, ""))}`,
+				...resolveSh(),
 				// The file itself is replaced, never written through (a symlink there is removed).
 				`p=$R$cur/$name; rm -f "$p"`,
 				`base64 -d ${tmp} > "$p"`,
