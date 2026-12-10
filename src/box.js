@@ -8,6 +8,7 @@ import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fi
 import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
 import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
+import { LocalVm, runsLocally } from "./local.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
@@ -159,6 +160,12 @@ export class Box {
 		 * Ansible itself comes as one more package, not written to the spec.
 		 */
 		this.provision = range.ansibleTargets?.has(spec.name) ? { state: "queued" } : null;
+		/**
+		 * Whether the box runs on the user's computer, in Docker through the
+		 * local helper (local.js): container image boxes when the page's
+		 * backend is "local" (Settings > Networks > Your computer).
+		 */
+		this.local = runsLocally(spec, range.backend, range.ansibleTargets);
 		// amd64 (QEMU) boxes copy the packages they use into the emulator's memory, and Ansible with its collections is ~570 MB.
 		if (this.provision && normalizeArch(spec.arch) === "amd64") this.provision = { state: "failed", error: "Ansible runs on arm64 boxes only: x86-64 boxes hold their packages in memory, and Ansible is about 570 MB" };
 		else if (this.provision && !this.packages.has(ANSIBLE_PACKAGE)) this.packages.set(ANSIBLE_PACKAGE, { state: "queued", auto: true });
@@ -228,7 +235,7 @@ export class Box {
 
 	/** A login shell on a new pty: the distro's, or the image's for image boxes. */
 	spawnShell(options = {}) {
-		if (!this.isImage) return this.vm.spawn(undefined, undefined, options);
+		if (!this.isImage || this.local) return this.vm.spawn(undefined, undefined, options);
 		return this.vm.spawn(ENTER, [...this.enterArgs(), "-l"], { ...options, user: "root" });
 	}
 
@@ -274,6 +281,10 @@ export class Box {
 	}
 
 	get archInfo() {
+		if (this.local) {
+			const d = this.range.local?.docker;
+			return { label: `Your computer (Docker${d?.arch ? `, ${d.os}/${d.arch}` : ""})`, engine: "docker", nixSystem: ARCHES[this.arch]?.nixSystem, bootSeconds: 2 };
+		}
 		return ARCHES[this.arch];
 	}
 
@@ -295,6 +306,7 @@ export class Box {
 	}
 
 	async boot() {
+		if (this.local) return this.bootLocal();
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
 		if (this.archInfo.needsIsolation && !self.crossOriginIsolated)
@@ -376,6 +388,33 @@ export class Box {
 			// In an image box it runs inside the image, as root (with the host's sh if the image has none).
 			const inner = `setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & sleep 0.2`;
 			const r = this.isImage && this.imageHasSh ? await this.enterSh(inner) : await sh(inner);
+			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
+		}
+	}
+
+	/**
+	 * A box on the user's computer (local.js): Docker pulls or builds its
+	 * image and runs it on the range's networks; the image's own command is
+	 * the container's, files go in before it starts, `init` runs after.
+	 * Nix packages are for in-browser boxes only.
+	 */
+	async bootLocal() {
+		const vm = (this.vm = new LocalVm(this, this.range.local));
+		for (const [p] of this.packages) this.packages.set(p, { state: "failed", error: "Nix packages are for boxes in the browser: this box runs in Docker on your computer (put the program in its image instead)" });
+		await vm.boot();
+		const d = this.range.local.docker;
+		this.arch = normalizeArch(d?.arch) ?? this.arch;
+		vm.exited.then((e) => {
+			if (this.state !== "stopped") this.setState("stopped", e.reason ?? e.kind);
+		});
+		this.sh = (cmd) => vm.exec("/bin/sh", ["-c", cmd], { user: "root" });
+		this.imageHasSh = true;
+		this.bootedAt = Date.now();
+		this.setState("running");
+		if (this.spec.init) {
+			// Detached, like in the browser; its output in /var/log/webrange-init.log in the container.
+			const inner = `mkdir -p /var/log; if command -v setsid >/dev/null 2>&1; then setsid sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & else sh -c ${shq(this.spec.init)} </dev/null >/var/log/webrange-init.log 2>&1 & fi; sleep 0.2`;
+			const r = await this.sh(inner).catch((e) => ({ exitCode: 1, stderr: e.message }));
 			if (r.exitCode) console.warn(`[${this.name}] init exited ${r.exitCode}:`, r.stderr);
 		}
 	}
@@ -637,7 +676,8 @@ export class Box {
 		try {
 			return await this.vm.openTcp(host, port, opts);
 		} catch (e) {
-			if (e.code !== "ECONNREFUSED") throw e;
+			// A box on your computer connects from its sidecar, which is always up: a refusal is the server's.
+			if (e.code !== "ECONNREFUSED" || this.local) throw e;
 		}
 		this.tcpHelper ??= this.sh(`pgrep -x tcpvsock >/dev/null || setsid /opt/webrange/tcpvsock ${TCP_PORT} </dev/null >>/var/log/webrange-tcpvsock.log 2>&1 &`)
 			.finally(() => (this.tcpHelper = null));
@@ -708,6 +748,10 @@ export class Box {
 	 */
 	async installPackages(specs) {
 		if (!specs.length) return;
+		if (this.local) {
+			for (const p of specs) if (this.packages.has(p)) this.packages.set(p, { state: "failed", error: "Nix packages are for boxes in the browser: this box runs in Docker on your computer (put the program in its image instead)" });
+			return this.changed();
+		}
 		const store = this.range.store;
 		const set = (p, st) => {
 			if (!this.packages.has(p)) return; // removed meanwhile

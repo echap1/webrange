@@ -50,6 +50,10 @@ export class HelperLink {
 		this.onAccept = null;
 		this.onListen = null;
 		this.onUp = null;
+		/** Docker (local.js): a box's container stopped; the link went down. */
+		this.onBoxExit = null;
+		this.onDown = null;
+		this.upWaiters = [];
 		this.nextId = 1;
 		this.stopped = false;
 		this.retry = 1000;
@@ -76,6 +80,7 @@ export class HelperLink {
 	}
 
 	down(why) {
+		if (this.hello) this.onDown?.();
 		this.state = "down";
 		this.error = why;
 		this.hello = null;
@@ -84,6 +89,19 @@ export class HelperLink {
 		clearTimeout(this.timer);
 		this.timer = setTimeout(() => this.open(), this.retry);
 		this.retry = Math.min(this.retry * 2, 15000);
+	}
+
+	/** Resolves once the helper has said hello (rejects after `ms`). */
+	whenUp(ms) {
+		if (this.up) return Promise.resolve();
+		return new Promise((resolve, reject) => {
+			const w = { resolve: () => { clearTimeout(t); resolve(); } };
+			const t = setTimeout(() => {
+				this.upWaiters = this.upWaiters.filter((x) => x !== w);
+				reject(new Error("no helper"));
+			}, ms);
+			this.upWaiters.push(w);
+		});
 	}
 
 	stop() {
@@ -117,15 +135,20 @@ export class HelperLink {
 			this.state = "up";
 			this.error = null;
 			this.retry = 1000;
+			for (const w of this.upWaiters.splice(0)) w.resolve();
 			this.onUp?.();
 			this.onChange?.();
 			return;
 		}
 		if (m.t === "accept") return void this.onAccept?.(m.port, m.id >>> 0);
+		if (m.t === "d.exit") return void this.onBoxExit?.(m);
 		if (m.t === "listening" || m.t === "listen-err") return void this.onListen?.(m);
 		const h = this.conns.get(m.id >>> 0);
 		if (!h) return;
-		if (m.t === "ok") h.ok?.();
+		if (m.t === "ok") h.ok?.(m.tls);
+		else if (m.t === "d.res") (h.stream ? null : this.conns.delete(m.id)), h.res?.(m);
+		else if (m.t === "d.progress") h.progress?.(m);
+		else if (m.t === "d.exited") this.conns.delete(m.id), h.exited?.(m);
 		else if (m.t === "err") this.conns.delete(m.id), h.err?.(m.code, m.message);
 		else if (m.t === "end") h.end?.();
 		else if (m.t === "close") this.conns.delete(m.id), h.close?.(m.code);
@@ -245,7 +268,10 @@ export class HostNet {
 		this.udp = new Map();
 		/** Forwards: port -> { spec, state: "waiting"|"listening"|"failed", error } */
 		this.forwards = new Map((this.spec.forwards ?? []).map((f) => [Number(f.port), { spec: f, state: "waiting", error: null }]));
-		this.link = new HelperLink(this.spec.helper ?? DEFAULT_HELPER, () => this.changed());
+		// The helper link is the range's (main.js), shared with boxes on your computer (local.js).
+		this.link = app.helper;
+		const prev = this.link.onChange;
+		this.link.onChange = () => { prev?.(); this.changed(); };
 		this.link.onUp = () => {
 			for (const [port, f] of this.forwards) {
 				f.state = "waiting";
@@ -270,7 +296,6 @@ export class HostNet {
 
 	stop() {
 		clearInterval(this.windowTimer);
-		this.link.stop();
 		for (const f of this.tcp.values()) f.dispose();
 		for (const u of this.udp.values()) clearTimeout(u.idle);
 		this.tcp.clear();

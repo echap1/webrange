@@ -45,7 +45,8 @@ export class Sidebar {
 		this.detailEl = h("div", { className: "detail" });
 		this.storeEl = h("footer", { className: "storeline" });
 		this.hostEl = h("footer", { className: "hostline", hidden: true });
-		root.replaceChildren(h("h2", {}, "Boxes"), this.tabsEl, this.detailEl, this.hostEl, this.storeEl);
+		this.backendEl = h("footer", { className: "backendline", hidden: true });
+		root.replaceChildren(h("h2", {}, "Boxes"), this.tabsEl, this.detailEl, this.backendEl, this.hostEl, this.storeEl);
 		this.unsubs = [];
 	}
 
@@ -120,7 +121,8 @@ export class Sidebar {
 				h("span", { className: "pill", dataset: { state: box.state } }, BOX_STATE[box.state] ?? box.state),
 			),
 			box.error && h("p", { className: "err" }, box.error),
-			box.state === "booting" && box.arch === "amd64" && h("p", { className: "muted" }, "x86-64 boxes boot an emulated PC: this takes about a minute."),
+			box.state === "booting" && box.arch === "amd64" && !box.local && h("p", { className: "muted" }, "x86-64 boxes boot an emulated PC: this takes about a minute. ",
+				box.isImage && "With Docker on your computer, image boxes can run there instead, at full speed (Settings > Networks > Your computer)."),
 			h("dl", {},
 				...(box.nics.length ? box.nics.flatMap((c, i) => [
 					h("dt", { className: "mono" }, `eth${i}`),
@@ -128,7 +130,7 @@ export class Sidebar {
 				]) : [h("dt", {}, "Network"), h("dd", {}, "none")]),
 				box.nics.length > 1 && h("dt", {}, "Routing"), box.nics.length > 1 && h("dd", {}, isRouter(box.spec) ? "forwards between its networks" : "off"),
 				h("dt", {}, "CPU"), h("dd", { title: box.autoArched ? "The image is x86-64 only, so the box is a whole x86-64 PC (faster than qemu-user once up). Set arch: arm64 to run it under qemu-user instead." : "" }, box.archInfo.label, box.autoArched ? h("small", {}, " · for its x86-64 image") : ""),
-				h("dt", {}, "Memory"), h("dd", {}, `${box.spec.memoryMiB ?? 256} MiB`),
+				h("dt", {}, "Memory"), h("dd", {}, box.local ? "as Docker allows" : `${box.spec.memoryMiB ?? 256} MiB`),
 				box.provision && h("dt", {}, "Ansible"),
 				box.provision && h("dd", { className: "ansible", dataset: { state: box.provision.state }, title: [box.provision.error, `Output: ${box.isImage ? "(in the image) " : ""}/var/log/webrange-ansible.log`].filter(Boolean).join("\n") },
 					PROVISION[box.provision.state] ?? box.provision.state,
@@ -150,10 +152,10 @@ export class Sidebar {
 			box.isImage && h("dl", { className: "image" },
 				h("dt", {}, "Image"), h("dd", { className: "mono", title: img?.digest ?? "" }, box.spec.image ?? "built from its Dockerfile"),
 				img && h("dt", {}, "Platform"),
-				img && h("dd", {}, plat, arch && arch !== box.arch ? h("small", {}, " · emulated (qemu-user)") : ""),
+				img && h("dd", {}, plat, arch && arch !== box.arch && !box.local ? h("small", {}, " · emulated (qemu-user)") : ""),
 				img && h("dt", {}, "Size"), img && h("dd", {}, `${mb(img.size)} in ${img.layers.length} layer${img.layers.length === 1 ? "" : "s"}`),
 				img && h("dt", {}, "Command"),
-				img && h("dd", { className: "mono", title: "ENTRYPOINT + CMD; output in /var/log/webrange-image.log (host side)" },
+				img && h("dd", { className: "mono", title: box.local ? "ENTRYPOINT + CMD: the container's own (docker logs)" : "ENTRYPOINT + CMD; output in /var/log/webrange-image.log (host side)" },
 					[...(img.config?.Entrypoint ?? []), ...(img.config?.Cmd ?? [])].join(" ") || "none"),
 				box.spec.build && box.buildLog && h("dt", {}, "Build log"),
 				box.spec.build && box.buildLog && h("dd", {}, h("span", { className: "mono" }, "/var/log/webrange-build.log"), " in the box"),
@@ -178,20 +180,37 @@ export class Sidebar {
 		);
 	}
 
-	/** The helper line, when the range uses host LAN or forwards (hostnet.js). */
+	/** The helper line, when the range uses host LAN, forwards (hostnet.js) or boxes on this computer (local.js). */
 	renderHost() {
-		const hn = this.app.hostNet;
-		this.hostEl.hidden = !hn;
-		if (!hn) return void fill(this.hostEl);
-		const up = hn.link.up;
-		const fw = [...hn.forwards].filter(([, f]) => f.state === "listening").map(([p]) => p);
-		const warn = up && hostWarnings(hn).length;
+		this.renderBackend();
+		const hn = this.app.hostNet, link = this.app.helper, local = this.app.local;
+		this.hostEl.hidden = !link;
+		if (!link) return void fill(this.hostEl);
+		const up = link.up;
+		const fw = hn ? [...hn.forwards].filter(([, f]) => f.state === "listening").map(([p]) => p) : [];
+		const d = local?.docker;
+		const warn = up && (hostWarnings(hn).length || d?.error);
+		const waits = [hn && "host LAN and forwards", local && "boxes on your computer"].filter(Boolean).join(" and ");
 		fill(this.hostEl,
 			h("span", { className: `led ${up ? (warn ? "meh" : "ok") : "warn"}` }),
-			h("span", { title: up ? [`Host LAN: ${hn.lan.map((c) => c.text).join(", ")}`, ...hostWarnings(hn)].join("\n") : hn.link.error ?? "" },
-				up ? `Helper: connected${fw.length ? ` · forwarding ${fw.map((p) => `:${p}`).join(" ")}` : ""}${warn ? " · see Details" : ""}`
-					: "Helper: not running (host LAN and forwards wait for it)"),
+			h("span", { title: up ? [hn && `Host LAN: ${hn.lan.map((c) => c.text).join(", ")}`, d && (d.error ? `Docker: ${d.error}` : `Docker ${d.version} (${d.os}/${d.arch})`), ...hostWarnings(hn)].filter(Boolean).join("\n") : link.error ?? "" },
+				up ? `Helper: connected${local ? (d?.error ? " · no Docker" : " · Docker") : ""}${fw.length ? ` · forwarding ${fw.map((p) => `:${p}`).join(" ")}` : ""}${warn ? " · see Details" : ""}`
+					: `Helper: not running (${waits} wait for it)`),
 			h("button", { className: "link", onclick: () => this.app.openSettings(null, "networks") }, "Details"),
+		);
+	}
+
+	/** Where the range's container boxes run (local.js), for a range that has some: one click from changing it. */
+	renderBackend() {
+		const any = this.app.spec?.boxes.some((b) => b.image || b.build);
+		this.backendEl.hidden = !any;
+		if (!any) return void fill(this.backendEl);
+		const local = this.app.backend === "local";
+		fill(this.backendEl,
+			h("span", { className: `led ${local ? "ok" : "off"}` }),
+			h("span", { title: local ? "Container image boxes run as Docker containers on your computer, through the local helper." : "Container image boxes are emulated in this page. With Docker and the local helper, they can run on your computer instead, at native speed." },
+				`Container boxes: ${local ? "on your computer" : "in this browser"}`),
+			h("button", { className: "link", onclick: () => this.app.openSettings(null, "networks") }, "Change"),
 		);
 	}
 
