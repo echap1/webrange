@@ -302,17 +302,20 @@ export class LocalVm {
 		box.image = imageOf(image);
 		box.setState("booting");
 		await local.up();
-		const r = await local.call({ t: "d.run", range: local.key, box: this.runSpec(image) });
+		const files = await box.filesReady.catch((e) => {
+			throw new Error(`files: ${e.message}`);
+		});
+		const r = await local.call({ t: "d.run", range: local.key, box: this.runSpec(image, files) });
 		this.container = r.container;
 	}
 
 	/** What the helper needs to run the box (helper/docker.mjs run). */
-	runSpec(image) {
+	runSpec(image, files = this.box.spec.files ?? []) {
 		const box = this.box, spec = box.spec, rspec = box.range.spec;
 		const own = spec.command;
 		const cmd = own == null ? null : Array.isArray(own) ? own.map(String) : ["/bin/sh", "-c", String(own)];
 		const hosts = rspec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${b.name}:${n.ip}`));
-		const files = [...(spec.files ?? []), ...(box.buildLog ? [{ path: "/var/log/webrange-build.log", content: `${box.buildLog.join("\n")}\n` }] : [])]
+		files = [...files, ...(box.buildLog ? [{ path: "/var/log/webrange-build.log", content: `${box.buildLog.join("\n")}\n` }] : [])]
 			.map((f) => ({ path: f.path, base64: bytesToBase64(fileBytes(f)), mode: fileMode(f), owner: f.owner }));
 		const routes = routesFor(rspec, box.name).map((r) => ["route", "replace", r.subnet, "via", r.via, "dev", r.dev]);
 		// Like a box in the browser, whose DHCP lease names the switch as its router: the default route goes there
@@ -356,11 +359,11 @@ export class LocalVm {
 	 */
 	async spawn(file, args, options = {}) {
 		const argv = file === undefined
-			? ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash -l; elif [ -x /bin/ash ]; then exec /bin/ash -l; else exec /bin/sh -l; fi"]
+			? ["/bin/sh", "-c", `printf '\\033]${PID_OSC};%s\\007' $$; if [ -x /bin/bash ]; then exec /bin/bash -l; elif [ -x /bin/ash ]; then exec /bin/ash -l; else exec /bin/sh -l; fi`]
 			: [file, ...(args ?? [])];
 		const link = this.local.link;
 		const id = link.nextId++ & 0x7fffffff;
-		const pty = new LocalPty(this, id, options);
+		const pty = new LocalPty(this, id, { ...options, sniffPid: file === undefined });
 		this.ptys.add(pty);
 		await new Promise((resolve, reject) => {
 			link.conns.set(id, {
@@ -435,14 +438,19 @@ export class LocalVm {
 	}
 }
 
+/** The private OSC number a local login shell announces its pid with (LocalPty.push). */
+const PID_OSC = 7655;
+
 class LocalPty {
-	constructor(vm, id, { cols = 80, rows = 24 } = {}) {
+	constructor(vm, id, { cols = 80, rows = 24, sniffPid = false } = {}) {
 		this.vm = vm;
 		this.id = id;
 		this.cols = cols;
 		this.rows = rows;
-		// Terminal tabs poll their shells' foreground process by pid in the box; docker exec's pid is the host's, so none.
+		// The login shell's pid in the container (terminal titles, uploads to its directory): docker exec
+		// only knows the host's, so the shell prints its own first, as a private OSC that push() takes out.
 		this.pid = 0;
+		this.sniff = sniffPid ? new Uint8Array(0) : null;
 		let ctl;
 		this.output = new ReadableStream({ start: (c) => (ctl = c) });
 		this.ctl = ctl;
@@ -450,6 +458,25 @@ class LocalPty {
 		this.done = false;
 	}
 	push(bytes) {
+		if (this.sniff) {
+			const buf = new Uint8Array(this.sniff.length + bytes.length);
+			buf.set(this.sniff);
+			buf.set(bytes, this.sniff.length);
+			const text = String.fromCharCode(...buf.subarray(0, 64));
+			const m = new RegExp(`\x1b\\]${PID_OSC};(\\d+)\x07`).exec(text);
+			if (m) {
+				this.pid = +m[1];
+				this.sniff = null;
+				bytes = new Uint8Array([...buf.subarray(0, m.index), ...buf.subarray(m.index + m[0].length)]);
+			} else if (buf.length < 64 && !text.includes("\x07") && text.startsWith(`\x1b]${PID_OSC};`.slice(0, buf.length))) {
+				this.sniff = buf;
+				return;
+			} else {
+				this.sniff = null;
+				bytes = buf;
+			}
+			if (!bytes.length) return;
+		}
 		try { this.ctl.enqueue(bytes); } catch {}
 	}
 	end(info) {

@@ -20,6 +20,7 @@ import { Settings } from "./ui/settings.js";
 import { CtfWindow } from "./ui/ctf-window.js";
 import { ReadmeWindow } from "./ui/readme-window.js";
 import { showMenu } from "./ui/menu.js";
+import { pickFiles, showUpload } from "./ui/upload.js";
 import { DEFAULT_HELPER, HelperLink, HostNet, usesHelper } from "./hostnet.js";
 import { LocalDocker, getBackend } from "./local.js";
 import { targetsOf } from "./ansible.js";
@@ -96,6 +97,15 @@ class App {
 				if (items) return void showMenu(items, e.clientX, e.clientY);
 			}
 		});
+		// Files dropped where nothing takes them would replace the page with the file (and lose the range).
+		// Terminals (ui/upload.js) and the config editor take theirs first.
+		const files = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+		document.addEventListener("dragover", (e) => {
+			if (!files(e) || e.defaultPrevented) return;
+			e.preventDefault();
+			e.dataTransfer.dropEffect = "none";
+		});
+		document.addEventListener("drop", (e) => files(e) && e.preventDefault());
 		this.desktop.contextItems = () => this.desktopMenu();
 		$("#bar").contextItems = () => this.desktopMenu();
 		window.addEventListener("hashchange", async () => {
@@ -310,6 +320,19 @@ class App {
 		w.addTab();
 		w.focus();
 		return w;
+	}
+
+	/**
+	 * Pick files from the user's computer and upload them into the box
+	 * (ui/upload.js): into its current terminal's directory, opening a
+	 * terminal first if it has none.
+	 */
+	uploadTo(box) {
+		pickFiles((files) => {
+			const win = this.lastWindow.get(box) ?? this.newWindow(box);
+			win.focus(false);
+			showUpload(win, files);
+		});
 	}
 
 	focusWindow(win) {
