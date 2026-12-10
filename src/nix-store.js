@@ -20,6 +20,10 @@ import { MANIFEST, fileName, openStoreDir, toManifest } from "./store-layout.js"
 
 const STORE_PREFIX = "/nix/store/";
 const NAR_CONCURRENCY = 4;
+// A NAR download that arrives short, garbled or failing its hash is fetched
+// again, the later tries past the browser's HTTP cache (a cache entry left by
+// an interrupted download is the usual way the same bad bytes come back).
+const NAR_ATTEMPTS = 4;
 const basenameOf = (storePath) => storePath.slice(STORE_PREFIX.length).split("/")[0];
 const DEFAULT_SYSTEM = "aarch64-linux";
 
@@ -69,6 +73,8 @@ export class NixStore {
 		this.installing = new Map();
 		/** Called with { basename, manifest, files } for each path kept in memory. */
 		this.onMemoryPath = () => {};
+		/** How NARs are downloaded (tests swap in a flaky one). */
+		this.narFetch = (url, init) => fetch(url, init);
 	}
 
 	/** Whether a small file can be written (OPFS can exist and still refuse writes). */
@@ -159,10 +165,7 @@ export class NixStore {
 		const signed = await verify(info, readSubstituters());
 		if (signed === false) throw new Error(`${info.storePath}: no trusted signature`);
 		if (signed === null) this.log(`[nix] ${base}: this browser cannot check Ed25519 signatures; relying on the NAR hash`);
-		const res = await fetch(`${info.substituter}/${info.url}`);
-		if (!res.ok) throw new Error(`${info.storePath}: NAR HTTP ${res.status}`);
-		const nar = await decompress(res, info.compression);
-		if ((await verifyHash(nar, info.narHash)) === false) throw new Error(`${info.storePath}: NAR hash mismatch`);
+		const nar = await this.fetchNar(info, base);
 		const { manifest, files } = toManifest(parseNar(nar));
 		if (this.dir) {
 			try {
@@ -177,6 +180,36 @@ export class NixStore {
 		}
 		this.memory.set(base, { manifest, files });
 		this.onMemoryPath({ basename: base, manifest, files });
+	}
+
+	/**
+	 * The NAR of `info`, decompressed and checked against the narinfo's
+	 * FileSize, NarSize and NarHash. A bad download is retried, the later
+	 * tries with cache: "reload" so the browser refetches rather than handing
+	 * back the same cached bytes; a 404/403/410 is not.
+	 */
+	async fetchNar(info, base) {
+		const url = `${info.substituter}/${info.url}`;
+		let last;
+		for (let attempt = 1; attempt <= NAR_ATTEMPTS; attempt++) {
+			try {
+				const res = await this.narFetch(url, attempt > 1 ? { cache: "reload" } : {});
+				if (!res.ok) throw Object.assign(new Error(`NAR HTTP ${res.status}`), { final: [403, 404, 410].includes(res.status) });
+				const body = new Uint8Array(await res.arrayBuffer());
+				if (info.fileSize && body.length !== info.fileSize) throw new Error(`NAR download was ${body.length} bytes, expected ${info.fileSize} (starting ${describe(body)})`);
+				const nar = await decompress(body, info.compression);
+				if (info.narSize && nar.length !== info.narSize) throw new Error(`NAR unpacked to ${nar.length} bytes, expected ${info.narSize}`);
+				if ((await verifyHash(nar, info.narHash)) === false) throw new Error("NAR hash mismatch");
+				if (attempt > 1) this.log(`[nix] ${base}: fetched on try ${attempt}`);
+				return nar;
+			} catch (e) {
+				last = e;
+				if (e?.final || attempt === NAR_ATTEMPTS) break;
+				this.log(`[nix] ${base}: ${e?.message ?? e}; fetching it again (try ${attempt + 1} of ${NAR_ATTEMPTS})`);
+				await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
+			}
+		}
+		throw new Error(`${info.storePath}: ${last?.message ?? last}`);
 	}
 
 	async writeOpfs(base, manifest, files) {
@@ -225,15 +258,33 @@ export class NixStore {
 	}
 }
 
-async function decompress(res, compression) {
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+
+/** Decompress a whole NAR download. Errors say what the bytes looked like. */
+export async function decompress(bytes, compression) {
 	switch (compression) {
 		case "none":
-			return new Uint8Array(await res.arrayBuffer());
+			return bytes;
 		case "zstd":
-			return zstdDecompress(new Uint8Array(await res.arrayBuffer()));
+			if (!ZSTD_MAGIC.every((b, i) => bytes[i] === b)) throw new Error(`NAR download is not zstd data (${bytes.length} bytes starting ${describe(bytes)})`);
+			try {
+				return zstdDecompress(bytes);
+			} catch (e) {
+				throw new Error(`NAR zstd: ${e?.message ?? e} (${bytes.length} bytes)`);
+			}
 		case "xz":
-			return new Uint8Array(await new Response(new XzReadableStream(res.body)).arrayBuffer());
+			try {
+				return new Uint8Array(await new Response(new XzReadableStream(new Response(bytes).body)).arrayBuffer());
+			} catch (e) {
+				throw new Error(`NAR xz: ${e?.message ?? e} (${bytes.length} bytes)`);
+			}
 		default:
-			throw new Error(`NAR compression ${compression} is not supported yet`);
+			throw Object.assign(new Error(`NAR compression ${compression} is not supported yet`), { final: true });
 	}
+}
+
+function describe(bytes) {
+	const head = bytes.subarray(0, 16);
+	const text = new TextDecoder().decode(head);
+	return /^[\x20-\x7e\s]+$/.test(text) ? JSON.stringify(text) : [...head].map((b) => b.toString(16).padStart(2, "0")).join(" ");
 }
