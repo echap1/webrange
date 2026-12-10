@@ -92,6 +92,28 @@ const box = r.spec.boxes.find((b) => b.name === "echoer");
 check("imported as the jailed image, amd64, socat on 5000", box?.image === `${P}debian:bookworm-slim` && box.platform === "amd64" && !box.build && box.command?.[1] === "TCP-LISTEN:5000,reuseaddr,fork", JSON.stringify(box));
 check("the attacker gets qemu-user and x86-64 glibc", ["qemu-user", "glibc-x86_64"].every((p) => r.spec.boxes.find((b) => b.name === "attacker")?.packages?.includes(p)));
 
+// A jail built straight on the jail base (no COPY --from=<image> / /srv of a
+// whole system): the jail image itself is the system, the challenge lives
+// under /srv, and the box must still run it with socat on the jail's port
+// (not the jail's own nsjail entrypoint, which webrange can't run).
+const baseJail = await page.evaluate(async () => {
+	const { importFiles } = await import("/src/import/index.js");
+	const enc = new TextEncoder();
+	const files = {
+		"static/challenge.yaml": `name: static\ndescription: "{{ nc }}"\nflag:\n  file: ./bin/flag.txt\ncontainers:\n  main:\n    build: .\n    ports: [5000]\nexpose:\n  main:\n    - target: 5000\n      tcp: 31337\n`,
+		"static/Dockerfile": `FROM redpwn/jail:v0.0.2\nCOPY bin/* /srv/app/\n`,
+		"static/bin/run": "\u007fELF\u0002\u0001\u0001" + "\u0000".repeat(9) + "\u0002\u0000>\u0000" + "\u0001".repeat(44),
+		"static/bin/flag.txt": "flag{base_jail}\n",
+	};
+	const out = await importFiles(new Map(Object.entries(files).map(([p, t]) => [p, enc.encode(t)])));
+	return out.spec.boxes.find((b) => b.name === "static");
+});
+check("a jail built on its base (no system COPY) is still un-jailed: socat on /srv/app/run, amd64, built",
+	!!baseJail?.build && baseJail.platform === "amd64" &&
+	baseJail.command?.[1] === "TCP-LISTEN:5000,reuseaddr,fork" &&
+	/EXEC:\/srv\/app\/run,chdir=\/srv\/app/.test(baseJail.command?.[2] ?? ""),
+	JSON.stringify(baseJail?.command));
+
 const t0 = Date.now();
 await page.goto("about:blank");
 await page.goto(`http://localhost:${port}/#c=${deflateRawSync(Buffer.from(r.yaml)).toString("base64url")}`);

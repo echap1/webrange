@@ -182,7 +182,8 @@ export function translateDockerfile(text, ctx, { args = {}, name = "box" } = {})
  * pwn.red/jail runs /app/run in /app on JAIL_PORT (5000). socat's own
  * argv (no shell), so images without one (distroless) work too.
  */
-export function jailCommand(jail) {
+export function jailCommand(jail, prefix = "") {
+	const base = String(prefix).replace(/\/+$/, "");
 	const cmd = jail.steps.filter((s) => s.op === "CMD").at(-1);
 	const text = cmd ? (cmd.json ? cmd.json.join(" ") : cmd.arg) : "";
 	const port = Number(/TCP-LISTEN:(\d+)/.exec(text)?.[1] ?? 0);
@@ -198,7 +199,7 @@ export function jailCommand(jail) {
 	}
 	if (JAIL_IMAGE.test(jail.image) && !/kctf/.test(jail.image)) {
 		const env = Object.assign({}, ...jail.steps.filter((s) => s.op === "ENV").map((s) => s.env));
-		const l = listen(Number(env.JAIL_PORT ?? 5000) || 5000, "/app/run", "/app");
+		const l = listen(Number(env.JAIL_PORT ?? 5000) || 5000, `${base}/app/run`, `${base}/app`);
 		if (Number(env.JAIL_POW)) l.notes.push(`the jail's proof-of-work (JAIL_POW=${env.JAIL_POW}) is left out.`);
 		return l;
 	}
@@ -225,7 +226,17 @@ export function jailOf(stagesOrText, args = {}) {
 	const jail = stages.at(-1);
 	if (!jail) return null;
 	const whole = jail.steps.find((s) => s.op === "COPY" && s.from && s.srcs.length === 1 && /^\/?\.?$/.test(s.srcs[0].replace(/\/\.?$/, "")) && s.dest.replace(/\/+$/, ""));
-	if (!whole) return null;
+	if (!whole) {
+		// A jail image used as the base directly: the challenge's files are copied
+		// onto it (COPY bin/* /srv/app/) with no separate system brought in. The
+		// jail image's own filesystem is the system; the challenge lives under the
+		// jail's root (/srv by convention), and the box runs it with socat instead
+		// of the jail's nsjail entrypoint (which webrange can't run).
+		if (JAIL_IMAGE.test(jail.image) && !/kctf/.test(jail.image)) {
+			return { jail, whole: null, prefix: "/srv", inner: null, innerName: jail.image, fromImage: false, base: true };
+		}
+		return null;
+	}
 	const named = stages.find((s) => s !== jail && (s.name === whole.from?.toLowerCase() || String(s.index) === whole.from));
 	if (!named && !JAIL_IMAGE.test(jail.image)) return null;
 	const inner = named ?? { name: null, index: -1, image: whole.from, steps: [] };
