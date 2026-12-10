@@ -4,7 +4,6 @@
 
 import { RemoteVm } from "./remote-vm.js";
 import { ARCHES, QEMU_BINFMT, normalizeArch } from "./arch.js";
-import { OciFs } from "./oci-fs.js";
 import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fileMode, isRouter, parseSubnet, routesFor } from "./range.js";
 import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
@@ -137,7 +136,9 @@ export class Box {
 		/**
 		 * The engine's machine, "arm64" or "amd64" (arch.js); unknown names are
 		 * config errors, so default here. An image box runs on its arch's engine
-		 * too; on arm64, images for other machines run through qemu-user.
+		 * too; on arm64, images for other machines run through qemu-user. An
+		 * image box with no `arch` whose image turns out to be amd64 moves to
+		 * the amd64 engine once pulled (boot: autoArch).
 		 */
 		this.arch = normalizeArch(spec.arch) ?? "arm64";
 		this.vm = null;
@@ -276,6 +277,23 @@ export class Box {
 		return ARCHES[this.arch];
 	}
 
+	/**
+	 * An image box that doesn't name its arch runs an amd64 image (one with no
+	 * arm64 build, or `platform: amd64`) on the amd64 engine, a whole emulated
+	 * x86 PC, rather than through qemu-user on arm64: it boots a minute or two
+	 * later, but its programs run several times faster (qemu-user translates
+	 * every new process from scratch; scripts/x86-bench.mjs). Not for boxes
+	 * Ansible provisions (arm64 only), nor on a page that can't run QEMU.
+	 */
+	autoArch() {
+		if (this.spec.arch != null || this.arch !== "arm64" || this.provision) return;
+		if (normalizeArch(this.image.platform?.architecture) !== "amd64") return;
+		if (ARCHES.amd64.needsIsolation && !self.crossOriginIsolated) return;
+		this.arch = "amd64";
+		this.autoArched = true;
+		this.changed();
+	}
+
 	async boot() {
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
@@ -299,17 +317,12 @@ export class Box {
 			}
 		}
 		if (this.isImage) {
+			this.autoArch();
 			this.setState("booting");
 			image = { layers: this.image.layers, memory: this.image.memory, created: Date.parse(this.image.config?.created ?? "") || undefined };
 			const imgArch = normalizeArch(this.image.platform?.architecture);
 			if (this.arch !== "arm64" && imgArch !== this.arch)
 				throw new Error(`${this.imageName} has no ${this.arch} image (got ${this.image.platform?.architecture}); use an arm64 box for it`);
-			if (this.archInfo.engine === "qemu") {
-				// QEMU's 9p serves only its in-memory file system: hand over the merged image as entries.
-				const { entries, owners } = await (await OciFs.open(image)).entries();
-				this.imageOwners = owners;
-				image = { entries };
-			}
 		}
 		this.vm = new RemoteVm({
 			name: this.name,
@@ -409,11 +422,11 @@ export class Box {
 			"set -e",
 			`mkdir -p /webrange/rw ${R}`,
 			...(this.archInfo.engine === "qemu" ? [
-				// QEMU-wasm's 9p share can't be an overlay's lower layer (copy-up fails on it), and the
-				// image is in memory on that side already: copy it into a tmpfs root instead.
-				`mount -t tmpfs -o mode=0755 webrange-image ${R}`,
-				`cp -a /webrange/image/. ${R}/`,
-				`chmod 755 ${R}`,
+				// amd64: /webrange/image is this box's own writable ext2 disk of the image (qemu-worker.js),
+				// so it is the root as it is. (Copying it off QEMU-wasm's 9p share into a tmpfs root, as
+				// before, held the whole image in the guest's RAM and took minutes for big images.)
+				`mountpoint -q /webrange/image || { echo "the image disk is not mounted" >&2; exit 1; }`,
+				`mount --bind /webrange/image ${R}`,
 			] : [
 				"mount -t tmpfs -o mode=0755 webrange-rw /webrange/rw",
 				"mkdir -p /webrange/rw/upper /webrange/rw/work",
@@ -434,14 +447,6 @@ export class Box {
 		const r = await this.sh(script);
 		if (r.exitCode) throw new Error(`laying out the image: ${r.stderr.trim() || `exit ${r.exitCode}`}`);
 		this.imageHasSh = /has-sh/.test(r.stdout);
-		// Owners the engine couldn't carry (amd64): set them on the copy, a chunk at a time.
-		for (let i = 0; i < (this.imageOwners?.length ?? 0); i += 200) {
-			const lines = this.imageOwners.slice(i, i + 200).map((l) => {
-				const sp = l.indexOf(" ");
-				return `chown -h ${l.slice(0, sp)} ${shq(`${R}/${l.slice(sp + 1)}`)} 2>/dev/null`;
-			});
-			await this.sh(lines.join("\n") + "\n:");
-		}
 		const arch = this.image.platform?.architecture;
 		if (arch && normalizeArch(arch) !== this.arch) await this.emulate(arch);
 	}

@@ -3,12 +3,13 @@
 // and checks: an arm64 image (nginx:alpine) pulled from Docker Hub runs its
 // own command as the box's service and serves HTTP to a plain box; a
 // busybox image runs the range's `command` with its `env`; an
-// amd64 image (alpine, platform amd64) runs through qemu-user; terminals
+// amd64 image (alpine, platform amd64, arch arm64) runs through qemu-user; terminals
 // open in the image; Nix packages land on the image's PATH; the sidebar
 // shows the image; and a reload pulls nothing (layers and tags from OPFS).
 //
-// X86_IMAGES=1 adds an `arch: amd64` image box on the QEMU engine (about
-// 3 minutes more). IMAGE_PREFIX=mirror.gcr.io/library/ pulls the Docker
+// X86_IMAGES=1 adds a `platform: amd64` image box with no arch, which runs
+// on the QEMU engine (box.js autoArch) from an ext2 disk (about 3 minutes
+// more). IMAGE_PREFIX=mirror.gcr.io/library/ pulls the Docker
 // Hub images through Google's mirror instead (Docker Hub rate-limits
 // anonymous pulls per IP, which shared CI and cloud hosts often hit).
 // Needs the internet (Docker Hub, cache.nixos.org). Behind an HTTPS proxy,
@@ -47,6 +48,7 @@ boxes:
   - name: x86
     image: ${P}alpine:3.21
     platform: amd64
+    arch: arm64
     color: "#9c36b5"
     nics:
       - net: lan
@@ -60,7 +62,7 @@ boxes:
       - net: lan
         ip: 10.30.0.40
 ${X86 ? `  - name: qx86
-    arch: amd64
+    platform: amd64
     image: ${P}nginx:alpine
     memoryMiB: 512
     nics:
@@ -151,6 +153,9 @@ if (X86) {
 	check("client reaches nginx on the x86 box", /Welcome to nginx/.test((await retry(() => run("client", "wget -qO- -T 3 http://qx86/"), 40)).out));
 	const q = await inImage("qx86", "uname -m; ps -o user,args | grep 'worker process' | grep -v grep");
 	check("amd64 image box runs on the x86 engine, nginx as its user", /^x86_64/.test(q.out) && /^nginx /m.test(q.out), q.out.replace(/\n/g, " | "));
+	check("platform: amd64 without arch picked the x86 engine", await page.evaluate(() => window.webrange.boxes.get("qx86").arch === "amd64"));
+	const d = await inImage("qx86", "echo hi > /etc/t && ln /etc/t /etc/t2 && chown nginx /etc/t && stat -c '%h %U' /etc/t2 && df -m / | tail -1");
+	check("x86 box's image disk: writes, hard links, owners, free space", /^2 nginx$/m.test(d.out) && /\/dev\/vda/.test(d.out), d.out.replace(/\n/g, " | "));
 }
 
 // Terminals open in the image

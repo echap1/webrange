@@ -435,11 +435,17 @@ export class Settings {
 			!b.image && this.buildField(b),
 			(b.image || b.build || b.command != null || b.env || b.platform) && this.imageOptions(b),
 			h("div", { className: "row" },
-				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value === "arm64" ? undefined : e.target.value; rerender(); } },
-					Object.entries(ARCHES).map(([a, info]) => h("option", { value: a, selected: (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
+				field("CPU", h("select", { onchange: (e) => { b.arch = e.target.value || undefined; rerender(); } },
+					// An image box without arch picks one for its image (box.js autoArch): arm64 then means "not automatic".
+					(b.image || b.build) && h("option", { value: "", selected: b.arch == null }, "Automatic (x86-64 for x86-only images)"),
+					Object.entries(ARCHES).map(([a, info]) => h("option", { value: (b.image || b.build) || a !== "arm64" ? a : "", selected: (b.image || b.build) && b.arch == null ? false : (normalizeArch(b.arch) ?? "arm64") === a }, info.label))),
 					normalizeArch(b.arch) === "amd64"
 						? "An emulated x86-64 PC (QEMU): runs x86 programs and x86_64-linux Nix packages, but takes about a minute to boot and runs several times slower."
-						: "ARM64 Linux compiled to WebAssembly: boots in seconds. Choose x86-64 for programs only built for Intel/AMD."),
+						: (b.image || b.build) && b.arch == null
+							? "ARM64 for images with an arm64 build; an emulated x86-64 PC for x86-64-only images (a minute or two more to boot, but much faster than running them under qemu-user on ARM64)."
+							: (b.image || b.build)
+								? "ARM64 Linux compiled to WebAssembly: boots in seconds. Images for other CPUs run through qemu-user, slowly."
+								: "ARM64 Linux compiled to WebAssembly: boots in seconds. Choose x86-64 for programs only built for Intel/AMD."),
 				this.memoryField(b, field),
 				field("Base system", h("select", { onchange: (e) => { b.distro = e.target.value; rerender(); } },
 					[...new Set(["alpine", b.distro ?? "alpine"])].map((d) => h("option", { value: d, selected: (b.distro ?? "alpine") === d }, d === "alpine" ? "Alpine Linux" : d))),

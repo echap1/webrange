@@ -20,10 +20,11 @@ let
   kernel = x86.linux;
 
   # Modules loaded at boot (rc) or likely wanted by a range: virtio devices,
-  # the 9p store share, packet sockets (tcpdump, nmap), TUN, bridges and
+  # the 9p store share, an image box's disk (virtio_blk; ext4 mounts its
+  # ext2), packet sockets (tcpdump, nmap), TUN, bridges and
   # nftables. Their dependencies come from the kernel's modules.dep.
   modules = [
-    "virtio_pci" "virtio_net" "virtio_console" "virtio-rng" "9pnet_virtio" "9p"
+    "virtio_pci" "virtio_net" "virtio_console" "virtio-rng" "9pnet_virtio" "9p" "virtio_blk" "ext4"
     "af_packet" "tun" "bridge" "veth" "8021q"
     "nf_tables" "nft_chain_nat" "nft_ct" "nft_compat" "nft_masq" "nft_nat" "nft_reject_inet" "nft_fib_inet"
     "xt_conntrack" "xt_MASQUERADE" "xt_tcpudp" "xt_state" "xt_nat" "xt_LOG" "nf_log_syslog"

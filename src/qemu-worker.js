@@ -20,19 +20,26 @@
 //   - /nix: the store paths this box uses, copied from the shared store
 //     (OPFS or the page's memory, as store-fs.js reads it) into QEMU's
 //     in-memory file system and shared read-only over virtio-9p.
-//   - /webrange/image (only when the box is given opts.image): a root file
-//     system as a list of entries, e.g. a Docker image's merged layers,
-//     shared read-only over a second virtio-9p device (tag "image").
+//   - /webrange/image (only when the box is given opts.image, a container
+//     image's layers as oci-fs.js reads them): the merged image as an ext2
+//     disk built in this worker's memory (ext2.js) with free space to
+//     write into, on a virtio disk (/dev/vda). The guest mounts it and box.js
+//     makes it the image's root as it is: no copy, owners and hard links
+//     intact, and no per-file round trips through 9p.
 //   - the serial console goes to /console.log in QEMU's file system, read
 //     back when the guest never comes up.
 
 import { StoreFs } from "./store-fs.js";
+import { OciFs } from "./oci-fs.js";
+import { buildExt2 } from "./ext2.js";
 import { finishPartial, segmentTcp } from "./segment.js";
 
 const post = (msg, transfer = []) => self.postMessage(msg, transfer);
 const log = (msg) => post({ t: "log", msg });
 const PACK = "/pack";
-const IMAGE = "/image";
+const IMAGE_DISK = "/image.ext2";
+/** Room left on an image disk for the box to write into. */
+const IMAGE_FREE = 512 << 20;
 const STORE = "/nix/store";
 /** QEMU connects NIC n's netdev to 127.0.0.1:(NIC_PORT + n). */
 const NIC_PORT = 7000;
@@ -344,32 +351,6 @@ async function copyPath(base) {
 	copied.add(base);
 }
 
-/**
- * A root file system for the guest at /webrange/image, from entries
- * { path, mode?, data?: Uint8Array, symlink?: string, dir?: true } (paths
- * relative to the image's root, parents before children). Relative links
- * are made absolute within the image, so they resolve when the guest
- * chroots into it (see copyPath on why links must be absolute here).
- */
-function writeImage(FS, entries) {
-	FS.mkdir(IMAGE);
-	for (const e of entries) {
-		const rel = "/" + e.path.replace(/^\/+|\/+$/g, "");
-		if (rel === "/") continue;
-		const path = IMAGE + rel;
-		const parent = path.slice(0, path.lastIndexOf("/"));
-		if (!FS.analyzePath(parent).exists) FS.mkdirTree(parent);
-		if (e.dir) {
-			if (!FS.analyzePath(path).exists) FS.mkdir(path, e.mode ?? 0o755);
-		} else if (e.symlink != null) {
-			FS.symlink(e.symlink.startsWith("/") ? e.symlink : absolute(rel, e.symlink), path);
-		} else {
-			FS.writeFile(path, e.data ?? new Uint8Array(0), { canOwn: true });
-			FS.chmod(path, e.mode ?? 0o644);
-		}
-	}
-}
-
 /** Symlink `target` of the link at `path`, as an absolute normalized path. */
 function absolute(path, target) {
 	const parts = target.startsWith("/") ? [] : path.split("/").slice(1, -1);
@@ -392,6 +373,14 @@ async function boot(opts) {
 		if (!r.ok) throw new Error(`${opts.guest}/${name}: HTTP ${r.status}`);
 		return [name, new Uint8Array(await r.arrayBuffer())];
 	}));
+
+	let disk = null;
+	if (opts.image) {
+		const t = Date.now();
+		const ofs = await OciFs.open(opts.image);
+		disk = await buildExt2(ofs, { freeBytes: IMAGE_FREE, mtime: Math.floor((opts.image.created ?? Date.now()) / 1000) });
+		log(`[image] ${disk.length >> 20} MiB ext2 disk in ${Date.now() - t} ms`);
+	}
 
 	const pty = (stdio = new StdioPty());
 	pty.debug = !!opts.debug;
@@ -423,9 +412,9 @@ async function boot(opts) {
 		"-device", "virtserialport,bus=vs.0,chardev=agent,name=webrange",
 		"-fsdev", "local,id=nix,path=/nix,security_model=none,readonly=on",
 		"-device", "virtio-9p-pci,fsdev=nix,mount_tag=nix,ioeventfd=off",
-		...(opts.image ? [
-			"-fsdev", `local,id=image,path=${IMAGE},security_model=none,readonly=on`,
-			"-device", "virtio-9p-pci,fsdev=image,mount_tag=image,ioeventfd=off",
+		...(disk ? [
+			"-drive", `file=${IMAGE_DISK},format=raw,if=none,id=image,cache=unsafe`,
+			"-device", "virtio-blk-pci,drive=image",
 		] : []),
 		...nicArgs,
 		"-no-reboot",
@@ -444,7 +433,7 @@ async function boot(opts) {
 			for (const [name, bytes] of files) m.FS.writeFile(`${PACK}/${name}`, bytes, { canOwn: true });
 			m.FS.mkdir("/nix");
 			m.FS.mkdir(STORE);
-			if (opts.image) writeImage(m.FS, opts.image.entries);
+			if (disk) m.FS.writeFile(IMAGE_DISK, disk, { canOwn: true });
 			onFs(m);
 		}],
 		onExit: (code) => post({ t: "exited", exit: { code, reason: `QEMU exited (${code})`, kind: "exit" } }),

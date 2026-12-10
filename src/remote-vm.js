@@ -19,9 +19,8 @@ export class RemoteVm {
 	 * @param {string[]} [opts.macs] every NIC's MAC (amd64)
 	 * @param {import("./switch.js").SwitchPort[]} [opts.ports] switch port per NIC (eth0, eth1, ...)
 	 * @param {Record<string,string>} [opts.tools] files for /opt/webrange: name -> URL
-	 * @param {{ entries: object[] }} [opts.image] amd64: a root file system shared at /webrange/image (qemu-worker.js writeImage)
 	 * @param {boolean} [opts.segment] split TSO frames into MTU-sized segments on eth0 (routers; segment.js)
-	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js)
+	 * @param {object} [opts.image] a container image to serve at /webrange/image: { layers, memory?, created? } (oci-fs.js; on amd64 as an ext2 disk, qemu-worker.js)
 	 * @param {boolean} [opts.io] arm64: a writable in-memory file system at /webrange/io the guest writes and the page reads (ioRead; Dockerfile builds)
 	 * @param {(msg: string) => void} [opts.log]
 	 * @param {(stream: {readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>, close(): void}) => void} [opts.onGui]
