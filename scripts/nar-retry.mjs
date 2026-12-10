@@ -3,7 +3,10 @@
 // page with status 200, and a 503 each fail the first try and succeed on a
 // later one made with cache: "reload"; a 404 fails at once with no retry; a
 // NAR that stays bad fails with a message that says what the bytes were.
-// Downloads real NARs from cache.nixos.org (pinned curl's closure).
+// A download that stalls is dropped and tried again. A NAR bigger than
+// 256 MiB (openjdk 21, 407 MB, which fzstd's one-shot decoder garbled)
+// installs, with byte progress while it downloads. Downloads real NARs
+// from cache.nixos.org (pinned curl's closure, and openjdk's).
 //
 //   node scripts/nar-retry.mjs [site-root]      (NODE_USE_ENV_PROXY=1 in the cloud)
 import { spawn } from "node:child_process";
@@ -34,6 +37,7 @@ const scenario = (fault, bad) => page.evaluate(async ([fault, bad]) => {
 	const pins = await (await fetch("/vendor/pins.json")).json();
 	const logs = [];
 	const store = new NixStore((m) => logs.push(m));
+	store.stallMs = 2000;
 	const tries = new Map();
 	const reloads = [];
 	store.narFetch = async (url, init = {}) => {
@@ -55,6 +59,7 @@ const scenario = (fault, bad) => page.evaluate(async ([fault, bad]) => {
 			case "html": return new Response("<!DOCTYPE html><title>captive portal</title>", { headers: { "content-type": "text/html" } });
 			case "503": return new Response("busy", { status: 503 });
 			case "404": return new Response("gone", { status: 404 });
+			case "stall": return new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd])); } }));
 		}
 	};
 	try {
@@ -65,7 +70,7 @@ const scenario = (fault, bad) => page.evaluate(async ([fault, bad]) => {
 	}
 }, [fault, bad]);
 
-for (const fault of ["garbage", "flipped", "short", "html", "503"]) {
+for (const fault of ["garbage", "flipped", "short", "html", "503", "stall"]) {
 	const r = await scenario(fault, 1);
 	check(`${fault} once: installs on a retry`, r.ok && r.kept === r.paths && r.maxTries === 2 && r.reloads.every(Boolean), r.error ?? `${r.paths} paths, ${r.reloads.length} retries`);
 }
@@ -79,6 +84,27 @@ const gone = await scenario("404", 99);
 check("404: fails at once, no retry", !gone.ok && gone.maxTries === 1 && /HTTP 404/.test(gone.error ?? ""), gone.error);
 const clean = await scenario("garbage", 0);
 check("clean: one fetch per path, no retries", clean.ok && clean.maxTries === 1 && clean.logs.length === 0, clean.error ?? "");
+
+// openjdk 21 for aarch64-linux, from the flake's nixpkgs on 2026-12-10: its
+// NAR is 407 MB of zstd, past the 256 MiB where fzstd's one-shot decoder fails.
+const JDK = "/nix/store/2d26jnpmf0x5jrvmyxd98jaa52cj2bdy-openjdk-21.0.13.1+2";
+const big = await page.evaluate(async (jdk) => {
+	const { NixStore } = await import("/src/nix-store.js");
+	const logs = [];
+	const store = new NixStore((m) => logs.push(m));
+	const ticks = [];
+	const t = performance.now();
+	try {
+		const paths = await store.install([jdk], (p) => p.phase === "fetch" && ticks.push([p.done, p.bytes]));
+		return { ok: true, paths: paths.length, secs: (performance.now() - t) / 1000, ticks, logs };
+	} catch (e) {
+		return { ok: false, error: e.message, ticks, logs };
+	}
+}, JDK);
+check("openjdk 21 (407 MB NAR) installs, no retries", big.ok && big.logs.length === 0, big.error ?? `${big.paths} paths in ${big.secs?.toFixed(0)} s ${big.logs.join("; ")}`);
+const last = big.ticks.at(-1) ?? [0, 0];
+const midway = big.ticks.filter(([done, b]) => done === last[0] - 1 && b > 0 && b < last[1]).length;
+check("progress moves while the big NAR downloads", midway >= 3, `${midway} updates before it finished`);
 
 await browser.close();
 console.log(ok ? "PASS" : "FAILED");
