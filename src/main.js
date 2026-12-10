@@ -20,7 +20,8 @@ import { Settings } from "./ui/settings.js";
 import { CtfWindow } from "./ui/ctf-window.js";
 import { ReadmeWindow } from "./ui/readme-window.js";
 import { showMenu } from "./ui/menu.js";
-import { HostNet, usesHelper } from "./hostnet.js";
+import { DEFAULT_HELPER, HelperLink, HostNet, usesHelper } from "./hostnet.js";
+import { LocalDocker, getBackend } from "./local.js";
 import { targetsOf } from "./ansible.js";
 import { parseDocument } from "../vendor/deps/dist/deps.mjs";
 
@@ -116,11 +117,24 @@ class App {
 		for (const n of spec.networks) this.switches.set(n.name, await VirtualSwitch.create(n));
 		// Ansible: the boxes its playbook targets fetch Ansible and run their part at boot (box.js runAnsible).
 		this.ansibleTargets = spec.ansible ? targetsOf(spec, yamlValue) : new Set();
+		// Where container image boxes run: this browser, or Docker on the user's computer (local.js). A preference of this browser.
+		this.backend = getBackend();
 		const boxes = spec.boxes.map((b, i) => new Box(b, i, this));
 		for (const b of boxes) this.boxes.set(b.name, b);
 		for (const b of boxes) await b.connect();
 		for (const sw of this.switches.values()) await sw.ready();
-		// Host LAN and port forwards, through the local helper: only when the config asks.
+		// The local helper: for host LAN and port forwards when the config asks, and for boxes on this computer.
+		const locals = boxes.filter((b) => b.local);
+		if (usesHelper(spec) || locals.length) {
+			this.helper = new HelperLink(spec.helper ?? DEFAULT_HELPER, () => {
+				this.sidebar.renderHost();
+				this.settings.renderHostStatus();
+			});
+		}
+		if (locals.length) {
+			this.local = new LocalDocker(this, this.helper);
+			for (const b of locals) this.local.addBox(b);
+		}
 		if (usesHelper(spec)) {
 			this.hostNet = new HostNet(this, () => {
 				this.sidebar.renderHost();
@@ -208,12 +222,22 @@ class App {
 		this.builds = null;
 		this.hostNet?.stop();
 		this.hostNet = null;
+		this.local?.stop();
+		this.local = null;
+		this.helper?.stop();
+		this.helper = null;
 		this.windows.clear();
 		this.lastWindow.clear();
 		this.boxes.clear();
 		this.switches.clear();
 		fill(this.desktop);
 		await this.start(spec, config);
+	}
+
+	/** Boot the running range's config again (Settings: a new backend for container boxes). */
+	reboot() {
+		const { spec } = parseConfig(this.config);
+		return this.restart(spec, this.config);
 	}
 
 	/** Apply a draft that differs only in packages: install/remove in the running boxes. */

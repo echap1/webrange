@@ -32,6 +32,7 @@ import { MAX_NICS, PALETTE, bytesToBase64, fileBytes, isRouter, joinArgs, nextFr
 import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
 import { DEFAULT_HELPER } from "../hostnet.js";
+import { BACKENDS, getBackend, setBackend } from "../local.js";
 import { ARCHES, normalizeArch } from "../arch.js";
 import { HASH_RE, hashFlag } from "../ctf.js";
 import { netGroup, playbookOf, targetsOf } from "../ansible.js";
@@ -1024,11 +1025,16 @@ export class Settings {
 	renderHostStatus() {
 		const el = this.hostStatusEl;
 		if (!el?.isConnected) return;
-		const hn = this.app.hostNet, st = hn?.link;
+		const hn = this.app.hostNet, st = this.app.helper, local = this.app.local;
+		const d = local?.docker;
+		const waits = [hn && "Host LAN and forwards", local && "boxes on your computer"].filter(Boolean).join(" and ");
 		fill(el,
-			!hn ? h("p", { className: "muted" }, "Not in use: the running range has no host LAN or forwards.")
-				: st.up ? h("p", { className: "ok" }, `Helper connected. Your computer's networks: ${hn.lan.map((c) => c.text).join(", ") || "none found"}; boxes may reach ${st.hello.allow.join(", ") || "nothing"}.`)
-				: h("p", { className: "warn" }, `Helper not connected (${st.error ?? "connecting"}) at ${st.url}. Host LAN and forwards wait for it.`),
+			!st ? h("p", { className: "muted" }, "Not in use: the running range has no host LAN, forwards or boxes on your computer.")
+				: st.up ? h("p", { className: "ok" }, "Helper connected.",
+					hn ? ` Your computer's networks: ${hn.lan.map((c) => c.text).join(", ") || "none found"}; boxes may reach ${st.hello.allow.join(", ") || "nothing"}.` : "")
+				: h("p", { className: "warn" }, `Helper not connected (${st.error ?? "connecting"}) at ${st.url}. ${waits} wait for it.`),
+			st?.up && local && (d?.error ? h("p", { className: "warn" }, `Boxes on your computer: ${d.error}.`)
+				: h("p", { className: "ok" }, `Boxes on your computer: Docker ${d?.version ?? "?"} (${d?.os}/${d?.arch}), running ${[...local.boxes.keys()].join(", ") || "none"}.`)),
 			...hostWarnings(hn).map((w) => h("p", { className: "warn" }, w)));
 	}
 
@@ -1056,6 +1062,7 @@ export class Settings {
 			h("p", { className: "hint" }, "Optional. Run the local helper on your computer (",
 				h("code", {}, "nix run github:echap1/webrange#helper"), " or ", h("code", {}, "node helper/webrange-helper.mjs"),
 				") and boxes can reach your real LAN (Host LAN above, or per box), and ports on your computer can forward into the range. Browsers can't open network connections themselves; the helper does it for the page, only for WebRange pages, and only to your own subnets unless you start it with --allow."),
+			this.backendField(),
 			h("label", { className: "field" }, h("span", {}, "Helper address"),
 				h("input", { value: d.helper ?? "", placeholder: DEFAULT_HELPER, className: "mono", spellcheck: false, oninput: (e) => { d.helper = e.target.value.trim() || undefined; }, onchange: rerender })),
 			(this.hostStatusEl = h("div", { className: "hoststatus" })),
@@ -1072,6 +1079,22 @@ export class Settings {
 				} }, "+ Add forward"),
 				h("small", {}, "localhost:port on your computer reaches To from that box: a port on the box itself, or host:port it can reach. Only programs on your computer can use them.")),
 		);
+	}
+
+	/**
+	 * Where container image boxes run (local.js): a choice of this browser,
+	 * not part of the range (a shared link runs wherever its viewer chose).
+	 */
+	backendField() {
+		const cur = getBackend(), running = this.app.backend;
+		return h("div", { className: "field" }, h("span", {}, "Container boxes run"),
+			h("div", { className: "backends" }, Object.entries(BACKENDS).map(([k, b]) =>
+				h("label", { className: "radio", title: b.doc },
+					h("input", { type: "radio", name: "backend", value: k, checked: cur === k, onchange: () => { setBackend(k); this.render(); } }),
+					h("span", {}, b.label), h("small", {}, ` ${b.doc}`)))),
+			cur !== running && h("p", { className: "warn" }, "Applies when the range restarts. ",
+				h("button", { onclick: () => this.app.reboot() }, "Restart the range now")),
+			h("small", {}, "A choice of this browser, not saved in the range: a shared link runs wherever its viewer picked. Boxes with image: or build: run in Docker on your computer through the helper (below), which needs Docker installed and running; plain boxes and ones Ansible provisions stay in the browser, and both kinds share the range's networks."));
 	}
 
 	// --- Storage ------------------------------------------------------------

@@ -30,6 +30,10 @@ What a range can have:
 - **Your real network, optionally**: with a small helper running on your
   computer, boxes can reach your LAN, and ports on your computer can
   forward into the range.
+- **Boxes on your computer, optionally**: with Docker and the same helper,
+  container image boxes run as real Docker containers at native speed
+  (heavy amd64 services such as a JVM answer in seconds), still on the
+  range's networks with the in-browser boxes.
 - **CTF mode**: a `ctf:` section makes the range a set of challenges, with
   a Challenges window where players submit flags (checked in the page,
   stored as SHA-256 hashes), hints, unlocks and a score.
@@ -55,6 +59,7 @@ switched LAN.
 - [Container images (Docker)](#container-images-docker)
 - [GUI apps and Vulkan](#gui-apps-and-vulkan)
 - [Host LAN and port forwards (local helper)](#host-lan-and-port-forwards-local-helper)
+- [Boxes on your computer (Docker)](#boxes-on-your-computer-docker)
 - [CTF mode](#ctf-mode)
 - [Ansible provisioning](#ansible-provisioning)
 - [Importing other formats](#importing-other-formats)
@@ -819,6 +824,65 @@ default subnets). Chrome may ask to allow a deployed page to reach
 "apps on this device" (Local Network Access); that is the page asking
 for the helper.
 
+## Boxes on your computer (Docker)
+
+Container image boxes (`image:` or `build:`) normally run in the page: an
+arm64 box, or an emulated x86-64 PC for amd64-only images. That needs
+nothing installed, but emulation is slow: a JVM (Solr, Tomcat) or a Python
+web server under gunicorn can take minutes to answer, or never does. If
+you have Docker, the local helper can run those boxes as real Docker
+containers on your computer instead:
+
+1. Start Docker (Docker Desktop, Colima, OrbStack, or the Docker Engine).
+2. Run the helper: `nix run github:echap1/webrange#helper` (or
+   `node helper/webrange-helper.mjs`). It finds Docker through
+   `$DOCKER_HOST` or the usual sockets and says so when it starts.
+3. In **Settings > Networks > Your computer**, set **Container boxes run**
+   to **On your computer (Docker)**, and restart the range.
+
+That choice belongs to your browser, not to the range: a shared link runs
+wherever whoever opens it chose. The sidebar's **Container boxes** line
+shows it and links to the setting.
+
+What changes, and what doesn't:
+
+- **Images and builds** come from your Docker: `docker pull` (your
+  machine's platform; `platform:` still picks one) and `docker build` with
+  BuildKit (the `docker` CLI when it's installed, else the Engine's own
+  builder). Docker's cache makes the second start instant.
+- **Networks stay the range's.** Each range network with a local box gets
+  a Docker bridge network with the same subnet, joined to the page's
+  switch by a small agent container (the *pump*) that carries Ethernet
+  frames both ways over the helper. In-browser and local boxes are on one
+  LAN: same addresses, names, ARP, routing through router boxes on either
+  side, host LAN through the switch, and Wireshark in a box sees it all.
+  The Docker networks get no address on your computer's side, so they
+  can't clash with your LAN and have no way out, like the range's own.
+- **The box is the container**: the image's ENTRYPOINT and CMD (or
+  `command:`), `env:`, `files:` (written in before it starts, owners
+  looked up in the image), `init:` (run after it starts), its hostname
+  and every box's name in `/etc/hosts`. A sidecar agent in the
+  container's network namespace names its interfaces eth0, eth1, ... in
+  the range's order and sets its routes.
+- **Terminals** are `docker exec` shells (bash if the image has it), and
+  **web browser windows** connect from inside the box (its sidecar), so
+  `localhost` is the box.
+- **Not on local boxes**: Nix `packages:` (put the program in the image,
+  e.g. with a `build:`), GUI apps, Ansible (boxes the playbook targets
+  stay in the browser), and `memoryMiB` (containers get what Docker
+  allows). Plain boxes always run in the browser.
+- **Cleanup**: everything the helper starts is labelled and removed when
+  the page closes or reloads, and leftovers of a crashed helper are
+  removed when it next starts.
+
+**Safety.** The same origin rules as above decide which pages may use it,
+and a page can only ask for what WebRange needs: it can't mount your
+files, publish ports, run privileged containers or touch containers it
+didn't start. `--no-docker` turns the feature off. The agent containers
+run `python:3.12-alpine` (`WEBRANGE_AGENT_IMAGE` to use another image
+with Python 3 and busybox's `ip`) with the `NET_ADMIN` and `NET_RAW`
+capabilities, for their network work only.
+
 ## Building, deploying and testing
 
 Dependencies are pinned and fetched by Nix (`flake.nix` + `flake.lock`):
@@ -886,6 +950,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/build.mjs` | Dockerfile builds: an amd64 stage's `RUN` through qemu-user, a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
+| `node scripts/local.mjs` | Boxes on your computer through the real helper and this machine's Docker: a pulled image and a Dockerfile build run as containers while plain boxes stay in the page, all on the range's networks; HTTP and 5 MiB each way between an in-browser box and a container, container to in-browser box and to container, an in-browser box reaching a container through a container router, `files:` owners, hostname and routes, a terminal on a pty, `openTcp` from inside the box (and a refused port), the sidebar and Settings, and every container and network gone when the page closes. | Needs Docker and image pulls (`IMAGE_PREFIX=mirror.gcr.io/library/` and `WEBRANGE_AGENT_IMAGE=mirror.gcr.io/library/python:3.12-alpine` avoid Docker Hub's limit). `HEAVY=1` adds Vulhub's flask/ssti and log4j Solr and times their first answer. About 30 s with images cached. |
 | `node scripts/library.mjs` | Challenge library (an imported Vulhub README becomes `readme:` with absolute picture links): a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
 | `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology, training and provisioning, Vagrant with shell and Ansible provisioners, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags, and imported Ansible projects keep their groups, vars and limit; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
 | `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image, an x86-64 file among its files) runs that image as an amd64 box with `socat` on 5000; `nc` from the attacker gets the challenge's greeting (with its `JAIL_ENV_` variable, in `/app`, on x86_64), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 40 s. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs). |
@@ -945,6 +1010,25 @@ and the guest control channel to the console.
   then gets SYN-ACK, RST or nothing, as a real host would give. Forwards
   run the other way: the helper accepts on 127.0.0.1 and the page opens
   the box's side with `Box.openTcp` (tcpvsock, as browser windows do).
+- **Boxes on your computer** (`src/local.js`, `helper/docker.mjs`,
+  `helper/agent.py`). The same WebSocket carries Docker requests (`d.*`
+  messages); the helper speaks the Engine API on the local socket
+  (hijacked connections for attach and exec). A local box keeps its
+  switch ports, but `LocalDocker` attaches them instead of a worker:
+  frames the bridge sends a port go to the helper (TSO frames segmented,
+  partial checksums finished, one copy of each broadcast per network, and
+  nothing that a local box sent, which Docker already delivered), and
+  frames from Docker enter the switch through the port of the box whose
+  MAC sent them. In Docker, each such network is a bridge with
+  `inhibit_ipv4` (no host address), no masquerade and gateway mode
+  `nat-unprotected` (Docker's internal-network and direct-routing filters
+  would drop routed frames under bridge netfilter); the pump agent sits on
+  all of them with `AF_PACKET` sockets in promiscuous mode. Each box's
+  sidecar agent shares its network namespace: it renames interfaces by
+  MAC, turns off TSO/GSO/checksum offload with `SIOCETHTOOL` (so frames
+  leave whole and checksummed), sets routes with busybox `ip`, and relays
+  TCP (and TLS, with Python's `ssl`) for `openTcp`. Agents speak a framed
+  protocol on their attached stdio: u8 type, u32 id, u32 length.
 - **Range config** (`src/config.js`, `src/range.js`): networks, boxes, IPs,
   colours, memory, Nix packages and an init script per box, as one
   commented YAML file that maps 1:1 onto the range spec. The YAML text

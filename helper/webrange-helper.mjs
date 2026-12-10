@@ -11,6 +11,10 @@
 //
 // No dependencies beyond Node 18+.
 //
+// Boxes on your computer: when Docker runs here, the helper can also run a
+// range's container image boxes as real Docker containers, for pages that
+// choose "Your computer" in Settings (docker.mjs; --no-docker turns it off).
+//
 // Who may use it: only pages whose Origin is local (http://localhost:*,
 // http://127.0.0.1:*, http://[::1]:*) or one given with --origin. Browsers
 // always send Origin on WebSockets and pages can't forge it, so other web
@@ -33,6 +37,10 @@
 //                          {t:"accept", port, id}  a connection to a forwarded port; its id has the top bit set
 //                                                  (the helper's own ids). It stays paused until the page sends resume.
 //   binary, both ways:     u32 id (big-endian), then the bytes (TCP) or one datagram (UDP)
+//   Docker (docker.mjs), page -> helper: {t:"d.pull"|"d.build"|"d.up"|"d.run"|"d.exec"|"d.tcp"|"d.logs"|"d.rm"|"d.down", id, ...}
+//                          {t:"d.resize", id, cols, rows}; helper -> page: {t:"d.res", id, ok|error, ...}  {t:"d.progress", id, ...}
+//                          {t:"d.exited", id, code} (a terminal's command ended)  {t:"d.exit", range, box, code} (a box's container stopped)
+//                          hello carries docker: {version, os, arch} or {error}
 
 import { createServer, STATUS_CODES } from "node:http";
 import { createHash } from "node:crypto";
@@ -40,8 +48,9 @@ import { connect as tcpConnect, createServer as createTcpServer } from "node:net
 import { createSocket } from "node:dgram";
 import { networkInterfaces, platform } from "node:os";
 import { execFile } from "node:child_process";
+import { Docker, DockerSession, AGENT_IMAGE } from "./docker.mjs";
 
-const VERSION = "1";
+const VERSION = "2";
 const MAX_BUFFERED = 1 << 20; // pause sockets while this much waits for the page
 
 // --- Options -------------------------------------------------------------
@@ -55,11 +64,15 @@ function usage(code = 0) {
   --only           allow only the --allow ranges, not this computer's subnets
   --origin URL     also accept pages from URL's origin, e.g. https://range.example.org
                    (repeatable). Local pages (http://localhost:*) are always accepted.
-  --quiet          don't log connections`);
+  --no-docker      don't run boxes in Docker for pages that ask (the "Your computer" backend)
+  --quiet          don't log connections
+
+Docker: found through $DOCKER_HOST or the usual sockets. Agent containers use
+$WEBRANGE_AGENT_IMAGE (default python:3.12-alpine).`);
 	process.exit(code);
 }
 
-const opts = { port: Number(process.env.WEBRANGE_HELPER_PORT ?? 7655), allow: [], origins: [], only: false, quiet: false };
+const opts = { port: Number(process.env.WEBRANGE_HELPER_PORT ?? 7655), allow: [], origins: [], only: false, quiet: false, docker: true };
 for (let i = 2; i < process.argv.length; i++) {
 	const a = process.argv[i], next = () => process.argv[++i] ?? usage(2);
 	if (a === "--port") opts.port = Number(next());
@@ -67,6 +80,7 @@ for (let i = 2; i < process.argv.length; i++) {
 	else if (a === "--origin") opts.origins.push(new URL(next()).origin);
 	else if (a === "--only") opts.only = true;
 	else if (a === "--quiet") opts.quiet = true;
+	else if (a === "--no-docker") opts.docker = false;
 	else if (a === "-h" || a === "--help") usage();
 	else { console.error(`unknown option ${a}`); usage(2); }
 }
@@ -143,7 +157,15 @@ server.listen(opts.port, "127.0.0.1", () => {
 	console.log(`webrange-helper listening on ws://127.0.0.1:${opts.port}/`);
 	console.log(`  boxes may reach: ${allow.map((c) => c.text).join(", ") || "nothing (add --allow CIDR)"}`);
 	console.log(`  pages accepted from: local origins${opts.origins.length ? `, ${opts.origins.join(", ")}` : ""}`);
+	if (!docker) return console.log("  boxes on this computer: off (--no-docker)");
+	docker.check().then(async (st) => {
+		if (st.error) return console.log(`  boxes on this computer: ${st.error}; pages will be told when they ask`);
+		const n = await docker.cleanup();
+		console.log(`  boxes on this computer: Docker ${st.version} (${st.os}/${st.arch}) at ${st.endpoint}${n ? `; removed ${n} leftover container(s)/network(s)` : ""}`);
+	});
 });
+
+const docker = opts.docker ? new Docker() : null;
 
 function log(msg) {
 	if (!opts.quiet) console.log(`${new Date().toISOString().slice(11, 19)} ${msg}`);
@@ -167,7 +189,15 @@ class Session {
 		sock.on("close", () => this.teardown());
 		sock.on("error", () => this.teardown());
 		log(`page connected from ${origin}`);
-		this.sendJson({ t: "hello", v: 1, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text) });
+		this.docker = docker ? new DockerSession(docker, this) : null;
+		// Docker may have started (or stopped) since the helper did: ask for each page.
+		(docker ? docker.check() : Promise.resolve({ error: "off (the helper runs with --no-docker)" })).then((st) => {
+			this.sendJson({ t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st, agentImage: AGENT_IMAGE });
+		});
+	}
+
+	log(msg) {
+		log(msg);
 	}
 
 	// Frames in.
@@ -234,8 +264,9 @@ class Session {
 	teardown() {
 		if (this.torn) return;
 		this.torn = this.closed = true;
-		for (const c of this.conns.values()) c.kind === "tcp" ? c.s.destroy() : c.s.close();
+		for (const c of this.conns.values()) c.kind === "tcp" ? c.s.destroy() : c.kind === "udp" ? c.s.close() : c.close?.();
 		for (const l of this.listeners.values()) l.close();
+		this.docker?.teardown();
 		this.listeners.clear();
 		if (this.conns.size || !opts.quiet) log(`page from ${this.origin} went away (${this.conns.size} connection(s) closed)`);
 		this.conns.clear();
@@ -255,21 +286,26 @@ class Session {
 			const c = this.conns.get(payload.readUInt32BE(0));
 			if (!c) return;
 			const data = payload.subarray(4);
-			if (c.kind === "tcp") c.s.write(data);
+			if (c.kind === "x") c.write(data);
+			else if (c.kind === "tcp") c.s.write(data);
 			else c.s.send(data);
 			return;
 		}
 		let m;
 		try { m = JSON.parse(payload.toString()); } catch { return; }
 		const id = m.id >>> 0;
+		if (typeof m.t === "string" && m.t.startsWith("d.")) {
+			if (!this.docker) return this.sendJson({ t: "d.res", id, error: "the helper runs with --no-docker" });
+			return void this.docker.message(m);
+		}
 		switch (m.t) {
 			case "tcp": return this.openTcp(id, String(m.host), Number(m.port));
 			case "udp": return this.openUdp(id, String(m.host), Number(m.port));
 			case "ping": return this.ping(id, String(m.host));
 			case "listen": return this.listen(Number(m.port));
 			case "unlisten": { const l = this.listeners.get(Number(m.port)); l?.close(); this.listeners.delete(Number(m.port)); return; }
-			case "end": { const c = this.conns.get(id); if (c?.kind === "tcp") c.s.end(); return; }
-			case "close": { const c = this.conns.get(id); if (!c) return; this.conns.delete(id); c.kind === "tcp" ? c.s.destroy() : c.s.close(); return; }
+			case "end": { const c = this.conns.get(id); if (c?.kind === "tcp") c.s.end(); else c?.end?.(); return; }
+			case "close": { const c = this.conns.get(id); if (!c) return; this.conns.delete(id); c.kind === "tcp" ? c.s.destroy() : c.kind === "udp" ? c.s.close() : c.close?.(); return; }
 			case "pause": { const c = this.conns.get(id); if (c?.kind === "tcp") { c.pausedByPage = true; c.s.pause(); } return; }
 			case "resume": { const c = this.conns.get(id); if (c?.kind === "tcp") { c.pausedByPage = false; if (!c.pausedByUs) c.s.resume(); } return; }
 		}

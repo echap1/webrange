@@ -93,8 +93,8 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 .progress small { color: var(--dim); font-size: 11px; }
 .progress .buildout { margin: 4px 0 0; padding: 4px 6px; max-height: 5.5em; overflow: hidden; white-space: pre-wrap; word-break: break-all; font: 10px/1.35 var(--mono, monospace); color: var(--dim); background: rgba(127, 127, 127, 0.08); border-radius: 4px; }
 .empty, .hint { color: var(--dim); font-style: italic; margin: 6px 0; }
-.storeline, .hostline { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px; }
-.storeline span:nth-child(2), .hostline span:nth-child(2) { flex: 1; }
+.storeline, .hostline, .backendline { display: flex; align-items: center; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line); color: var(--dim); font-size: 12px; }
+.storeline span:nth-child(2), .hostline span:nth-child(2), .backendline span:nth-child(2) { flex: 1; }
 .led { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .led.ok { background: var(--ok); } .led.meh { background: var(--warn); } .led.warn { background: var(--bad); }
 .ok { color: var(--ok); } .warn { color: var(--warn); }
@@ -391,10 +391,15 @@ dialog.settings .problems .link { padding: 0 2px; font-family: ui-monospace, mon
 .lanctl select { min-width: 0; }
 .hostsec { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 6px; }
 .hostsec .field { margin-top: 10px; }
+.backends { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+.backends label.radio { display: block; font-weight: normal; }
+.backends label.radio input { margin: 0 6px 0 0; vertical-align: -2px; }
+.backends label.radio small { color: var(--muted, #868e96); }
 .hoststatus p { margin: 8px 0; }
 table.fwds input[type=number] { width: 90px; }
 .hostline .led { flex: none; }
-.hostline[hidden] { display: none; }
+.hostline[hidden], .backendline[hidden] { display: none; }
+.backendline .led.off { background: var(--dim); }
 
 /* --- CTF: the Challenges window and the top bar's button ----------- */
 #ctf { border-color: #e8590c; }

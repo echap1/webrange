@@ -226,7 +226,7 @@
       '';
 
       helperFor = pkgs: pkgs.writeShellScriptBin "webrange-helper" ''
-        exec ${pkgs.nodejs_24}/bin/node ${./helper/webrange-helper.mjs} "$@"
+        exec ${pkgs.nodejs_24}/bin/node ${./helper}/webrange-helper.mjs "$@"
       '';
 
       serveFor = pkgs: root: pkgs.writeShellScriptBin "webrange-serve" ''
