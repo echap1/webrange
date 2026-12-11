@@ -138,6 +138,7 @@ jobs:
         with: { pattern: "*-x86_64", path: dist, merge-multiple: true }
       - name: The bundled QEMU runs
         shell: bash
+        timeout-minutes: 3
         run: |
           mkdir q && tar -xzf dist/qemu-windows-x86_64.tar.gz -C q
           q/qemu/qemu-system-x86_64.exe --version

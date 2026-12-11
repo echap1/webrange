@@ -30,5 +30,7 @@ for f in /ucrt64/share/qemu/*; do
 	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png) ;; *) cp -a "$f" "$b/share/" ;; esac
 done
 pacman -Q mingw-w64-ucrt-x86_64-qemu > "$b/VERSION"
+# It must run from the bundle alone, with only Windows' own DLLs besides.
+(cd "$b" && PATH=/c/Windows/System32:/c/Windows timeout 60 ./qemu-system-x86_64.exe --version && PATH=/c/Windows/System32:/c/Windows timeout 60 ./qemu-img.exe --version)
 tar -C "$(dirname "$b")" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
