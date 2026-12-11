@@ -62,7 +62,7 @@ export class Sidebar {
 				state: h("span", { className: "pill" }),
 				ip: h("small", { title: box.nics.map((c, i) => `eth${i} ${c.ip} (${c.net})`).join("\n") }, box.nic ? box.nic.ip + (box.nics.length > 1 ? ` +${box.nics.length - 1}` : "") : "offline"),
 			};
-			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => this.select(box), ondblclick: () => this.app.newWindow(box) },
+			tab.el = h("button", { className: "boxtab", role: "tab", style: { "--vm": box.color }, onclick: () => (this.app.mobile?.on ? this.app.mobile.openBox(box) : this.select(box)), ondblclick: () => this.app.newWindow(box) },
 				h("span", { className: "swatch" }),
 				h("span", { className: "who" }, h("b", {}, box.name), tab.ip),
 				tab.state,

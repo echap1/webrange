@@ -39,9 +39,13 @@ export function dragBy(handle, el, onEnd) {
 
 let zTop = 10;
 
+/** Told of every raise(el): the phone layout (mobile.js) shows the window last raised. */
+export const raiseHooks = new Set();
+
 /** Bring a desktop window (terminal or Settings) to the front: they share one stacking order. */
 export function raise(el) {
 	if (el.style.zIndex != zTop) el.style.zIndex = ++zTop;
+	for (const fn of raiseHooks) fn(el);
 }
 
 /** el.replaceChildren(...kids), skipping null/false/undefined (for `cond && h(...)`). */
