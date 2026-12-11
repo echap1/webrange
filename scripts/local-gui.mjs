@@ -13,12 +13,17 @@
 // (not a black window) and captures pings from an in-browser box, and that
 // closing a window ends the app.
 //
+// ENGINE=vm runs them in the helper's own VM instead (WEBRANGE_ENGINE_URL,
+// WEBRANGE_QEMU as for scripts/local.mjs).
+//
 // Wireshark's x86_64 closure is about 400 MB of NARs: NO_WIRESHARK=1 skips it.
 // Needs Docker and the internet (images, cache.nixos.org). IMAGE_PREFIX and
 // WEBRANGE_AGENT_IMAGE as for scripts/local.mjs. Screenshots go to SHOT.
 //   node scripts/local-gui.mjs [site-root]
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
@@ -73,7 +78,31 @@ boxes:
 
 const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "chromium", headless: true });
 const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-await page.addInitScript(() => { try { localStorage.setItem("webrange.backend", "local"); } catch {} });
+const VM = process.env.ENGINE === "vm";
+await page.addInitScript((vm) => {
+	try {
+		localStorage.setItem("webrange.backend", "local");
+		localStorage.setItem("webrange.engine", vm ? "vm" : "docker");
+	} catch {}
+}, VM);
+// The VM's Docker for the docker CLI: its forwarded port (the helper's log) and token (its config disk), as in local.mjs.
+let dockerEnv = process.env;
+const vmDocker = () => {
+	const p = /127\.0\.0\.1:(\d+)-:2375/.exec(helperLog.join(""))?.[1];
+	const home = process.env.WEBRANGE_HOME ?? join(process.env.XDG_DATA_HOME ?? join(process.env.HOME, ".local", "share"), "webrange");
+	const token = /token=(\w+)/.exec(readFileSync(join(home, "vm", "config.img"), "latin1"))?.[1];
+	const dir = mkdtempSync(join(tmpdir(), "wr-docker-"));
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ HttpHeaders: { "X-Webrange-Token": token } }));
+	dockerEnv = { ...process.env, DOCKER_HOST: `tcp://127.0.0.1:${p}`, DOCKER_CONFIG: dir };
+};
+/** A docker CLI listing, or null when that Docker doesn't answer (the helper's VM may stop once the page goes). */
+const docker = (...args) => {
+	try {
+		return execFileSync("docker", args, { env: dockerEnv, stdio: ["ignore", "pipe", "ignore"] }).toString().trim().split("\n").filter(Boolean);
+	} catch {
+		return null;
+	}
+};
 page.on("console", (m) => (m.type() === "error" || m.type() === "warning") && console.log(`[page ${m.type()}]`, m.text()));
 page.on("pageerror", (e) => console.log("[pageerror]", e.message));
 
@@ -107,6 +136,7 @@ const frag = await (async () => {
 })();
 await page.goto(`http://localhost:${port}/#${frag}`);
 await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 40 * 60_000, polling: 1000 });
+if (VM) vmDocker();
 const states = await page.evaluate(() => Object.fromEntries([...window.webrange.boxes].map(([n, b]) => [n, `${b.state}${b.local ? " local" : ""}${b.error ? ` (${b.error})` : ""}`])));
 check(`range up in ${((Date.now() - t0) / 1000).toFixed(0)} s`, states.desk === "running local" && states.user === "running local", JSON.stringify(states));
 const pk = await page.evaluate(() => Object.fromEntries(["desk", "user"].map((n) => [n, Object.fromEntries([...window.webrange.boxes.get(n).packages].map(([p, s]) => [p, s.state + (s.error ? ` ${s.error}` : "")]))])));
@@ -183,14 +213,14 @@ if (wireshark) {
 }
 
 // Leaving the page removes the containers (and the GUI volumes with them).
-const vols0 = execFileSync("docker", ["volume", "ls", "-q"]).toString().trim().split("\n").filter(Boolean).length;
+const vols0 = docker("volume", "ls", "-q")?.length ?? 0;
 await page.goto("about:blank");
 let left = 1;
 for (let i = 0; i < 30 && left; i++) {
 	await new Promise((r) => setTimeout(r, 500));
-	left = execFileSync("docker", ["ps", "-aq", "--filter", "label=dev.webrange.helper"]).toString().trim().split("\n").filter(Boolean).length;
+	left = docker("ps", "-aq", "--filter", "label=dev.webrange.helper")?.length ?? 0;
 }
-const vols1 = execFileSync("docker", ["volume", "ls", "-q"]).toString().trim().split("\n").filter(Boolean).length;
+const vols1 = docker("volume", "ls", "-q")?.length ?? 0;
 check("closing the page removes the containers and their GUI volumes", !left && vols1 <= vols0 - 2, `${left} containers left, volumes ${vols0} -> ${vols1}`);
 await browser.close();
 if (!ok) console.log(helperLog.join("").split("\n").slice(-30).join("\n"));
