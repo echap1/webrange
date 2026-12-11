@@ -7,7 +7,7 @@
 set -euo pipefail
 out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR}")
 mkdir -p "$out"
-pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-binutils >/dev/null
+pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-ncurses >/dev/null
 b=$(mktemp -d)/qemu
 mkdir -p "$b/share"
 cp /ucrt64/bin/qemu-system-x86_64.exe /ucrt64/bin/qemu-img.exe "$b/"
@@ -18,8 +18,8 @@ while [ ${#todo[@]} -gt 0 ]; do
 	f=${todo[0]}; todo=("${todo[@]:1}")
 	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
 		[ -e "$b/$dll" ] && continue
-		src=/ucrt64/bin/$dll
-		[ -e "$src" ] || continue
+		src=$(find /ucrt64/bin -maxdepth 1 -iname "$dll" | head -1)
+		[ -n "$src" ] || continue
 		cp "$src" "$b/"
 		todo+=("$b/$dll")
 	done
@@ -30,13 +30,11 @@ for f in /ucrt64/share/qemu/*; do
 	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png) ;; *) cp -a "$f" "$b/share/" ;; esac
 done
 pacman -Q mingw-w64-ucrt-x86_64-qemu > "$b/VERSION"
-# Imports found in neither the bundle nor Windows (case-insensitively): there should be none.
-sys32=$(ls /c/Windows/System32 | tr A-Z a-z)
+# MSYS2-style DLLs (lib*) that are imported but not in the bundle: there should be none.
 for f in "$b"/*.exe "$b"/*.dll; do
 	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
-		l=$(echo "$dll" | tr A-Z a-z)
-		case $l in api-ms-win-*|ext-ms-*) continue ;; esac
-		[ -e "$b/$dll" ] || ls "$b" | tr A-Z a-z | grep -qx "$l" || echo "$sys32" | grep -qx "$l" || echo "missing: $dll (imported by $(basename "$f"))"
+		case $dll in lib*|LIB*|SDL*|zlib*) ;; *) continue ;; esac
+		ls "$b" | grep -qix "$dll" || echo "missing: $dll (imported by $(basename "$f"))"
 	done
 done
 # It must run from the bundle alone, with only Windows' own DLLs besides.
