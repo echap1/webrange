@@ -290,7 +290,11 @@ export class NixStore {
 		const d = await this.dir.getDirectoryHandle(base, { create: true });
 		for (const [i, bytes] of files.entries()) {
 			const w = await (await d.getFileHandle(fileName(i), { create: true })).createWritable();
-			await w.write(bytes);
+			// bytes is a view into the whole NAR. Safari's write() of a view
+			// stores the start of its buffer instead (iPhone boxes got the NAR's
+			// header as every program: "syntax error", "invalid ELF header");
+			// a Blob of the view holds exactly its bytes in every browser.
+			await w.write(new Blob([bytes]));
 			await w.close();
 		}
 		const w = await (await d.getFileHandle(MANIFEST, { create: true })).createWritable();
