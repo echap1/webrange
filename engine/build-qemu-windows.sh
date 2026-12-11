@@ -31,6 +31,6 @@ for f in /ucrt64/share/qemu/*; do
 done
 pacman -Q mingw-w64-ucrt-x86_64-qemu > "$b/VERSION"
 # It must run from the bundle alone, with only Windows' own DLLs besides.
-(cd "$b" && PATH=/c/Windows/System32:/c/Windows timeout 60 ./qemu-system-x86_64.exe --version && PATH=/c/Windows/System32:/c/Windows timeout 60 ./qemu-img.exe --version)
+(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-img.exe --version)
 tar -C "$(dirname "$b")" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
