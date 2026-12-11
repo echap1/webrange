@@ -22,6 +22,8 @@ curl -fsSL -o "$work/setup.exe" "$url"
 sz=$(command -v 7z || command -v 7z.exe || echo "/c/Program Files/7-Zip/7z.exe")
 "$sz" x -y -o"$work/x" "$work/setup.exe" >/dev/null
 b=$work/qemu
+ls "$work/x"
+find "$work/x" -iname 'libcrypto*' -o -iname 'libssl*' -o -iname '*.dll' -path '*/*/*' | head -40
 mkdir -p "$b/share"
 cp "$work/x/qemu-system-x86_64.exe" "$work/x/qemu-img.exe" "$work"/x/*.dll "$b/"
 for f in "$work"/x/share/*; do
