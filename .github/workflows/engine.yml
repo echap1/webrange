@@ -62,6 +62,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: engine/build-qemu-windows.sh out
+      - name: The bundle runs on its own
+        timeout-minutes: 4
+        run: |
+          mkdir chk && tar -xzf out/qemu-windows-x86_64.tar.gz -C chk
+          pip install -q pefile
+          python engine/check-qemu-windows.py chk/qemu
       - uses: actions/upload-artifact@v4
         with: { name: qemu-windows-x86_64, path: out/*, compression-level: 0 }
 
@@ -137,11 +143,11 @@ jobs:
         with: { pattern: "*-x86_64", path: dist, merge-multiple: true }
       - name: The bundled QEMU runs
         shell: bash
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           mkdir q && tar -xzf dist/qemu-windows-x86_64.tar.gz -C q
-          q/qemu/qemu-system-x86_64.exe --version
-          q/qemu/qemu-img.exe --version
+          pip install -q pefile
+          python engine/check-qemu-windows.py q/qemu
       - run: node scripts/vm.mjs
         env:
           WEBRANGE_ENGINE_URL: "${{ github.workspace }}\\dist"

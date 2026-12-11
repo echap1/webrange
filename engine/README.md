@@ -12,6 +12,7 @@ Docker on the computer. See the main README's *Boxes on your computer*.
 | `proxy/` | `webrange-engine`: the VM's Docker API on TCP and vsock, refusing connections without the boot's token (and anything with an `Origin`), plus `/webrange/build` (BuildKit builds with the VM's CLI) and `/webrange/shutdown`. |
 | `build-qemu-linux.sh` | A QEMU that runs on any Linux: Alpine's, its libraries and musl loader. |
 | `build-qemu-windows.sh` | A QEMU for Windows without WSL2: the qemu.weilnetz.de build, unpacked from its installer. |
+| `check-qemu-windows.py` | CI check that the Windows QEMU bundle has every DLL it loads and answers `--version`. |
 
 CI (`.github/workflows/engine.yml`) builds all of it on x86-64 and arm64,
 boots it with `scripts/vm.mjs` on Linux (KVM, software CPU, arm64) and
