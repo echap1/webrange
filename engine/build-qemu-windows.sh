@@ -6,7 +6,7 @@
 # Run on Windows in Git Bash (CI: windows runner), with 7-Zip on PATH.
 #
 #   engine/build-qemu-windows.sh OUTDIR [installer-url]
-set -euo pipefail
+set -euxo pipefail
 out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR [installer-url]}")
 mkdir -p "$out"
 base=https://qemu.weilnetz.de/w64
