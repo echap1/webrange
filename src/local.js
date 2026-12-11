@@ -311,7 +311,7 @@ export class LocalDocker {
 			});
 		});
 		answer.catch((e) => (failed = e));
-		link.json({ t: "d.nix-put", id });
+		this.send({ t: "d.nix-put", id });
 		// Headers and small files gathered into messages of about NIX_CHUNK.
 		const buf = new Uint8Array(NIX_CHUNK);
 		let fill = 0;
