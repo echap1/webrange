@@ -365,6 +365,8 @@ class TermTab {
 	}
 
 	input(d) {
+		// The phone layout's latched Ctrl/Alt (mobile.js) applies to what the on-screen keyboard types.
+		d = this.win?.app.mobile?.modify(d) ?? d;
 		if (this.pty) this.pty.write(d);
 		else if (!this.ended) this.pending.push(d);
 	}

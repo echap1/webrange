@@ -236,6 +236,11 @@ class GuiWindow {
 		this.el.classList.toggle("max", this.maximized);
 		this.el.classList.toggle("fs", w.fullscreen);
 		this.el.hidden = w.minimized;
+		// The phone layout (ui/mobile.js) shows one window at a time, filling the page.
+		if (!this.maximized && !this.autoMax && this.gui.app.mobile?.on) {
+			this.autoMax = true;
+			this.toggleMax();
+		}
 		if (!this.maximized) this.fit();
 		else this.body.style.width = this.body.style.height = "";
 		if (entry?.focused) this.focus(false);

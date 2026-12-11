@@ -20,6 +20,7 @@ import { Settings } from "./ui/settings.js";
 import { CtfWindow } from "./ui/ctf-window.js";
 import { ReadmeWindow } from "./ui/readme-window.js";
 import { showMenu } from "./ui/menu.js";
+import { MobileShell } from "./ui/mobile.js";
 import { pickFiles, showUpload } from "./ui/upload.js";
 import { DEFAULT_HELPER, HelperLink, HostNet, usesHelper } from "./hostnet.js";
 import { LocalDocker, getBackend, runsLocally } from "./local.js";
@@ -75,6 +76,8 @@ class App {
 		this.images = await ImageStore.open({ log: (m) => console.warn(m) });
 		this.sidebar = new Sidebar($("#sidebar"), this);
 		this.settings = new Settings(this);
+		// Phones: one window at a time, the sidebar as a drawer (ui/mobile.js).
+		this.mobile = new MobileShell(this);
 		$("#settings").onclick = () => this.openSettings();
 		$("#ctf").onclick = () => this.ctfWin?.toggle();
 		$("#readme").onclick = () => this.readmeWin?.toggle();
@@ -159,6 +162,8 @@ class App {
 		this.readmeWin = null;
 		this.setReadme(spec.readme);
 		boxes.forEach((b, i) => this.newWindow(b, { geo: this.tileGeo(i) }));
+		// On a phone, the first box's terminal is the one in front.
+		if (this.mobile.on) [...this.windows][0]?.focus(false);
 		await Promise.allSettled(boxes.map((b) => b.ready));
 		if (gen !== this.generation) return;
 		const failed = boxes.filter((b) => b.state === "failed");
