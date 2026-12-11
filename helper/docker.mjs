@@ -131,30 +131,6 @@ export class Docker {
 		});
 	}
 
-	/** A request whose body is a stream (`body.pipe`); resolves { status, body: Buffer } like req(). */
-	send(method, path, body, headers = {}) {
-		return new Promise((resolve, reject) => {
-			const r = request({ ...this.ep, method, path, headers }, (res) => {
-				const parts = [];
-				res.on("data", (d) => parts.push(d));
-				res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
-				res.on("error", reject);
-			});
-			r.on("error", reject);
-			body.on("error", (e) => r.destroy(e));
-			body.pipe(r);
-		});
-	}
-
-	/** A request whose answer is a stream: resolves the response (status, headers, readable). */
-	open(method, path) {
-		return new Promise((resolve, reject) => {
-			const r = request({ ...this.ep, method, path }, resolve);
-			r.on("error", reject);
-			r.end();
-		});
-	}
-
 	/** A hijacked connection (attach, exec start): resolves the raw socket. */
 	hijack(path, body) {
 		return new Promise((resolve, reject) => {
@@ -189,6 +165,35 @@ export class Docker {
 		}
 	}
 
+	/** http.request options (through opts() where this Docker has it: the helper's VM wants its token on every request). */
+	streamOpts(method, path, headers = {}) {
+		return this.opts ? this.opts(method, path, headers) : { ...this.ep, method, path, headers };
+	}
+
+	/** A request whose body is a stream (`body.pipe`); resolves { status, body: Buffer } like req(). */
+	send(method, path, body, headers = {}) {
+		return new Promise((resolve, reject) => {
+			const r = request(this.streamOpts(method, path, headers), (res) => {
+				const parts = [];
+				res.on("data", (d) => parts.push(d));
+				res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
+				res.on("error", reject);
+			});
+			r.on("error", reject);
+			body.on("error", (e) => r.destroy(e));
+			body.pipe(r);
+		});
+	}
+
+	/** A request whose answer is a stream: resolves the response (status, headers, readable). */
+	open(method, path) {
+		return new Promise((resolve, reject) => {
+			const r = request(this.streamOpts(method, path), resolve);
+			r.on("error", reject);
+			r.end();
+		});
+	}
+
 	/** Remove what an earlier helper run left behind (it can't be in use: that helper is gone). */
 	async cleanup() {
 		const f = encodeURIComponent(JSON.stringify({ label: [LABEL] }));
@@ -214,8 +219,9 @@ function demux(sock, fn) {
 	});
 }
 
-/** A tar of files: [{ path, data: Buffer, mode, uid, gid, link? }] (ustar, long names as GNU 'L' entries; `link`: a symlink to it, `dir`: a directory). */
-function tarOf(files) {
+/** A tar of files: [{ path, data: Buffer, mode, uid, gid }] (ustar, long names as GNU 'L' entries). */
+export function tarOf(files) {
+	// Also { path, link } (a symlink, long targets as GNU 'K' entries) and { path, dir: true }.
 	const blocks = [];
 	const header = (name, size, mode, uid, gid, type, link = "") => {
 		const h = Buffer.alloc(512);
