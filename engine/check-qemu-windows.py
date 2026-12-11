@@ -42,6 +42,8 @@ while todo:
             print(f"MISSING {dll} (needed by {name})")
             bad = 1
 print(f"{len(seen)} files checked for DLLs")
+if bad:
+    sys.exit(1)  # running it would only hang on the loader's error box
 
 ctypes.windll.kernel32.SetErrorMode(0x8003)  # no GP fault / critical error / open-file boxes
 for exe in ("qemu-img.exe", "qemu-system-x86_64.exe"):

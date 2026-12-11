@@ -55,19 +55,14 @@ jobs:
   qemu-windows:
     name: QEMU for Windows
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      # Tries recent installers newest first; each is checked by check-qemu-windows.py.
       - run: engine/build-qemu-windows.sh out
-      - name: The bundle runs on its own
-        timeout-minutes: 4
-        run: |
-          mkdir chk && tar -xzf out/qemu-windows-x86_64.tar.gz -C chk
-          pip install -q pefile
-          python engine/check-qemu-windows.py chk/qemu
       - uses: actions/upload-artifact@v4
         with: { name: qemu-windows-x86_64, path: out/*, compression-level: 0 }
 
