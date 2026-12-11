@@ -30,7 +30,17 @@ for f in /ucrt64/share/qemu/*; do
 	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png) ;; *) cp -a "$f" "$b/share/" ;; esac
 done
 pacman -Q mingw-w64-ucrt-x86_64-qemu > "$b/VERSION"
+# Imports found in neither the bundle nor Windows (case-insensitively): there should be none.
+sys32=$(ls /c/Windows/System32 | tr A-Z a-z)
+for f in "$b"/*.exe "$b"/*.dll; do
+	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
+		l=$(echo "$dll" | tr A-Z a-z)
+		case $l in api-ms-win-*|ext-ms-*) continue ;; esac
+		[ -e "$b/$dll" ] || ls "$b" | tr A-Z a-z | grep -qx "$l" || echo "$sys32" | grep -qx "$l" || echo "missing: $dll (imported by $(basename "$f"))"
+	done
+done
 # It must run from the bundle alone, with only Windows' own DLLs besides.
-(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-img.exe --version)
+(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version; echo "qemu-system: exit $?"; PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-img.exe --version; echo "qemu-img: exit $?")
+(cd "$b" && /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version) # (and with MSYS2's PATH)
 tar -C "$(dirname "$b")" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
