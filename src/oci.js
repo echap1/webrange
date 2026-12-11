@@ -487,7 +487,7 @@ export class ImageStore {
 			try {
 				const dir = await this.layersDir.getDirectoryHandle(hex, { create: true });
 				const w = await (await dir.getFileHandle(LAYER_TAR, { create: true })).createWritable();
-				await w.write(tar);
+				await w.write(new Blob([tar])); // a Blob: Safari writes a view's whole buffer (nix-store.js writeOpfs)
 				await w.close();
 				const m = await (await dir.getFileHandle(LAYER_MANIFEST, { create: true })).createWritable();
 				await m.write(JSON.stringify(manifest));
