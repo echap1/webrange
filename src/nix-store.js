@@ -288,6 +288,20 @@ export class NixStore {
 		await w.close();
 	}
 
+	/**
+	 * A store path as this store keeps it (store-layout.js): { manifest,
+	 * file(n) -> Promise<Uint8Array> }, for sending it elsewhere (boxes on
+	 * your computer, local.js).
+	 */
+	async readPath(base) {
+		const m = this.memory.get(base);
+		if (m) return { manifest: m.manifest, file: async (n) => new Uint8Array(m.files[n]) };
+		if (!this.dir) throw new Error(`${base} is not in the Nix store`);
+		const d = await this.dir.getDirectoryHandle(base);
+		const manifest = JSON.parse(await (await (await d.getFileHandle(MANIFEST)).getFile()).text());
+		return { manifest, file: async (n) => new Uint8Array(await (await (await d.getFileHandle(fileName(n))).getFile()).arrayBuffer()) };
+	}
+
 	/** What the store holds, for the UI: { mode, persisted, paths, usage, quota }. */
 	async info() {
 		let paths = this.memory.size;

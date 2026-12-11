@@ -179,6 +179,88 @@ export class LocalDocker {
 		port.send(finishPartial(f.slice()));
 	}
 
+	/**
+	 * Make the helper's Nix volume hold these store paths (a closure the
+	 * page's store has): asks which it lacks, then streams those from the
+	 * page's store. Paths are sent once per computer (the volume keeps them)
+	 * and once at a time (boxes wanting the same path wait for one upload).
+	 * onProgress({ done, total, bytes, totalBytes }) as they go.
+	 */
+	async nixUpload(store, storePaths, onProgress = () => {}) {
+		const nix = (this.link.nix ??= new Map());
+		const bases = [...new Set(storePaths.map((p) => p.slice(NIX_STORE.length).split("/")[0]))];
+		const ask = bases.filter((b) => !nix.has(b));
+		if (ask.length) {
+			const { missing } = await this.call({ t: "d.nix-missing", paths: ask });
+			for (const b of ask) if (!missing.includes(b)) nix.set(b, Promise.resolve());
+			if (missing.length) {
+				const p = this.nixSend(store, missing, onProgress);
+				for (const b of missing) nix.set(b, p);
+				p.catch(() => {
+					for (const b of missing) if (nix.get(b) === p) nix.delete(b);
+				});
+			}
+		}
+		await Promise.all(bases.map((b) => nix.get(b)));
+	}
+
+	/** Stream store paths to the helper's volume, in batches of about NIX_BATCH. */
+	async nixSend(store, bases, onProgress) {
+		const sizes = await Promise.all(bases.map(async (b) => (await store.readPath(b)).manifest.entries.reduce((n, e) => n + (e.s ?? 0) + 512, 0)));
+		const totalBytes = sizes.reduce((a, b) => a + b, 0);
+		let bytes = 0, done = 0;
+		onProgress({ done, total: bases.length, bytes, totalBytes });
+		for (let i = 0; i < bases.length;) {
+			const batch = [];
+			for (let n = 0; i < bases.length && (!batch.length || n + sizes[i] <= NIX_BATCH); i++) {
+				batch.push(bases[i]);
+				n += sizes[i];
+			}
+			await this.nixPutBatch(store, batch, (n) => {
+				bytes += n;
+				onProgress({ done, total: bases.length, bytes, totalBytes });
+			});
+			done += batch.length;
+			onProgress({ done, total: bases.length, bytes, totalBytes });
+		}
+	}
+
+	/** One archive of store paths to the helper (d.nix-put): its bytes on a stream id, then end; resolves when Docker has unpacked it. */
+	async nixPutBatch(store, bases, onBytes) {
+		const link = this.link;
+		const id = link.nextId++ & 0x7fffffff;
+		let failed = null;
+		const answer = new Promise((resolve, reject) => {
+			link.conns.set(id, {
+				res: (m) => (m.error ? reject(new Error(m.error)) : resolve()),
+				close: (why) => reject(new Error(why ?? "the helper went away")),
+			});
+		});
+		answer.catch((e) => (failed = e));
+		link.json({ t: "d.nix-put", id });
+		// Headers and small files gathered into messages of about NIX_CHUNK.
+		const buf = new Uint8Array(NIX_CHUNK);
+		let fill = 0;
+		const flush = async () => {
+			if (!fill) return;
+			while (link.backlog > NIX_BACKLOG && !failed) await new Promise((r) => setTimeout(r, 20));
+			if (failed) throw failed;
+			link.data(id, buf.subarray(0, fill));
+			onBytes(fill);
+			fill = 0;
+		};
+		for (const base of [...bases, null]) {
+			for await (const piece of base ? storePathTar(store, base) : [new Uint8Array(1024)]) {
+				if (fill + piece.length > NIX_CHUNK) await flush();
+				buf.set(piece, fill);
+				fill += piece.length;
+			}
+		}
+		await flush();
+		link.json({ t: "end", id });
+		await answer;
+	}
+
 	/** Remove the range's containers and networks (a restart, or the page going on to another range). */
 	stop() {
 		this.link.onBoxExit = null;
@@ -188,42 +270,99 @@ export class LocalDocker {
 	}
 }
 
+const NIX_STORE = "/nix/store/";
+/** Where the helper marks a store path its Nix volume holds whole (helper/docker.mjs NIX_OK). */
+const NIX_OK = ".webrange-ok";
+/** Tar data to the helper is sent in pieces of at most this, and held back while the WebSocket has this much waiting. */
+const NIX_CHUNK = 1 << 20, NIX_BACKLOG = 8 << 20;
+/** Store paths go to the helper in archives of about this much (one request each, so a failure costs one). */
+const NIX_BATCH = 64 << 20;
+
+/**
+ * A store path from the page's Nix store (nix-store.js readPath) as tar
+ * pieces: "<basename>/..." entries as Nix lays them out (read-only, mtime
+ * 1), then the helper's marker that it arrived whole.
+ */
+async function* storePathTar(store, base) {
+	const { manifest, file } = await store.readPath(base);
+	for (const e of manifest.entries) {
+		const path = e.p ? `${base}/${e.p}` : base;
+		if (e.t === "d") yield* tarEntry(path, { type: "5", mode: 0o555, mtime: 1 });
+		else if (e.t === "l") yield* tarEntry(path, { type: "2", link: e.l, mode: 0o777, mtime: 1 });
+		else {
+			const data = await file(e.f);
+			yield* tarEntry(path, { size: data.length, mode: e.x ? 0o555 : 0o444, mtime: 1 });
+			for (let o = 0; o < data.length; o += NIX_CHUNK) yield data.subarray(o, o + NIX_CHUNK);
+			yield tarPad(data.length);
+		}
+	}
+	yield* tarEntry(`${NIX_OK}/${base}`, { size: 0, mode: 0o444, mtime: 1 });
+}
+
+/**
+ * What a box's packages put on PATH: a link in /usr/local/bin for each
+ * program in a package's bin/ and sbin/ (as box.js linkCmd does in the
+ * browser), from the store's manifests.
+ */
+export async function storeLinks(store, roots) {
+	const links = new Map();
+	for (const root of roots) {
+		const base = root.slice(NIX_STORE.length).split("/")[0];
+		const { manifest } = await store.readPath(base);
+		for (const e of manifest.entries) {
+			const m = /^s?bin\/([^/]+)$/.exec(e.p);
+			if (m && e.t !== "d") links.set(`/usr/local/bin/${m[1]}`, `${NIX_STORE}${base}/${e.p}`);
+		}
+	}
+	return [...links].map(([path, target]) => ({ path, target }));
+}
+
 /** A box's image facts from Docker, shaped like the in-page ImageStore's (box.image). */
 function imageOf(info) {
 	return { ...info, layers: info.layers ?? [], local: true };
 }
 
+/** One tar header block (ustar). */
+function tarHeader(name, size, mode, type = "0", link = "", mtime = 0) {
+	const h = new Uint8Array(512);
+	const put = (s, off, max = 512) => h.set(enc.encode(s).subarray(0, max), off);
+	const oct = (v, len) => v.toString(8).padStart(len - 1, "0") + "\0";
+	put(name, 0, 100);
+	put(oct(mode, 8), 100);
+	put(oct(0, 8), 108);
+	put(oct(0, 8), 116);
+	put(oct(size, 12), 124);
+	put(oct(mtime, 12), 136);
+	put("        ", 148);
+	put(type, 156);
+	put(link, 157, 100);
+	put("ustar\0", 257);
+	put("00", 263);
+	let sum = 0;
+	for (const b of h) sum += b;
+	put(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+	return h;
+}
+
+const tarPad = (n) => new Uint8Array((512 - (n % 512)) % 512);
+
+/** The blocks of one tar entry before its data: GNU "L"/"K" records for long names and link targets, then its header. */
+function tarEntry(path, { size = 0, mode = 0o644, type = "0", link = "", mtime = 0 } = {}) {
+	const name = path.replace(/^\/+/, "");
+	const parts = [];
+	for (const [text, t] of [[name, "L"], [link, "K"]]) {
+		if (enc.encode(text).length <= 99) continue;
+		const long = enc.encode(text + "\0");
+		parts.push(tarHeader("././@LongLink", long.length, 0o644, t), long, tarPad(long.length));
+	}
+	parts.push(tarHeader(name, size, mode, type, link, mtime));
+	return parts;
+}
+
 /** A tar file (ustar; long names as GNU "L" entries) of [{ path, data, mode? }], for a build context. */
 function tarOf(files) {
 	const parts = [];
-	const header = (name, size, mode, type = "0") => {
-		const h = new Uint8Array(512);
-		const put = (s, off) => h.set(enc.encode(s), off);
-		const oct = (v, len) => v.toString(8).padStart(len - 1, "0") + "\0";
-		put(name.slice(0, 100), 0);
-		put(oct(mode, 8), 100);
-		put(oct(0, 8), 108);
-		put(oct(0, 8), 116);
-		put(oct(size, 12), 124);
-		put(oct(0, 12), 136);
-		put("        ", 148);
-		put(type, 156);
-		put("ustar\0", 257);
-		put("00", 263);
-		let sum = 0;
-		for (const b of h) sum += b;
-		put(sum.toString(8).padStart(6, "0") + "\0 ", 148);
-		return h;
-	};
-	const pad = (n) => new Uint8Array((512 - (n % 512)) % 512);
-	for (const f of files) {
-		const name = f.path.replace(/^\/+/, "");
-		if (enc.encode(name).length > 99) {
-			const long = enc.encode(name + "\0");
-			parts.push(header("././@LongLink", long.length, 0o644, "L"), long, pad(long.length));
-		}
-		parts.push(header(name, f.data.length, f.mode ?? 0o644), f.data, pad(f.data.length));
-	}
+	for (const f of files) parts.push(...tarEntry(f.path, { size: f.data.length, mode: f.mode ?? 0o644 }), f.data, tarPad(f.data.length));
 	parts.push(new Uint8Array(1024));
 	const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
 	let o = 0;
@@ -252,7 +391,12 @@ export class LocalVm {
 	}
 
 	/** Pull or build the box's image (progress on the box), run it, and wait until it's up. */
-	async boot() {
+	/**
+	 * `beforeRun(image)`, when given, runs once the image is here and before
+	 * the container is made: the box's Nix packages ({ paths, links } for the
+	 * helper, or null).
+	 */
+	async boot({ beforeRun } = {}) {
 		const box = this.box, spec = box.spec, local = this.local;
 		await local.ready();
 		let image;
@@ -305,7 +449,8 @@ export class LocalVm {
 		const files = await box.filesReady.catch((e) => {
 			throw new Error(`files: ${e.message}`);
 		});
-		const r = await local.call({ t: "d.run", range: local.key, box: this.runSpec(image, files) });
+		const nix = await beforeRun?.(box.image);
+		const r = await local.call({ t: "d.run", range: local.key, box: { ...this.runSpec(image, files), ...(nix ? { nix } : {}) } });
 		this.container = r.container;
 	}
 
@@ -422,6 +567,11 @@ export class LocalVm {
 	/** The image's command's output (docker logs), last `tail` lines. */
 	async logs(tail = 200) {
 		return (await this.local.call({ t: "d.logs", range: this.local.key, box: this.name, tail })).text;
+	}
+
+	/** Packages added while the box runs: { paths, links } into the container (helper/docker.mjs nixAdd). */
+	nixAdd(nix) {
+		return this.local.call({ t: "d.nix-add", range: this.local.key, box: this.name, nix });
 	}
 
 	// Nix store hooks of the in-browser engines: nothing to do for a container.

@@ -8,7 +8,7 @@ import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fi
 import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
 import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
-import { LocalVm, runsLocally } from "./local.js";
+import { LocalVm, runsLocally, storeLinks } from "./local.js";
 import { resolveSh } from "./upload.js";
 import { withUrlBytes } from "./web-file.js";
 
@@ -400,13 +400,21 @@ export class Box {
 	/**
 	 * A box on the user's computer (local.js): Docker pulls or builds its
 	 * image and runs it on the range's networks; the image's own command is
-	 * the container's, files go in before it starts, `init` runs after.
-	 * Nix packages are for in-browser boxes only.
+	 * the container's. Nix packages (for the image's machine) and files go
+	 * in before it starts, `init` runs after.
 	 */
 	async bootLocal() {
 		const vm = (this.vm = new LocalVm(this, this.range.local));
-		for (const [p] of this.packages) this.packages.set(p, { state: "failed", error: "Nix packages are for boxes in the browser: this box runs in Docker on your computer (put the program in its image instead)" });
-		await vm.boot();
+		await vm.boot({
+			beforeRun: async () => {
+				if (!this.packages.size) return null;
+				this.setState("installing");
+				const nix = await this.localPackages([...this.packages.keys()]);
+				this.setState("booting");
+				return nix;
+			},
+		});
+		for (const [p, st] of this.packages) if (st.state === "linking") this.packages.set(p, { ...st, state: "ready" });
 		const d = this.range.local.docker;
 		this.arch = normalizeArch(d?.arch) ?? this.arch;
 		vm.exited.then((e) => {
@@ -749,44 +757,19 @@ export class Box {
 	async installPackages(specs) {
 		if (!specs.length) return;
 		if (this.local) {
-			for (const p of specs) if (this.packages.has(p)) this.packages.set(p, { state: "failed", error: "Nix packages are for boxes in the browser: this box runs in Docker on your computer (put the program in its image instead)" });
-			return this.changed();
+			const nix = await this.localPackages(specs);
+			if (!nix) return;
+			const r = await this.vm.nixAdd(nix).then(() => null, (e) => e);
+			for (const p of specs) if (this.packages.get(p)?.state === "linking") this.setPackage(p, r ? { state: "failed", error: r.message } : { state: "ready" });
+			return;
 		}
-		const store = this.range.store;
-		const set = (p, st) => {
-			if (!this.packages.has(p)) return; // removed meanwhile
-			this.packages.set(p, { ...this.packages.get(p), ...st });
-			this.changed();
-		};
-		const roots = [];
-		for (const p of specs) {
-			set(p, { state: "resolving", error: undefined });
-			try {
-				const storePath = await store.resolve(p, this.archInfo.nixSystem);
-				set(p, { state: "downloading", storePath });
-				roots.push([p, storePath]);
-			} catch (e) {
-				set(p, { state: "failed", error: e.message });
-			}
-		}
-		if (!roots.length) return;
-		try {
-			const closure = await store.install(roots.map(([, r]) => r), (pr) => {
-				if (pr.phase !== "fetch") return;
-				this.progress = pr;
-				this.changed();
-			});
+		const roots = await this.fetchPackages(specs, this.archInfo.nixSystem, async (closure) => {
 			// amd64 boxes copy what they use into QEMU's memory (qemu-worker.js).
 			await this.vm.syncStore(closure.map((p) => p.slice("/nix/store/".length)));
-		} catch (e) {
-			for (const [p] of roots) set(p, { state: "failed", error: e.message });
-			return;
-		} finally {
-			this.progress = null;
-			this.changed();
-		}
+		});
+		if (!roots) return;
 		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
-		for (const [p] of roots) set(p, { state: "linking" });
+		const set = (p, st) => this.setPackage(p, st);
 		// Programs go where every shell and exec() already look.
 		// In an image box, into the image's /usr/local/bin (its /nix/store is the host's).
 		const links = [
@@ -797,6 +780,79 @@ export class Box {
 		const r = await this.sh(`sleep 1.1; mkdir -p ${this.root}/usr/local/bin; ${links}; true`);
 		for (const [p] of roots) set(p, r.exitCode ? { state: "failed", error: r.stderr } : { state: "ready" });
 		this.range.onStoreChanged?.();
+	}
+
+	/** Update a package's install state (unless it was removed meanwhile). */
+	setPackage(p, st) {
+		if (!this.packages.has(p)) return;
+		this.packages.set(p, { ...this.packages.get(p), ...st });
+		this.changed();
+	}
+
+	/**
+	 * Resolve packages for `system` and fetch their closures into the
+	 * range's store (progress on the box), then `after(closure)`. Resolves
+	 * [[spec, storePath]] of those that got this far, each now "linking",
+	 * or null when none did; failures are recorded per package.
+	 */
+	async fetchPackages(specs, system, after = async () => {}) {
+		const store = this.range.store;
+		const set = (p, st) => this.setPackage(p, st);
+		const roots = [];
+		for (const p of specs) {
+			set(p, { state: "resolving", error: undefined });
+			try {
+				const storePath = await store.resolve(p, system);
+				set(p, { state: "downloading", storePath });
+				roots.push([p, storePath]);
+			} catch (e) {
+				set(p, { state: "failed", error: e.message });
+			}
+		}
+		if (!roots.length) return null;
+		try {
+			const closure = await store.install(roots.map(([, r]) => r), (pr) => {
+				if (pr.phase !== "fetch") return;
+				this.progress = pr;
+				this.changed();
+			});
+			await after(closure);
+		} catch (e) {
+			for (const [p] of roots) set(p, { state: "failed", error: e.message });
+			return null;
+		} finally {
+			this.progress = null;
+			this.changed();
+		}
+		for (const [p] of roots) set(p, { state: "linking" });
+		return roots;
+	}
+
+	/**
+	 * Packages for a box on your computer: built for its image's machine
+	 * (x86_64-linux for an amd64 image, whatever the page runs on), fetched
+	 * and checked in the page's store as for any box, then sent to the
+	 * helper's Nix volume (once per computer). Resolves what the helper puts
+	 * in the container ({ paths: the closure's basenames, links: programs
+	 * onto PATH }), or null when no package got that far.
+	 */
+	async localPackages(specs) {
+		const arch = normalizeArch(this.image?.platform?.architecture);
+		const system = ARCHES[arch]?.nixSystem;
+		if (!system) {
+			for (const p of specs) this.setPackage(p, { state: "failed", error: `no Nix packages for ${this.image?.platform?.architecture ?? "this"} images (amd64 and arm64 only)` });
+			return null;
+		}
+		let closure = [];
+		const roots = await this.fetchPackages(specs, system, async (c) => {
+			closure = c;
+			await this.range.local.nixUpload(this.range.store, c, (pr) => {
+				this.progress = { phase: "fetch", ...pr, name: "copying to your computer" };
+				this.changed();
+			});
+		});
+		if (!roots) return null;
+		return { paths: closure.map((p) => p.slice("/nix/store/".length)), links: await storeLinks(this.range.store, roots.map(([, r]) => r)) };
 	}
 
 	/** Add a package to this box now, and to the range spec (and its link). */

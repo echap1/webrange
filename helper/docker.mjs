@@ -29,11 +29,21 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { PassThrough } from "node:stream";
 
 const AGENT = readFileSync(new URL("agent.py", import.meta.url), "utf8");
 /** The image the agents run in: any image with Python 3 and busybox's ip. */
 export const AGENT_IMAGE = process.env.WEBRANGE_AGENT_IMAGE ?? "python:3.12-alpine";
 const LABEL = "dev.webrange.helper";
+/**
+ * The Docker volume that holds the Nix store paths of boxes' `packages:`
+ * (the page downloads and checks them, the helper keeps them here), mounted
+ * read-only at /nix/store in boxes whose image has no /nix/store of its own.
+ * It outlives the helper, so a package is sent from the page once per computer.
+ */
+export const NIX_VOLUME = "webrange-nix-store";
+/** Where a store path the volume holds whole is marked (written after the path, in the same archive). */
+const NIX_OK = ".webrange-ok";
 
 // Agent messages (agent.py): u8 type, u32 id, u32 length, payload.
 const FRAME = 1, OPEN = 2, DATA = 3, SHUT = 4, CLOSE = 5, OPENED = 6, LOG = 7;
@@ -121,6 +131,30 @@ export class Docker {
 		});
 	}
 
+	/** A request whose body is a stream (`body.pipe`); resolves { status, body: Buffer } like req(). */
+	send(method, path, body, headers = {}) {
+		return new Promise((resolve, reject) => {
+			const r = request({ ...this.ep, method, path, headers }, (res) => {
+				const parts = [];
+				res.on("data", (d) => parts.push(d));
+				res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
+				res.on("error", reject);
+			});
+			r.on("error", reject);
+			body.on("error", (e) => r.destroy(e));
+			body.pipe(r);
+		});
+	}
+
+	/** A request whose answer is a stream: resolves the response (status, headers, readable). */
+	open(method, path) {
+		return new Promise((resolve, reject) => {
+			const r = request({ ...this.ep, method, path }, resolve);
+			r.on("error", reject);
+			r.end();
+		});
+	}
+
 	/** A hijacked connection (attach, exec start): resolves the raw socket. */
 	hijack(path, body) {
 		return new Promise((resolve, reject) => {
@@ -180,12 +214,13 @@ function demux(sock, fn) {
 	});
 }
 
-/** A tar of files: [{ path, data: Buffer, mode, uid, gid }] (ustar, long names as GNU 'L' entries). */
+/** A tar of files: [{ path, data: Buffer, mode, uid, gid, link? }] (ustar, long names as GNU 'L' entries; `link`: a symlink to it, `dir`: a directory). */
 function tarOf(files) {
 	const blocks = [];
-	const header = (name, size, mode, uid, gid, type) => {
+	const header = (name, size, mode, uid, gid, type, link = "") => {
 		const h = Buffer.alloc(512);
 		h.write(name.slice(0, 100), 0);
+		h.write(link.slice(0, 100), 157);
 		const oct = (v, len) => v.toString(8).padStart(len - 1, "0") + "\0";
 		h.write(oct(mode, 8), 100);
 		h.write(oct(uid, 8), 108);
@@ -207,6 +242,18 @@ function tarOf(files) {
 		if (Buffer.byteLength(name) > 99) {
 			const long = Buffer.from(name + "\0");
 			blocks.push(header("././@LongLink", long.length, 0o644, 0, 0, "L"), long, pad(long.length));
+		}
+		if (f.dir) {
+			blocks.push(header(name, 0, f.mode ?? 0o755, f.uid ?? 0, f.gid ?? 0, "5"));
+			continue;
+		}
+		if (f.link != null) {
+			if (Buffer.byteLength(f.link) > 99) {
+				const long = Buffer.from(f.link + "\0");
+				blocks.push(header("././@LongLink", long.length, 0o644, 0, 0, "K"), long, pad(long.length));
+			}
+			blocks.push(header(name, 0, f.mode ?? 0o777, f.uid ?? 0, f.gid ?? 0, "2", f.link));
+			continue;
 		}
 		blocks.push(header(name, f.data.length, f.mode, f.uid, f.gid, "0"), f.data, pad(f.data.length));
 	}
@@ -338,6 +385,9 @@ export class DockerSession {
 				case "d.logs": return this.reply(id, { ok: true, text: await this.logs(m) });
 				case "d.rm": await this.rmBox(m.range, m.box); return this.reply(id, { ok: true });
 				case "d.down": await this.down(m.range); return this.reply(id, { ok: true });
+				case "d.nix-missing": return this.reply(id, { ok: true, missing: await this.nixMissing(m.paths ?? []) });
+				case "d.nix-put": return await this.nixPut(id);
+				case "d.nix-add": await this.nixAdd(this.box(m.range, m.box), m.nix ?? {}); return this.reply(id, { ok: true });
 			}
 		} catch (e) {
 			this.reply(id, { error: e.message });
@@ -520,6 +570,9 @@ export class DockerSession {
 		const prev = r.boxes.get(b.name);
 		if (prev) await this.rmBox(m.range, b.name);
 		const ep = (n) => [netOf(n.net), { IPAMConfig: { IPv4Address: n.ip }, MacAddress: n.mac, Aliases: [b.name] }];
+		// Nix packages: the store volume at /nix/store, unless the image has a store of its own (a Nix-based
+		// image), which then gets the paths copied in. Paths are in the volume already (the page sent them).
+		const nixMode = b.nix?.paths?.length ? ((await this.imageHasPath(b.image, "/nix/store")) ? "copy" : "mount") : null;
 		const c = await this.docker.json("POST", `/containers/create?name=${encodeURIComponent(name)}`, {
 			Image: b.image,
 			Hostname: String(b.name).slice(0, 63),
@@ -532,13 +585,16 @@ export class DockerSession {
 				NetworkMode: nics.length ? netOf(nics[0].net) : "none",
 				ExtraHosts: b.hosts ?? [],
 				...(b.memoryMiB ? { Memory: b.memoryMiB * 1048576 } : {}),
+				...(nixMode === "mount" ? { Mounts: [{ Type: "volume", Source: NIX_VOLUME, Target: "/nix/store", ReadOnly: true, VolumeOptions: { NoCopy: true } }] } : {}),
 				// A box on several networks forwards between them, like in the browser (range.js isRouter).
 				...(b.router ? { Sysctls: { "net.ipv4.ip_forward": "1" } } : {}),
 			},
 			NetworkingConfig: { EndpointsConfig: Object.fromEntries(nics.map(ep)) },
 		});
-		const box = { id: c.Id, name, side: null };
+		const box = { id: c.Id, name, side: null, nixMode };
 		r.boxes.set(b.name, box);
+		// Before the image's command starts, like in the browser: packages, then files (a file wins over a package's link).
+		if (b.nix) await this.nixAdd(box, b.nix);
 		if (b.files?.length) await this.putFiles(c.Id, b.files);
 		await this.docker.json("POST", `/containers/${c.Id}/start`);
 		this.session.log(`started ${b.name} (${b.image}) as ${name}`);
@@ -595,6 +651,98 @@ export class DockerSession {
 		}
 		const r = await this.docker.req("PUT", `/containers/${cid}/archive?path=/`, { body: tarOf(entries), headers: { "content-type": "application/x-tar" } });
 		if (r.status >= 400) throw new Error(`writing files: ${r.body.toString().trim()}`);
+	}
+
+	/** Whether `image` has `path` (a container made and removed to look; nothing runs). */
+	async imageHasPath(image, path) {
+		const c = await this.docker.json("POST", "/containers/create", { Image: image, Cmd: ["/webrange-probe"], Entrypoint: [], Labels: this.labels, HostConfig: { NetworkMode: "none" } });
+		try {
+			return (await this.docker.req("HEAD", `/containers/${c.Id}/archive?path=${encodeURIComponent(path)}`)).status === 200;
+		} finally {
+			await this.docker.req("DELETE", `/containers/${c.Id}?force=1&v=1`).catch(() => {});
+		}
+	}
+
+	/** A container (made once, never started) with the Nix volume at /nix/store, for reading and writing it through Docker's archive API. */
+	nixHolder() {
+		return (this.nixHolderP ??= (async () => {
+			const c = await this.docker.json("POST", `/containers/create?name=webrange-${this.tag}-nix`, {
+				Image: await this.agentImage(), Cmd: ["true"], Labels: this.labels,
+				HostConfig: { NetworkMode: "none", Mounts: [{ Type: "volume", Source: NIX_VOLUME, Target: "/nix/store" }] },
+			});
+			return c.Id;
+		})().catch((e) => {
+			this.nixHolderP = null;
+			throw new Error(`the Nix store volume: ${e.message}`);
+		}));
+	}
+
+	/** Which of these store paths (basenames) the volume doesn't have whole. */
+	async nixMissing(paths) {
+		const cid = await this.nixHolder();
+		const out = [];
+		const queue = paths.map(String).filter((p) => /^[a-z0-9]{32}-[^/]+$/.test(p));
+		await Promise.all(Array.from({ length: 8 }, async () => {
+			for (let p; (p = queue.shift());) {
+				const r = await this.docker.req("HEAD", `/containers/${cid}/archive?path=${encodeURIComponent(`/nix/store/${NIX_OK}/${p}`)}`);
+				if (r.status !== 200) out.push(p);
+			}
+		}));
+		return out;
+	}
+
+	/**
+	 * Store paths from the page into the volume: a tar the page streams on
+	 * `id` (data, then end) of "<basename>/..." entries, each path followed
+	 * by its .webrange-ok marker, extracted at /nix/store as it arrives.
+	 */
+	async nixPut(id) {
+		const body = new PassThrough();
+		this.session.conns.set(id, { kind: "x", write: (d) => body.write(Buffer.from(d)), end: () => body.end(), close: () => body.destroy(new Error("the page stopped sending")) });
+		try {
+			const cid = await this.nixHolder();
+			const r = await this.docker.send("PUT", `/containers/${cid}/archive?path=/nix/store`, body, { "content-type": "application/x-tar" });
+			if (r.status >= 400) throw new Error(`writing Nix packages: ${r.body.toString().trim()}`);
+			this.reply(id, { ok: true });
+		} catch (e) {
+			body.resume();
+			this.reply(id, { error: e.message });
+		} finally {
+			this.session.conns.delete(id);
+		}
+	}
+
+	/**
+	 * A box's Nix packages: { paths: [basenames of their closures], links:
+	 * [{ path, target }] (their programs onto PATH) }. Paths are copied from
+	 * the volume into a box that doesn't mount it; links go in either way.
+	 * Works on a created container as well as a running one.
+	 */
+	async nixAdd(box, nix) {
+		if (box.nixMode !== "mount" && nix.paths?.length) {
+			const holder = await this.nixHolder();
+			const has = (p) => this.docker.req("HEAD", `/containers/${box.id}/archive?path=${encodeURIComponent(p)}`).then((r) => r.status === 200);
+			if (!(await has("/nix/store"))) {
+				const t = tarOf([{ path: "nix", dir: true, mode: 0o755 }, { path: "nix/store", dir: true, mode: 0o1775 }]);
+				const r = await this.docker.req("PUT", `/containers/${box.id}/archive?path=/`, { body: t, headers: { "content-type": "application/x-tar" } });
+				if (r.status >= 400) throw new Error(`making /nix/store: ${r.body.toString().trim()}`);
+			}
+			for (const p of nix.paths.map(String)) {
+				if (!/^[a-z0-9]{32}-[^/]+$/.test(p) || (await has(`/nix/store/${p}`))) continue;
+				const src = await this.docker.open("GET", `/containers/${holder}/archive?path=${encodeURIComponent(`/nix/store/${p}`)}`);
+				if (src.statusCode !== 200) {
+					src.resume();
+					throw new Error(`${p} isn't in the Nix store volume`);
+				}
+				const r = await this.docker.send("PUT", `/containers/${box.id}/archive?path=/nix/store`, src, { "content-type": "application/x-tar" });
+				if (r.status >= 400) throw new Error(`copying ${p}: ${r.body.toString().trim()}`);
+			}
+		}
+		const links = (nix.links ?? []).filter((l) => l?.path && l?.target).map((l) => ({ path: String(l.path), link: String(l.target), mode: 0o777 }));
+		if (links.length) {
+			const r = await this.docker.req("PUT", `/containers/${box.id}/archive?path=/`, { body: tarOf(links), headers: { "content-type": "application/x-tar" } });
+			if (r.status >= 400) throw new Error(`linking packages onto PATH: ${r.body.toString().trim()}`);
+		}
 	}
 
 	/** A sidecar's TCP relay messages, to the page (the ids are the page's). */
@@ -720,6 +868,8 @@ export class DockerSession {
 	async teardown() {
 		const keys = [...this.ranges.keys()];
 		await Promise.all(keys.map((k) => this.down(k).catch(() => {})));
+		const holder = await this.nixHolderP?.catch(() => null);
+		if (holder) await this.docker.req("DELETE", `/containers/${holder}?force=1`).catch(() => {});
 		if (keys.length) this.session.log(`removed the containers and networks of ${keys.length} range(s)`);
 	}
 }

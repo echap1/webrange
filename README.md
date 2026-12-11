@@ -406,7 +406,8 @@ and a command that isn't there is just "not found" (unkernel's image
 would otherwise install a package for any unknown command). Add what a
 box needs to its `packages`. Foreign binaries (x86_64 on an arm64 box)
 run through the box's `qemu-user` package, if it has one; container
-image boxes keep whatever package manager their image ships.
+image boxes keep whatever package manager their image ships, and get
+their `packages` too, also when they run in Docker on your computer.
 
 ## Container images (Docker)
 
@@ -883,8 +884,15 @@ What changes, and what doesn't:
 - **Terminals** are `docker exec` shells (bash if the image has it), and
   **web browser windows** connect from inside the box (its sidecar), so
   `localhost` is the box.
-- **Not on local boxes**: Nix `packages:` (put the program in the image,
-  e.g. with a `build:`), GUI apps, Ansible (boxes the playbook targets
+- **Nix `packages:`** go on top of the image, built for the image's
+  machine (`x86_64-linux` for an amd64 image): the page fetches and checks
+  them as for any box, the helper keeps them in a Docker volume
+  (`webrange-nix-store`, so each is sent once per computer), mounts it
+  read-only at `/nix/store`, and links their programs into
+  `/usr/local/bin`, all before the image's command starts. An image with
+  a `/nix/store` of its own gets the paths copied into it instead.
+  `docker volume rm webrange-nix-store` frees the space.
+- **Not on local boxes**: GUI apps, Ansible (boxes the playbook targets
   stay in the browser), and `memoryMiB` (containers get what Docker
   allows). Plain boxes always run in the browser.
 - **Cleanup**: everything the helper starts is labelled and removed when
