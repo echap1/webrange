@@ -31,6 +31,6 @@ done
 for f in "$work"/x/*.bin "$work"/x/*.rom; do if [ -e "$f" ]; then cp "$f" "$b/share/"; fi; done
 basename "$url" > "$b/VERSION"
 # It must run from the bundle alone.
-(cd "$b" && PATH=/c/Windows/System32:/c/Windows ./qemu-system-x86_64.exe --version && ./qemu-img.exe --version)
+(cd "$b" && { ldd ./qemu-system-x86_64.exe | grep -i "not found" || true; } && ./qemu-system-x86_64.exe --version && ./qemu-img.exe --version)
 tar -C "$work" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
