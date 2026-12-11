@@ -8,7 +8,7 @@ import { GUI_PORT, NIC_PORT_BASE, TCP_PORT, boxMac, bytesToBase64, fileBytes, fi
 import { BoxGui } from "./gui.js";
 import { Builds } from "./build/builder.js";
 import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } from "./ansible.js";
-import { LocalVm, runsLocally, storeLinks } from "./local.js";
+import { LocalVm, runsLocally, storeLinks, wlandrFor } from "./local.js";
 import { resolveSh } from "./upload.js";
 import { withUrlBytes } from "./web-file.js";
 
@@ -53,6 +53,8 @@ const GUI_ENV = {
 	QEMU_SET_ENV: `VK_DRIVER_FILES=${VK_ICD_X86},VK_ICD_FILENAMES=${VK_ICD_X86}`,
 	LD_LIBRARY_PATH: "/etc/webrange/lib",
 };
+/** Where a box on your computer has wland's relay (a volume its sidecar shares, helper/docker.mjs GUI_DIR). */
+const LOCAL_WLANDR = "/opt/webrange/wlandr";
 const FONTS_CONF = `<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
@@ -189,6 +191,56 @@ export class Box {
 		if (this.vm?.vk) return GUI_ENV;
 		const { VK_DRIVER_FILES, VK_ICD_FILENAMES, QEMU_SET_ENV, ...cpu } = GUI_ENV;
 		return cpu;
+	}
+
+	/**
+	 * A box on your computer's GUI session variables (local.js runSpec): no
+	 * Vulkan (Docker has no WebGPU), and none the image sets itself.
+	 */
+	get localGuiEnv() {
+		const { VK_DRIVER_FILES, VK_ICD_FILENAMES, QEMU_SET_ENV, LD_LIBRARY_PATH, ...env } = GUI_ENV;
+		const own = new Set((this.image?.config?.Env ?? []).map((e) => String(e).split("=")[0]));
+		return Object.fromEntries(Object.entries(env).filter(([k]) => !own.has(k)));
+	}
+
+	/**
+	 * The files a box on your computer needs for GUI apps (local.js boot):
+	 * wland's relay for the image's machine, fontconfig's file and the X11
+	 * helper's launcher. Null for images of other machines (no relay for them).
+	 */
+	async localGuiFiles() {
+		const relay = await wlandrFor(normalizeArch(this.image?.platform?.architecture));
+		if (!relay) return null;
+		const enc = new TextEncoder();
+		return [
+			{ path: LOCAL_WLANDR, bytes: relay, mode: "755" },
+			{ path: "/etc/webrange/fonts.conf", content: FONTS_CONF },
+			{ path: "/etc/webrange/xwayland-satellite", content: `#!/bin/sh\nexec /usr/local/bin/xwayland-satellite "$@"\n`, mode: "755" },
+		].map((f) => (f.content != null ? { path: f.path, bytes: enc.encode(f.content), mode: f.mode } : f));
+	}
+
+	/**
+	 * A box on your computer's side of GUI apps, once it runs: the session's
+	 * directories, owned by the image's user (its terminals' and commands'),
+	 * and wland's relay as that user. The relay dials its link (the
+	 * sidecar's socket, helper/docker.mjs) only when the first app starts.
+	 */
+	async startLocalGui() {
+		const X = GUI_ENV.XDG_RUNTIME_DIR;
+		const user = this.image?.config?.User || "0";
+		const r = await this.sh([
+			`U=${shq(user)}`,
+			`mkdir -p -m 1777 /tmp/.X11-unix /var/cache/fontconfig; chmod 1777 /tmp/.X11-unix`,
+			`mkdir -p /usr/share/fonts /var/log ${X}`,
+			`if chown "$U" ${X} 2>/dev/null; then chmod 700 ${X}; else chmod 1777 ${X}; fi`,
+			`touch /var/log/wland.log; chown "$U" /var/log/wland.log 2>/dev/null || chmod 666 /var/log/wland.log`,
+		].join("\n"));
+		if (r.exitCode) throw new Error(r.stderr.trim() || `exited ${r.exitCode}`);
+		const relay = `${LOCAL_WLANDR} --link unix:/opt/webrange/gui.sock --link-on-demand --display ${GUI_ENV.WAYLAND_DISPLAY} ` +
+			`--xwayland /etc/webrange/xwayland-satellite --xwayland-display 0 </dev/null >>/var/log/wland.log 2>&1 &`;
+		// As the image's user (exec's default), in a session of its own where the image has setsid.
+		const s = await this.vm.exec("/bin/sh", ["-c", `export XDG_RUNTIME_DIR=${X}; if command -v setsid >/dev/null 2>&1; then setsid ${relay} else ${relay} fi`]);
+		if (s.exitCode) throw new Error(s.stderr.trim() || `the relay exited ${s.exitCode}`);
 	}
 
 	/** Whether the box runs a container image: pulled (`image:`) or built from a Dockerfile (`build:`). */
@@ -422,6 +474,7 @@ export class Box {
 		});
 		this.sh = (cmd) => vm.exec("/bin/sh", ["-c", cmd], { user: "root" });
 		this.imageHasSh = true;
+		if (vm.gui) await this.startLocalGui().catch((e) => console.warn(`[${this.name}] GUI apps:`, e.message));
 		this.bootedAt = Date.now();
 		this.setState("running");
 		if (this.spec.init) {
@@ -844,6 +897,8 @@ export class Box {
 			return null;
 		}
 		let closure = [];
+		// With GUI apps (a helper that carries them), a font too, as every box in the browser gets (SYSTEM_PACKAGES).
+		if (this.range.local?.gui) specs = [...new Set([...specs, "dejavu_fonts"])];
 		const roots = await this.fetchPackages(specs, system, async (c) => {
 			closure = c;
 			await this.range.local.nixUpload(this.range.store, c, (pr) => {

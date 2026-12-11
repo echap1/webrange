@@ -67,6 +67,8 @@ export class NixStore {
 	constructor(log) {
 		this.log = log;
 		this.dir = null;
+		/** The OPFS directory after writes to it failed (quota): still read, no longer written. */
+		this.oldDir = null;
 		this.mode = "memory";
 		this.persisted = false;
 		/** basename -> { manifest, files } for paths kept in memory. */
@@ -95,9 +97,10 @@ export class NixStore {
 
 	async has(basename) {
 		if (this.memory.has(basename)) return true;
-		if (!this.dir) return false;
+		const dir = this.dir ?? this.oldDir;
+		if (!dir) return false;
 		try {
-			const d = await this.dir.getDirectoryHandle(basename);
+			const d = await dir.getDirectoryHandle(basename);
 			await d.getFileHandle(MANIFEST);
 			return true;
 		} catch {
@@ -191,6 +194,8 @@ export class NixStore {
 			} catch (e) {
 				// Out of quota, or storage revoked mid-session: keep going in memory.
 				this.log(`[nix] OPFS write failed (${e?.name ?? e}); keeping the store in memory from here on`);
+				// What OPFS already holds stays readable (readPath, has): boxes on your computer read paths from here.
+				if (this.dir) this.oldDir = this.dir; // (other paths failing at the same time find it gone)
 				this.dir = null;
 				this.mode = "memory";
 			}
@@ -296,8 +301,11 @@ export class NixStore {
 	async readPath(base) {
 		const m = this.memory.get(base);
 		if (m) return { manifest: m.manifest, file: async (n) => new Uint8Array(m.files[n]) };
-		if (!this.dir) throw new Error(`${base} is not in the Nix store`);
-		const d = await this.dir.getDirectoryHandle(base);
+		const dir = this.dir ?? this.oldDir;
+		if (!dir) throw new Error(`${base} is not in the Nix store`);
+		const d = await dir.getDirectoryHandle(base).catch(() => {
+			throw new Error(`${base} is not in the Nix store`);
+		});
 		const manifest = JSON.parse(await (await (await d.getFileHandle(MANIFEST)).getFile()).text());
 		return { manifest, file: async (n) => new Uint8Array(await (await (await d.getFileHandle(fileName(n))).getFile()).arrayBuffer()) };
 	}

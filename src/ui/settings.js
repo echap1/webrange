@@ -518,8 +518,10 @@ export class Settings {
 					!(b.packages ?? []).length && h("span", { className: "muted" }, "No packages yet.")),
 				this.picker.setBox(b),
 			), h("span", {}, `Searches every package nixpkgs has shipped (the nixpkgs-multiverse index trynix.dev uses); this box fetches ${ARCHES[normalizeArch(b.arch) ?? "arm64"].nixSystem} builds from cache.nixos.org. Packages marked pinned come from this site's own nixpkgs. `,
-				normalizeArch(b.arch) === "amd64"
-					? "GUI apps need an ARM64 box: x86-64 boxes have no display yet."
+				(b.image || b.build) && getBackend() === "local"
+					? "GUI apps (e.g. wireshark) open as windows on the page; this box runs on your computer, so they run at its speed. X11 apps (e.g. xterm) also need xwayland-satellite."
+					: normalizeArch(b.arch) === "amd64"
+					? "GUI apps need an ARM64 box: x86-64 boxes have no display yet (container boxes on your computer do)."
 					: "GUI apps (e.g. wireshark) open as windows on the page, with Vulkan where the browser has WebGPU; X11 apps (e.g. xterm) also need xwayland-satellite. Wireshark needs 1536 MiB of memory.")),
 			this.filesField(b),
 			field("Host LAN", lanControl(b, true, rerender, this.draft.networks.filter((n) => nics.some((c) => c.net === n.name) && n.hostLan != null && n.hostLan !== false).map((n) => n.name)),

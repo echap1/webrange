@@ -18,6 +18,10 @@
 // order, turns off checksum and segmentation offloads (so frames leave
 // whole, as a real NIC's), sets the box's routes, and opens TCP connections
 // from inside the box for the page's web browser windows and port forwards.
+// It also carries the box's GUI apps to the page: wland's relay in the box
+// dials a unix socket the sidecar listens on (a volume both mount), and each
+// connection becomes a stream to the page's compositor, as vsock does for
+// boxes in the browser.
 //
 // Terminals and commands are `docker exec`, builds are `docker build` (the
 // CLI when it is installed, so BuildKit; else the Engine API's builder).
@@ -46,7 +50,14 @@ export const NIX_VOLUME = "webrange-nix-store";
 const NIX_OK = ".webrange-ok";
 
 // Agent messages (agent.py): u8 type, u32 id, u32 length, payload.
-const FRAME = 1, OPEN = 2, DATA = 3, SHUT = 4, CLOSE = 5, OPENED = 6, LOG = 7;
+const FRAME = 1, OPEN = 2, DATA = 3, SHUT = 4, CLOSE = 5, OPENED = 6, LOG = 7, ACCEPT = 8;
+/**
+ * GUI apps in a box (box.gui): the page puts wland's relay at /opt/webrange,
+ * in a volume the sidecar shares, and the sidecar listens on GUI_SOCKET
+ * there. The relay dials it when the first app starts; each connection goes
+ * to the page ({t:"d.gui", range, box, id}) and its compositor (src/gui.js).
+ */
+const GUI_DIR = "/opt/webrange", GUI_SOCKET = `${GUI_DIR}/gui.sock`;
 
 /** Where the Docker Engine listens: $DOCKER_HOST, else the usual sockets (Docker Desktop, Colima, OrbStack, rootless). */
 export function dockerEndpoint() {
@@ -565,7 +576,8 @@ export class DockerSession {
 	/**
 	 * Run one box: create its container on its networks (addresses, MACs,
 	 * hostname, hosts), put its files in, start it, then its sidecar.
-	 * box: { name, image, cmd?, env[], user?, hosts[], files[{ path, base64, mode, owner }], nics[{ net, ip, mac }], names{mac: ethN}, routes[[ip args]] }
+	 * box: { name, image, cmd?, env[], user?, hosts[], files[{ path, base64, mode, owner }], nics[{ net, ip, mac }], names{mac: ethN}, routes[[ip args]], gui? }
+	 * (gui: the page's files put wland's relay in GUI_DIR, and the sidecar takes its link)
 	 */
 	async run(m) {
 		const r = this.range(m.range);
@@ -591,13 +603,17 @@ export class DockerSession {
 				NetworkMode: nics.length ? netOf(nics[0].net) : "none",
 				ExtraHosts: b.hosts ?? [],
 				...(b.memoryMiB ? { Memory: b.memoryMiB * 1048576 } : {}),
-				...(nixMode === "mount" ? { Mounts: [{ Type: "volume", Source: NIX_VOLUME, Target: "/nix/store", ReadOnly: true, VolumeOptions: { NoCopy: true } }] } : {}),
+				Mounts: [
+					...(nixMode === "mount" ? [{ Type: "volume", Source: NIX_VOLUME, Target: "/nix/store", ReadOnly: true, VolumeOptions: { NoCopy: true } }] : []),
+					// GUI apps: an anonymous volume (removed with the box) for the relay and the sidecar's socket.
+					...(b.gui ? [{ Type: "volume", Target: GUI_DIR }] : []),
+				],
 				// A box on several networks forwards between them, like in the browser (range.js isRouter).
 				...(b.router ? { Sysctls: { "net.ipv4.ip_forward": "1" } } : {}),
 			},
 			NetworkingConfig: { EndpointsConfig: Object.fromEntries(nics.map(ep)) },
 		});
-		const box = { id: c.Id, name, side: null, nixMode };
+		const box = { id: c.Id, name, side: null, nixMode, gui: new Map() };
 		r.boxes.set(b.name, box);
 		// Before the image's command starts, like in the browser: packages, then files (a file wins over a package's link).
 		if (b.nix) await this.nixAdd(box, b.nix);
@@ -610,9 +626,10 @@ export class DockerSession {
 		}).catch(() => {});
 		try {
 			box.side = await this.startAgent(`${name}-side`, {
-				Cmd: ["python3", "-u", "-c", AGENT, "side", JSON.stringify({ names: b.names ?? {}, routes: b.routes ?? [] })],
-				HostConfig: { NetworkMode: `container:${c.Id}` },
-			}, (t, id, p) => this.fromSide(t, id, p));
+				Cmd: ["python3", "-u", "-c", AGENT, "side", JSON.stringify({ names: b.names ?? {}, routes: b.routes ?? [], ...(b.gui ? { gui: GUI_SOCKET } : {}) })],
+				// With GUI apps, the box's volumes too: the relay's socket is in one.
+				HostConfig: { NetworkMode: `container:${c.Id}`, ...(b.gui ? { VolumesFrom: [c.Id] } : {}) },
+			}, (t, id, p) => this.fromSide(t, id, p, box, m.range, b.name));
 		} catch (e) {
 			const st = await this.docker.json("GET", `/containers/${c.Id}/json`).catch(() => null);
 			if (st && !st.State?.Running) throw new Error(`its command exited (code ${st.State?.ExitCode}) at once: ${(await this.logs({ range: m.range, box: b.name, tail: 5 }).catch(() => "")).trim().split("\n").at(-1) ?? ""}`);
@@ -751,9 +768,14 @@ export class DockerSession {
 		}
 	}
 
-	/** A sidecar's TCP relay messages, to the page (the ids are the page's). */
-	fromSide(t, id, p) {
+	/**
+	 * A sidecar's messages, to the page: its TCP relay's (the ids are the
+	 * page's), and the GUI link's connections, which the sidecar accepted
+	 * (ids with the top bit set, the sidecar's: given ids of the helper's).
+	 */
+	fromSide(t, id, p, box, range, name) {
 		const s = this.session;
+		if (id & 0x80000000) return this.fromGui(t, id, p, box, range, name);
 		if (t === OPENED) {
 			const text = p.toString();
 			if (!text) return s.sendJson({ t: "ok", id });
@@ -765,6 +787,33 @@ export class DockerSession {
 		if (t === DATA) return s.sendData(id, p);
 		if (t === SHUT) return s.sendJson({ t: "end", id });
 		if (t === CLOSE) {
+			if (s.conns.delete(id)) s.sendJson({ t: "close", id });
+		}
+	}
+
+	/** The box's wland relay connected (ACCEPT), sent bytes, ended or closed: a stream to the page, under an id of the helper's. */
+	fromGui(t, aid, p, box, range, name) {
+		const s = this.session;
+		if (t === ACCEPT) {
+			const id = (0x80000000 | (s.nextId++ & 0x7fffffff)) >>> 0;
+			box.gui.set(aid, id);
+			s.conns.set(id, {
+				kind: "x",
+				write: (d) => box.side?.send(DATA, aid, d),
+				end: () => box.side?.send(SHUT, aid),
+				close: () => {
+					box.gui.delete(aid);
+					box.side?.send(CLOSE, aid);
+				},
+			});
+			return s.sendJson({ t: "d.gui", range, box: name, id });
+		}
+		const id = box.gui.get(aid);
+		if (id == null) return;
+		if (t === DATA) return s.sendData(id, p);
+		if (t === SHUT) return s.sendJson({ t: "end", id });
+		if (t === CLOSE) {
+			box.gui.delete(aid);
 			if (s.conns.delete(id)) s.sendJson({ t: "close", id });
 		}
 	}
@@ -853,7 +902,10 @@ export class DockerSession {
 		b.removed = true;
 		r.boxes.delete(String(name));
 		b.side?.sock.destroy();
-		await Promise.all([b.side?.cid, b.id].filter(Boolean).map((id) => this.docker.req("DELETE", `/containers/${id}?force=1&v=1`).catch(() => {})));
+		for (const id of b.gui?.values() ?? []) if (this.session.conns.delete(id)) this.session.sendJson({ t: "close", id });
+		// The sidecar first: it uses the box's GUI volume, which goes with the box (v=1) only once nothing else does.
+		if (b.side?.cid) await this.docker.req("DELETE", `/containers/${b.side.cid}?force=1&v=1`).catch(() => {});
+		await this.docker.req("DELETE", `/containers/${b.id}?force=1&v=1`).catch(() => {});
 	}
 
 	/** Remove a range: its boxes, its pump, its networks. */

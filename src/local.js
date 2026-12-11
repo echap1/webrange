@@ -17,6 +17,14 @@
 // through the helper: exec and terminals are `docker exec`, openTcp is a
 // connection from the box's own network namespace (its sidecar), and
 // terminate removes the container.
+//
+// GUI apps: as in the browser, wland's relay (the one for the image's
+// machine) runs in the box with its Wayland socket at
+// $XDG_RUNTIME_DIR/wayland-0, and X11 apps go through xwayland-satellite on
+// :0. Instead of vsock, the relay dials a unix socket that the box's
+// sidecar listens on (in a volume they share, /opt/webrange), and the
+// helper hands each connection to the page (d.gui), where the box's
+// compositor (gui.js) draws its windows like any box's.
 
 import { DEFAULT_HELPER, HelperLink } from "./hostnet.js";
 import { finishPartial, segmentTcp } from "./segment.js";
@@ -52,6 +60,28 @@ export function runsLocally(spec, backend, ansibleTargets) {
 	return backend === "local" && !!(spec.image || spec.build) && !ansibleTargets?.has(spec.name);
 }
 
+/** wland's relay for each machine a local box's image can be (box.js startLocalGui puts it at /opt/webrange/wlandr). */
+const WLANDR = {
+	amd64: new URL("../vendor/wland/wlandr-x64", import.meta.url).href,
+	arm64: new URL("../vendor/wland/wlandr-arm64", import.meta.url).href,
+};
+const wlandrBytes = new Map();
+
+/** The relay's bytes for an image's machine (fetched once per page), or null when there is none for it. */
+export function wlandrFor(arch) {
+	const url = WLANDR[arch];
+	if (!url) return Promise.resolve(null);
+	if (!wlandrBytes.has(arch)) {
+		const p = fetch(url).then((r) => {
+			if (!r.ok) throw new Error(`wland's relay: HTTP ${r.status}`);
+			return r.arrayBuffer();
+		}).then((b) => new Uint8Array(b));
+		p.catch(() => wlandrBytes.delete(arch));
+		wlandrBytes.set(arch, p);
+	}
+	return wlandrBytes.get(arch);
+}
+
 /** How long to wait for the helper before a local box fails. */
 const HELPER_WAIT_MS = 10000;
 const enc = new TextEncoder();
@@ -81,6 +111,12 @@ export class LocalDocker {
 			if (m.range !== this.key) return;
 			this.boxes.get(m.box)?.vm?.exitedWith({ kind: "exited", reason: `its command exited${m.code != null ? ` (code ${m.code})` : ""}` });
 		};
+		this.link.onGui = (m) => {
+			const id = m.id >>> 0;
+			const box = m.range === this.key ? this.boxes.get(m.box) : null;
+			if (!box) return void this.link.json({ t: "close", id });
+			box.gui.connect(this.guiStream(id));
+		};
 		this.link.onDown = () => {
 			for (const b of this.boxes.values()) b.vm?.exitedWith({ kind: "helper", reason: "the helper stopped" });
 			this.upPromise = null;
@@ -90,6 +126,36 @@ export class LocalDocker {
 	/** Docker on the user's computer as the helper reports it ({ version, os, arch } or { error }), or null before it answers. */
 	get docker() {
 		return this.link.hello?.docker ?? (this.link.hello ? { error: "the helper is too old for boxes on your computer: update it" } : null);
+	}
+
+	/** Whether the helper can carry GUI apps' windows (hello's gui; older helpers can't). */
+	get gui() {
+		return !!this.link.hello?.gui;
+	}
+
+	/** A box's relay connection (d.gui on `id`) as the byte stream the box's compositor reads (gui.js BoxGui.connect). */
+	guiStream(id) {
+		const link = this.link;
+		let ctl;
+		const readable = new ReadableStream({ start: (c) => (ctl = c) });
+		const end = () => {
+			try { ctl.close(); } catch {}
+		};
+		const close = () => {
+			end();
+			link.close(id);
+		};
+		link.conns.set(id, { data: (b) => { try { ctl.enqueue(b.slice()); } catch {} }, end, close: end });
+		const writable = new WritableStream({
+			write: async (chunk) => {
+				// A big frame of pixels the other way is rare (input, acks), but don't flood the socket.
+				while (link.backlog > NIX_BACKLOG && link.conns.has(id)) await new Promise((r) => setTimeout(r, 20));
+				link.data(id, chunk);
+			},
+			close,
+			abort: close,
+		});
+		return { readable, writable, close };
 	}
 
 	/** Wait for the helper and its Docker; throws a message for the box when either isn't there. */
@@ -265,6 +331,7 @@ export class LocalDocker {
 	stop() {
 		this.link.onBoxExit = null;
 		this.link.onDown = null;
+		this.link.onGui = null;
 		for (const n of this.nets.values()) this.link.conns.delete(n.fid);
 		if (this.upPromise) this.link.json({ t: "d.down", range: this.key, id: this.link.nextId++ & 0x7fffffff });
 	}
@@ -312,6 +379,8 @@ export async function storeLinks(store, roots) {
 		for (const e of manifest.entries) {
 			const m = /^s?bin\/([^/]+)$/.exec(e.p);
 			if (m && e.t !== "d") links.set(`/usr/local/bin/${m[1]}`, `${NIX_STORE}${base}/${e.p}`);
+			// Fonts (dejavu_fonts...) where GUI apps' fontconfig looks (box.js FONTS_CONF).
+			if (e.p === "share/fonts" && e.t === "d") links.set(`/usr/share/fonts/${base}`, `${NIX_STORE}${base}/share/fonts`);
 		}
 	}
 	return [...links].map(([path, target]) => ({ path, target }));
@@ -450,12 +519,16 @@ export class LocalVm {
 			throw new Error(`files: ${e.message}`);
 		});
 		const nix = await beforeRun?.(box.image);
-		const r = await local.call({ t: "d.run", range: local.key, box: { ...this.runSpec(image, files), ...(nix ? { nix } : {}) } });
+		// GUI apps: the relay and its files go in with the box's own (before them: a range file wins).
+		const gui = local.gui ? await box.localGuiFiles().catch((e) => (console.warn(`[${box.name}] GUI apps:`, e.message), null)) : null;
+		const run = this.runSpec(image, gui ? [...gui, ...files] : files, !!gui);
+		const r = await local.call({ t: "d.run", range: local.key, box: { ...run, ...(nix ? { nix } : {}) } });
 		this.container = r.container;
+		this.gui = !!gui;
 	}
 
 	/** What the helper needs to run the box (helper/docker.mjs run). */
-	runSpec(image, files = this.box.spec.files ?? []) {
+	runSpec(image, files = this.box.spec.files ?? [], gui = false) {
 		const box = this.box, spec = box.spec, rspec = box.range.spec;
 		const own = spec.command;
 		const cmd = own == null ? null : Array.isArray(own) ? own.map(String) : ["/bin/sh", "-c", String(own)];
@@ -471,13 +544,15 @@ export class LocalVm {
 			name: box.name,
 			image: image.id ?? image.ref,
 			cmd,
-			env: Object.entries(spec.env ?? {}).map(([k, v]) => `${k}=${v}`),
+			// GUI apps' session (unless the image sets a variable itself, as in the browser), then the range's env, which wins.
+			env: [...Object.entries(gui ? box.localGuiEnv : {}), ...Object.entries(spec.env ?? {})].map(([k, v]) => `${k}=${v}`),
 			hosts,
 			files,
 			nics: box.nics.map((n, i) => ({ net: n.net, ip: n.ip, mac: box.macOf(i) })),
 			names: Object.fromEntries(box.nics.map((_, i) => [box.macOf(i), `eth${i}`])),
 			routes,
 			router: isRouter(spec),
+			...(gui ? { gui: true } : {}),
 		};
 	}
 

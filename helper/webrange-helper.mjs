@@ -43,6 +43,8 @@
 //                          {t:"d.resize", id, cols, rows}; helper -> page: {t:"d.res", id, ok|error, ...}  {t:"d.progress", id, ...}
 //                          {t:"d.exited", id, code} (a terminal's command ended)  {t:"d.exit", range, box, code} (a box's container stopped)
 //                          hello carries docker: {version, os, arch} or {error}
+//                          {t:"d.gui", range, box, id}: a box's wland relay connected (GUI apps); a stream on id (helper's, top bit set)
+//                          to the page's compositor, ended by end/close either way. d.run's box.gui asks for it; hello's gui: true offers it
 
 import { createServer, STATUS_CODES } from "node:http";
 import { createHash } from "node:crypto";
@@ -194,7 +196,7 @@ class Session {
 		this.docker = docker ? new DockerSession(docker, this) : null;
 		// Docker may have started (or stopped) since the helper did: ask for each page.
 		(docker ? docker.check() : Promise.resolve({ error: "off (the helper runs with --no-docker)" })).then((st) => {
-			this.sendJson({ t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st, agentImage: AGENT_IMAGE });
+			this.sendJson({ t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st, agentImage: AGENT_IMAGE, gui: true });
 		});
 	}
 
