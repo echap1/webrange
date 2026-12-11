@@ -36,7 +36,7 @@ const PKG_STATE = {
 export class Sidebar {
 	/**
 	 * @param {HTMLElement} root
-	 * @param {object} app  { boxes, store, newWindow(box), newTab(box), boxMenu(box), openSettings(boxName?) }
+	 * @param {object} app  { boxes, store, newWindow(box), newTab(box), uploadTo(box), boxMenu(box), openSettings(boxName?) }
 	 */
 	constructor(root, app) {
 		this.root = root;
@@ -142,8 +142,8 @@ export class Sidebar {
 			box.provision?.state === "failed" && h("p", { className: "err" }, box.provision.error, h("br"), h("small", {}, "The whole output is in /var/log/webrange-ansible.log on the box.")),
 			h("div", { className: "actions" },
 				h("button", { onclick: () => this.app.newWindow(box) }, "New window"),
-				h("button", { onclick: () => this.app.newTab(box) }, "New tab"),
 				h("button", { title: "A web browser window whose requests go out from this box", onclick: () => this.app.newBrowser(box) }, "Web browser"),
+				h("button", { title: "Upload files from your computer into the box's terminal's directory (or drop them on a terminal)", onclick: () => this.app.uploadTo(box) }, "Upload…"),
 				h("button", { onclick: () => this.app.openSettings(box.name) }, "Configure…"),
 			),
 			box.isImage && h("h3", {}, "Container image"),

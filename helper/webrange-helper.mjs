@@ -40,6 +40,8 @@
 //                                                  (the helper's own ids). It stays paused until the page sends resume.
 //   binary, both ways:     u32 id (big-endian), then the bytes (TCP) or one datagram (UDP)
 //   Docker (docker.mjs), page -> helper: {t:"d.pull"|"d.build"|"d.up"|"d.run"|"d.exec"|"d.tcp"|"d.logs"|"d.rm"|"d.down", id, ...}
+//                          {t:"d.nix-missing", id, paths} -> {missing}; {t:"d.nix-put", id} then a tar on id, then end (store paths into the Nix volume);
+//                          {t:"d.nix-add", id, range, box, nix:{paths, links}}; d.run's box may carry nix too
 //                          {t:"d.resize", id, cols, rows}; helper -> page: {t:"d.res", id, ok|error, ...}  {t:"d.progress", id, ...}
 //                          {t:"d.exited", id, code} (a terminal's command ended)  {t:"d.exit", range, box, code} (a box's container stopped)
 //                          hello carries docker: {version, os, arch} or {error} (this computer's Docker)

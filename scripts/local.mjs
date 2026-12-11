@@ -10,6 +10,11 @@
 //   - a container with two NICs routes between the range's networks for an
 //     in-browser box on the far side (routes set by the sidecar);
 //   - `files:` (with an owner from the image) and `init:` land in the container;
+//   - Nix `packages:` on top of images, built for the image's machine: the
+//     store volume mounted read-only (nginx), or copied into an image with a
+//     /nix/store of its own (the build), on PATH before the command starts;
+//     a package added while the box runs; nmap from a container scans an
+//     in-browser box;
 //   - a terminal (docker exec on a pty) and a TCP connection from inside the
 //     box (openTcp, what web browser windows use);
 //   - the sidebar names the backend, Settings offers it;
@@ -72,6 +77,7 @@ boxes:
       setsid nc -lk -p 8080 -e /usr/local/bin/hi </dev/null >/dev/null 2>&1 &
   - name: web
     image: ${P}nginx:alpine
+    packages: [nmap, hello]
     nics:
       - net: lan
         ip: 10.40.0.20
@@ -85,11 +91,12 @@ boxes:
       dockerfile: |
         FROM ${P}busybox
         COPY page.html /www/index.html
-        RUN echo built > /www/built.txt
-        CMD ["httpd", "-f", "-p", "8000", "-h", "/www"]
+        RUN echo built > /www/built.txt && mkdir -p /nix/store
+        CMD ["sh", "-c", "hello > /www/hello.txt; exec httpd -f -p 8000 -h /www"]
       context:
         - path: page.html
           content: <h1>built app</h1>
+    packages: [hello]
     nics:
       - net: lan
         ip: 10.40.0.30
@@ -188,6 +195,19 @@ check("container -> browser box", /hello from the browser/.test(r.out), r.out);
 
 r = await run("web", "wget -qO- -T 10 http://app:8000/built.txt");
 check("container -> container (a Dockerfile build's RUN output)", r.out === "built", r.out);
+
+r = await run("web", "nmap --version | head -1; hello; readlink /usr/local/bin/nmap; touch /nix/store/x 2>&1; grep ' /nix/store ' /proc/mounts");
+check("Nix packages on an image (x86_64 for amd64), store volume mounted read-only", /Nmap version/.test(r.out) && /Hello, world!/.test(r.out) && /Read-only/i.test(r.out) && /\/nix\/store ext4|\/nix\/store \S+ ro/.test(r.out), r.out.replace(/\n/g, " | "));
+r = await run("web", "nmap -Pn -n -p 8080,8081 10.40.0.10 | grep -E '^80'");
+check("nmap in a container scans an in-browser box", /8080\/tcp\s+open/.test(r.out) && /8081\/tcp\s+closed/.test(r.out), r.out.replace(/\n/g, " | "));
+r = await run("app", "cat /www/hello.txt; ls /nix/store | wc -l; grep -c ' /nix/store ' /proc/mounts");
+check("an image with its own /nix/store gets the paths copied in, before its command runs", /Hello, world!/.test(r.out) && r.out.split("\n")[2] === "0", r.out.replace(/\n/g, " | "));
+const pk = await page.evaluate(() => Object.fromEntries(["web", "app"].map((n) => [n, Object.fromEntries([...window.webrange.boxes.get(n).packages].map(([p, s]) => [p, s.state + (s.error ? ` ${s.error}` : "")]))])));
+check("package states", Object.values(pk).every((b) => Object.values(b).every((s) => s === "ready")), JSON.stringify(pk));
+t = Date.now();
+await page.evaluate(() => window.webrange.boxes.get("web").addPackage("socat"));
+r = await run("web", "socat -V | head -2");
+check("a package added while the box runs", /socat version/.test(r.out), `${r.out.split("\n")[1] ?? r.out} in ${((Date.now() - t) / 1000).toFixed(1)} s`);
 
 if (process.env.HEAVY) {
 	const until = async (box, cmd, re, secs) => {

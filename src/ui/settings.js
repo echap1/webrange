@@ -56,7 +56,20 @@ export class Settings {
 		this.app = app;
 		// A <dialog> opened with show(), not showModal(): no backdrop, nothing else blocked.
 		this.dialog = h("dialog", { className: "win settings", style: { "--vm": "#3daee9" }, "aria-label": "Range settings", onclose: () => this.onClosed() });
-		this.dialog.addEventListener("pointerdown", () => this.focus(), true);
+		this.dialog.addEventListener("pointerdown", (e) => {
+			this.focus();
+			if (e.button === 0) this.pointerDown = true;
+		}, true);
+		const up = () => {
+			if (!this.pointerDown) return;
+			this.pointerDown = false;
+			// After the click event (it fires right after pointerup), so its handler sees the old DOM.
+			setTimeout(() => this.renderPending && this.draft && this.dialog.open && this.render());
+		};
+		this.dialog.addEventListener("change", () => { this.changing = true; }, true);
+		this.dialog.addEventListener("change", () => { this.changing = false; });
+		addEventListener("pointerup", up, true);
+		addEventListener("pointercancel", up, true);
 		this.dialog.addEventListener("focusin", () => this.focus());
 		this.dialog.addEventListener("keydown", (e) => {
 			// Escape closes it, unless something inside (a menu, the package search, the editor) used it.
@@ -159,6 +172,7 @@ export class Settings {
 
 	onClosed() {
 		this.draft = null;
+		this.shown = null;
 		this.editor?.destroy();
 		this.editor = null;
 	}
@@ -185,6 +199,20 @@ export class Settings {
 	}
 
 	render() {
+		// A change event (an input losing focus) while a click is under way: redrawing now would
+		// replace the button under the pointer and the click would never land. Redraw once it has.
+		// Same for a change from Tab: the focus is on its way to the next field, which a redraw now
+		// would take away. Redraw on the next tick, when the focus has landed.
+		if (this.pointerDown || this.changing) {
+			if (!this.renderPending && !this.pointerDown) setTimeout(() => this.renderPending && this.draft && this.dialog.open && this.render());
+			this.renderPending = true;
+			return;
+		}
+		this.renderPending = false;
+		// Same page as before (not another section or box): keep scroll positions and the focus.
+		const shown = `${this.section}:${this.section === "boxes" ? this.boxIdx : ""}`;
+		const keep = shown === this.shown ? this.snapshot() : null;
+		this.shown = shown;
 		this.syncYaml();
 		const body = this.section === "boxes" ? this.boxesView() : this.section === "networks" ? this.networksView()
 			: this.section === "ctf" ? this.ctfView() : this.section === "readme" ? this.readmeView() : this.section === "ansible" ? this.ansibleView() : this.section === "config" ? this.configView() : this.storageView();
@@ -197,6 +225,39 @@ export class Settings {
 		);
 		this.renderChrome();
 		if (this.section === "config") this.editor.mounted();
+		if (keep) this.restore(keep);
+	}
+
+	/** Where each scrolled box is and what has the focus, by DOM path, so a redraw can put them back. */
+	snapshot() {
+		const path = (el) => {
+			const p = [];
+			for (; el && el !== this.dialog; el = el.parentElement) p.unshift([...el.parentElement.children].indexOf(el));
+			return el ? p : null;
+		};
+		const scrolls = [];
+		for (const el of this.dialog.querySelectorAll("*")) if (el.scrollTop || el.scrollLeft) scrolls.push([path(el), el.scrollTop, el.scrollLeft]);
+		const a = document.activeElement;
+		const focus = a && a !== this.dialog && this.dialog.contains(a) && !a.closest(".cm-editor") ? {
+			path: path(a), tag: a.tagName,
+			sel: typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd, a.selectionDirection] : null,
+		} : null;
+		return { scrolls, focus };
+	}
+
+	restore({ scrolls, focus }) {
+		const at = (p) => p.reduce((el, i) => el?.children[i], this.dialog);
+		if (focus) {
+			const el = at(focus.path);
+			if (el?.tagName === focus.tag) {
+				el.focus({ preventScroll: true });
+				if (focus.sel) try { el.setSelectionRange(...focus.sel); } catch {}
+			}
+		}
+		for (const [p, top, left] of scrolls) {
+			const el = at(p);
+			if (el) { el.scrollTop = top; el.scrollLeft = left; }
+		}
 	}
 
 	/** Nav counts and footer (problems, Apply): redrawn on every YAML keystroke without touching the editor. */
@@ -482,11 +543,11 @@ export class Settings {
 			if (list.length) b.files = list;
 			else delete b.files;
 		};
-		const editor = this.filesEditor(files, setFiles, ansible ? { relative: true, ext: ".yml", folder: true } : {});
+		const editor = this.filesEditor(files, setFiles, ansible ? { relative: true, ext: ".yml", folder: true } : { web: true });
 		if (ansible) return h("div", { className: "field" }, h("span", {}, "Project files"), editor,
 			h("small", {}, "The playbook and everything beside it, at paths relative to the project: roles/web/tasks/main.yml, templates/, group_vars/all.yml, ansible.cfg. Each box the playbook targets gets a copy in /etc/webrange/ansible. They travel in the range link, so keep them small."));
 		return h("div", { className: "field" }, h("span", {}, "Files"), editor,
-			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small.`));
+			h("small", {}, `Written at boot${b.image ? " inside the image" : ""}, after packages are linked and before ${b.image ? "the image's command and " : ""}the startup script. Mode in octal (default 644); owner is user or user:group (default root). Files travel in the range link, so keep them small, or give a web address to download them from at boot.`));
 	}
 
 	/**
@@ -495,19 +556,23 @@ export class Settings {
 	 * `relative`: paths relative to a folder, no owner; `ext` for new files'
 	 * names; `folder`: an Add folder button. `setFiles(list)` stores it.
 	 */
-	filesEditor(files, setFiles, { relative = false, ext = "", folder = false } = {}) {
+	filesEditor(files, setFiles, { relative = false, ext = "", folder = false, web = false } = {}) {
 		const rerender = () => this.render();
 		const opt = (f, k, v) => {
 			if (v) f[k] = v;
 			else delete f[k];
 		};
+		// Big files' bytes stay out of the form (a textarea of megabytes stalls every redraw) until asked for.
+		this.shownFiles ??= new WeakSet();
 		const fileRow = (f, i) => {
-			const binary = f.base64 != null;
-			let bytes = null;
-			try {
-				bytes = fileBytes(f);
-			} catch {}
-			const text = bytes && asText(bytes);
+			const kind = f.url != null ? "url" : f.base64 != null ? "base64" : "text";
+			const binary = kind === "base64";
+			const size = kind === "url" ? 0 : binary ? base64Size(f.base64) : new TextEncoder().encode(f.content ?? "").length;
+			const valid = !binary || isBase64Text(f.base64);
+			// Whether the bytes read as text (the Text form): decoded once per value, and only for files small enough to show.
+			const asTextOk = !binary ? true : valid && size <= 1 << 20 ? decodedText(f) != null : valid;
+			const big = binary ? size > 1024 : size > 16384;
+			const shown = !big || this.shownFiles.has(f);
 			const upload = h("input", { type: "file", hidden: true, onchange: async (e) => {
 				const file = e.target.files[0];
 				if (!file) return;
@@ -515,22 +580,41 @@ export class Settings {
 				const t = asText(data);
 				delete f.content;
 				delete f.base64;
+				delete f.url;
 				if (t != null) { if (t) f.content = t; }
 				else f.base64 = bytesToBase64(data, 76);
 				if (!f.path || /^(\/root\/)?file\d+(\.yml)?$/.test(f.path)) f.path = relative ? file.name : `/root/${file.name}`;
 				rerender();
 			} });
-			const setKind = (kind) => {
-				if (kind === "base64" && !binary) {
+			const setKind = (to) => {
+				if (to === kind) return;
+				if (to === "url") {
+					delete f.content;
+					delete f.base64;
+					f.url = "";
+				} else if (to === "base64") {
 					const data = new TextEncoder().encode(f.content ?? "");
 					delete f.content;
+					delete f.url;
 					f.base64 = bytesToBase64(data, 76);
-				} else if (kind === "text" && binary && text != null) {
+				} else if (kind === "url") {
+					delete f.url;
+				} else {
+					const text = decodedText(f);
+					if (text == null) return rerender(); // not text after all: stays base64
 					delete f.base64;
 					if (text) f.content = text;
 				}
 				rerender();
 			};
+			const toggle = (on) => {
+				if (on) this.shownFiles.add(f);
+				else this.shownFiles.delete(f);
+				rerender();
+			};
+			const what = kind === "url" ? "downloaded when the box boots"
+				: !valid ? "not valid base64"
+				: `${size.toLocaleString()} bytes${size > 32768 ? ": big files make long links (a web address keeps it short)" : ""}`;
 			return h("div", { className: "filerow" },
 				h("div", { className: relative ? "filehead noowner" : "filehead" },
 					h("input", { value: f.path ?? "", className: "mono path", spellcheck: false, placeholder: relative ? `relative/path${ext}` : "/absolute/path", "aria-label": "Path",
@@ -541,15 +625,21 @@ export class Settings {
 						onchange: (e) => { opt(f, "owner", e.target.value.trim()); rerender(); } }),
 					h("button", { className: "x", title: `Remove ${f.path || "file"}`, onclick: () => { setFiles(files.filter((_, j) => j !== i)); rerender(); } }, "×")),
 				h("div", { className: "filebar" },
-					h("select", { title: "How the file's bytes are written in the config", "aria-label": "Content form", onchange: (e) => setKind(e.target.value) },
-						h("option", { value: "text", selected: !binary, disabled: binary && text == null }, "Text"),
-						h("option", { value: "base64", selected: binary }, "Base64 (binary)")),
+					h("select", { title: "Where the file's bytes come from", "aria-label": "Content form", onchange: (e) => setKind(e.target.value) },
+						h("option", { value: "text", selected: kind === "text", disabled: binary && !asTextOk }, "Text"),
+						h("option", { value: "base64", selected: binary }, "Base64 (binary)"),
+						(web || kind === "url") && h("option", { value: "url", selected: kind === "url" }, "Web address")),
 					h("button", { title: "Fill this file from one on your computer", onclick: () => upload.click() }, "Upload…"),
 					upload,
-					h("small", {}, bytes ? `${bytes.length.toLocaleString()} bytes${bytes.length > 32768 ? ": big files make long links" : ""}` : "not valid base64")),
-				h("textarea", { rows: Math.min(8, Math.max(2, ((binary ? f.base64 : f.content) ?? "").split("\n").length)), spellcheck: false, "aria-label": binary ? "Base64" : "Content",
-					value: (binary ? f.base64 : f.content) ?? "", placeholder: binary ? "base64" : "(empty file)",
-					oninput: (e) => { opt(f, binary ? "base64" : "content", e.target.value); }, onchange: rerender }),
+					h("small", {}, what),
+					big && kind !== "url" && h("button", { className: "link", onclick: () => toggle(!shown) }, shown ? "Hide" : binary ? "Show base64" : "Show text")),
+				kind === "url"
+					? h("input", { type: "url", value: f.url ?? "", className: "mono", spellcheck: false, placeholder: "https://example.com/tool", "aria-label": "Web address",
+						title: "Fetched by this page when the box boots: the server must allow other sites to fetch it (CORS), as GitHub (raw files, releases) does",
+						oninput: (e) => { f.url = e.target.value.trim(); }, onchange: rerender })
+					: shown && h("textarea", { rows: Math.min(8, Math.max(2, ((binary ? f.base64 : f.content) ?? "").split("\n", 9).length)), spellcheck: false, "aria-label": binary ? "Base64" : "Content",
+						value: (binary ? f.base64 : f.content) ?? "", placeholder: binary ? "base64" : "(empty file)",
+						oninput: (e) => { opt(f, binary ? "base64" : "content", e.target.value); }, onchange: rerender }),
 			);
 		};
 		const addFile = () => {
@@ -1218,6 +1308,30 @@ function reference() {
 }
 
 /** Bytes as text, if they are UTF-8 with no NULs (a text file); else null. */
+/** Bytes in a base64 value (line breaks ignored), without decoding it. */
+function base64Size(b64) {
+	const t = String(b64 ?? "").replace(/\s+/g, "");
+	return Math.max(0, Math.floor((t.length * 3) / 4) - (t.endsWith("==") ? 2 : t.endsWith("=") ? 1 : 0));
+}
+
+const isBase64Text = (s) => {
+	const t = String(s ?? "").replace(/\s+/g, "");
+	return t.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(t);
+};
+
+/** A base64 file's bytes as text (null if they aren't UTF-8 text), decoded once per value. */
+const decoded = new WeakMap();
+function decodedText(f) {
+	const c = decoded.get(f);
+	if (c && c.b64 === f.base64) return c.text;
+	let text = null;
+	try {
+		text = asText(fileBytes(f));
+	} catch {}
+	decoded.set(f, { b64: f.base64, text });
+	return text;
+}
+
 function asText(bytes) {
 	if (bytes.includes(0)) return null;
 	try {

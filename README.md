@@ -92,6 +92,16 @@ Safari 27+. The default range boots in a few seconds. Change it with
   close tab, Ctrl+Shift+C / Ctrl+Shift+V copy and paste, Ctrl+Shift+F find,
   Ctrl+Shift+K clear, Ctrl +/-/0 text size. Closing a window closes its
   terminals; the sidebar reopens it.
+- **Uploading files**: drag files or folders from your computer onto a
+  terminal. While you drag, the window shows where they'll go: the box,
+  the shell's working directory and the user who'll own them. Dropping
+  opens a list of the files with their sizes, marks one that would
+  replace a file already there, and lets you change the directory
+  (a missing one is made) before **Upload**. Files land owned by the
+  shell's user; ELF binaries and `#!` scripts come out executable. The
+  sidebar's **Upload…** button (and File > Upload Files… in a terminal)
+  picks files instead, into the box's current terminal. Works for boxes
+  in the browser and for boxes in Docker on your computer.
 - **Web browser windows**: the sidebar's **Web browser** button (or New
   Web Browser in a box's menu) opens one for that box. Type an address
   as the box would (`10.10.0.20`, `target`, `target:8080/admin`) or pick
@@ -213,7 +223,7 @@ Each box:
 | `nics` | | Network cards, `eth0`, `eth1`, ... in order: a list of `{ net, ip }`, at most 4, one per network. A box with no cards has no network. |
 | `router` | `true` with 2+ cards | Whether the box forwards packets between its networks. |
 | `packages` | | Nix packages: `name`, `name@version` or `/nix/store/<hash>-name`. |
-| `files` | | Files written into the box at boot: a list of `{ path, content \| base64, mode, owner }`. See [Files](#files). |
+| `files` | | Files written into the box at boot: a list of `{ path, content \| base64 \| url, mode, owner }`. See [Files](#files). |
 | `init` | | Shell script run as root once the network is up. Packages are already linked and `files` written, so it can use them. |
 | `image` | | Run a container image as the box, e.g. `nginx:alpine` or `ghcr.io/owner/name:tag`. See [Container images](#container-images-docker). |
 | `env` | | Image boxes: environment variables for the image's command, terminals and `init` (like `docker run -e`). |
@@ -253,20 +263,26 @@ boxes:
           echo hello from $(hostname)
       - path: /opt/blob.bin
         base64: AAEC/w==                # binary files: the bytes as base64 (line breaks ignored)
+      - path: /opt/linpeas.sh
+        url: https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas.sh   # downloaded at boot
+        mode: "755"
 ```
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `path` | (required) | Absolute path. An existing file there is replaced (a symlink is replaced, not followed); symlinked parent directories are followed inside the box's own root. |
 | `content` | | The file's text. |
-| `base64` | | Instead of `content`: the file's bytes as base64, for binary files. With neither, the file is empty. |
+| `base64` | | Instead of `content`: the file's bytes as base64, for binary files. With none of the three, the file is empty. |
+| `url` | | Instead of `content`: an http(s) address the page downloads the file from when the box boots (once per page; a restart reuses it), so a big file stays out of the range link. The server must let other sites fetch it (CORS), as GitHub's raw files and release downloads do; a GitHub host the site's registry proxy relays is tried through it if the direct request can't be made. A file that can't be downloaded fails its box, saying why. |
 | `mode` | `644` | Permissions in octal, e.g. `"755"`. |
 | `owner` | `root` | `user` or `user:group`, names or numbers, looked up in the box's own `/etc/passwd` and `/etc/group` (the image's, in an image box). A user alone gets their own group. |
 
 In Settings, each box's **Files** list edits the same keys: type the text,
 or **Upload…** a file from your computer (text files become `content`,
-anything else `base64`). Files travel in the range link like everything
-else, so keep them small: a link with a big file in it gets long. Binary
+anything else `base64`), or pick **Web address** for `url`. A file's
+base64 (over 1 KB) or text (over 16 KB) stays folded away until you ask
+to see it. Files travel in the range link like everything
+else, so keep them small (or give a `url`): a link with a big file in it gets long. Binary
 files ride in the link as raw bytes rather than base64 (see [Links](#links)).
 
 ### Example: two subnets and a router
@@ -391,7 +407,8 @@ and a command that isn't there is just "not found" (unkernel's image
 would otherwise install a package for any unknown command). Add what a
 box needs to its `packages`. Foreign binaries (x86_64 on an arm64 box)
 run through the box's `qemu-user` package, if it has one; container
-image boxes keep whatever package manager their image ships.
+image boxes keep whatever package manager their image ships, and get
+their `packages` too, also when they run in Docker on your computer.
 
 ## Container images (Docker)
 
@@ -911,8 +928,15 @@ What changes, and what doesn't:
 - **Terminals** are `docker exec` shells (bash if the image has it), and
   **web browser windows** connect from inside the box (its sidecar), so
   `localhost` is the box.
-- **Not on local boxes**: Nix `packages:` (put the program in the image,
-  e.g. with a `build:`), GUI apps, Ansible (boxes the playbook targets
+- **Nix `packages:`** go on top of the image, built for the image's
+  machine (`x86_64-linux` for an amd64 image): the page fetches and checks
+  them as for any box, the helper keeps them in a Docker volume
+  (`webrange-nix-store`, so each is sent once per computer), mounts it
+  read-only at `/nix/store`, and links their programs into
+  `/usr/local/bin`, all before the image's command starts. An image with
+  a `/nix/store` of its own gets the paths copied into it instead.
+  `docker volume rm webrange-nix-store` frees the space.
+- **Not on local boxes**: GUI apps, Ansible (boxes the playbook targets
   stay in the browser), and `memoryMiB` (containers get what Docker
   allows). Plain boxes always run in the browser.
 - **Cleanup**: everything the helper starts is labelled and removed when
@@ -983,7 +1007,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | Script | Checks | Notes |
 | --- | --- | --- |
 | `node scripts/smoke.mjs` | The default range: ping both ways, names, the web page, 8 MiB of TCP, `nmap` from Nix, the store reloading from OPFS with zero downloads, typing in both terminals, the Settings window. | `NO_OPFS=1` runs it as a browser that denies OPFS. |
-| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides, files (text and base64, mode, owner), host LAN (per network and per box), the helper address and port forwards, and every key of `ansible:` (playbook, limit, files, groups, vars) shows in the form; typing, switching forms and uploading text and binary files; form edits of each land in the YAML; the Reference lists every key and its examples parse; a `readme:` written in Settings > README applies without a restart, opens the README window and rides in the link. | No downloads; only the README is applied. |
+| `node scripts/settings.mjs` | Settings forms and config file cover the same keys: a config using image, command, env, platform, arch alias, distro, memory outside the presets, router overrides, files (text and base64, mode, owner), host LAN (per network and per box), the helper address and port forwards, and every key of `ansible:` (playbook, limit, files, groups, vars) shows in the form; typing, switching forms and uploading text and binary files (a 3 MB one keeps its base64 folded and the form quick), a web address (`url:`); form edits of each land in the YAML; the Reference lists every key and its examples parse; a `readme:` written in Settings > README applies without a restart, opens the README window and rides in the link. | No downloads; only the README is applied. |
 | `node scripts/link.mjs` | Range links: configs come back from their link character for character (base64 laid out every way, odd layouts kept inline), binaries and big configs ride as `#x=` (LZMA), short ones stay `#c=`, old `#c=` and `#z=` links open; prints link sizes and encode times for a binary and big text files. | No downloads. |
 | `node scripts/multinet.mjs` | Four boxes on three networks through two routers: ping and 4 MiB TCP end to end, TCP over a router's `eth1`, adding a card in Settings. | |
 | `node scripts/picker.mjs` | The package picker. | Fakes nixmultiverse.com; runs offline. |
@@ -992,6 +1016,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/x86-bench.mjs` | Not a pass/fail test: times an x86-64 image (`IMAGE`, default `vulhub/wordpress:6.9.4`) under qemu-user on arm64 and on an amd64 box: range up, its web service answering another box, request latency, and work inside the image. | Needs Docker Hub (`NODE_USE_ENV_PROXY=1` behind a proxy). About 15 minutes. |
 | `node scripts/images.mjs` | Image boxes: `nginx:alpine` natively, busybox with `command` and `env`, an amd64 image through qemu-user, terminals and packages in images, zero pulls on reload. | Needs Docker Hub. `X86_IMAGES=1` adds an `arch: amd64` image box; `IMAGE_PREFIX=mirror.gcr.io/library/` avoids Docker Hub's rate limit; `NODE_USE_ENV_PROXY=1` behind an HTTPS proxy. |
 | `node scripts/build.mjs` | Dockerfile builds: an amd64 stage's `RUN` through qemu-user, a two-stage build (build args and `ARG` defaults, `ENV`, `RUN`, a deleted file staying deleted, `COPY` of a file, a directory and a glob with `--chown` and `--chmod`, `ADD` of a `.tar.gz`, `COPY <<EOF`, `COPY --from`, `WORKDIR`, `USER`, `CMD`); `RUN` downloading through the egress by address and by name; the image running its `CMD` as its user; a reload building nothing; a changed last step rerunning only that step; the build in Settings. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`). About a minute. |
+| `node scripts/upload.mjs` | Uploads: files dropped on a terminal go into its shell's directory (the overlay names box, directory and user; the list marks a replaced file and an executable), owned by the shell's user, byte for byte, with no partial files left; the box's Upload… button picks a file into an image box's terminal, into a new directory; `url:` files are downloaded at boot, and one that can't be fails its box. | `LOCAL=1` runs the image box in local Docker through the helper (needs dockerd; `WEBRANGE_AGENT_IMAGE` as for `local.mjs`); `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. Downloads the README from raw.githubusercontent.com. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
 | `node scripts/local.mjs` | Boxes on your computer through the real helper and this machine's Docker: a pulled image and a Dockerfile build run as containers while plain boxes stay in the page, all on the range's networks; HTTP and 5 MiB each way between an in-browser box and a container, container to in-browser box and to container, an in-browser box reaching a container through a container router, `files:` owners, hostname and routes, a terminal on a pty, `openTcp` from inside the box (and a refused port), the sidebar and Settings, and every container and network gone when the page closes. | Needs Docker and image pulls (`IMAGE_PREFIX=mirror.gcr.io/library/` and `WEBRANGE_AGENT_IMAGE=mirror.gcr.io/library/python:3.12-alpine` avoid Docker Hub's limit). `HEAVY=1` adds Vulhub's flask/ssti and log4j Solr and times their first answer. `ENGINE=vm` runs it all in the helper's VM instead (`WEBRANGE_ENGINE_URL=` a directory of `engine/build-guest.sh` output, `WEBRANGE_QEMU=` a QEMU); `HELPER_BIN=` tests a one-file helper. About 30 s with images cached (VM, no KVM: about 3 min). |

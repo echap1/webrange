@@ -146,6 +146,7 @@ export const SCHEMA = {
 				path: { ...str, doc: "Where it goes: an absolute path, e.g. /etc/motd. Missing directories are made; an existing file is replaced." },
 				content: { ...str, doc: "The file's text (use | for several lines). Empty if neither this nor base64 is given." },
 				base64: { ...str, doc: "Instead of content: the file's bytes as base64, for binary files (line breaks are ignored)." },
+				url: { ...str, doc: "Instead of content: a web address (http or https) to download the file from when the box boots, so big files stay out of the range link. The page fetches it, so the server must allow that (CORS), as GitHub's raw files and releases do." },
 				mode: { ...str, pattern: /^[0-7]{3,4}$/, hint: 'an octal mode like "644" or "0755"', doc: 'Permissions in octal, e.g. "755" for a script (default 644). Quote it: YAML reads 0755 as a number.' },
 				owner: { ...str, doc: "user or user:group (names or numbers, looked up in the box's own /etc/passwd, the image's for image boxes; default root). user alone takes the user's group." },
 			} }, doc: "Files written into the box at boot (inside the image, for image boxes), after packages are linked and before the image's command and init run. They travel in the link, so keep them small." },
@@ -203,7 +204,7 @@ export const EXAMPLES = [
       - wireshark
       - xterm
       - xwayland-satellite   # only for X11 apps such as xterm` },
-	{ title: "Files", doc: "Files written at boot, before init: text with content:, binary bytes with base64:. mode and owner are optional.", yaml: `  - name: files
+	{ title: "Files", doc: "Files written at boot, before init: text with content:, binary bytes with base64:, or url: https://... to download a big one at boot. mode and owner are optional.", yaml: `  - name: files
     files:
       - path: /etc/motd
         content: |

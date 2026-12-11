@@ -15,11 +15,17 @@ import { parseNar } from "../vendor/trynix/nar.js";
 import { verifyHash } from "../vendor/trynix/hash.js";
 import { bootable, indexFile, mergeVersions, shardOf } from "../vendor/trynix/multiverse.js";
 import { MULTIVERSE_URL } from "../vendor/trynix/config.js";
-import { XzReadableStream, zstdDecompress } from "../vendor/deps/dist/deps.mjs";
+import { XzReadableStream, ZstdDecompress } from "../vendor/deps/dist/deps.mjs";
 import { MANIFEST, fileName, openStoreDir, toManifest } from "./store-layout.js";
 
 const STORE_PREFIX = "/nix/store/";
 const NAR_CONCURRENCY = 4;
+// A NAR download that arrives short, garbled or failing its hash is fetched
+// again, the later tries past the browser's HTTP cache (a cache entry left by
+// an interrupted download is the usual way the same bad bytes come back).
+const NAR_ATTEMPTS = 4;
+// A download that sends nothing for this long is dropped and tried again.
+const NAR_STALL_MS = 60_000;
 const basenameOf = (storePath) => storePath.slice(STORE_PREFIX.length).split("/")[0];
 const DEFAULT_SYSTEM = "aarch64-linux";
 
@@ -69,6 +75,9 @@ export class NixStore {
 		this.installing = new Map();
 		/** Called with { basename, manifest, files } for each path kept in memory. */
 		this.onMemoryPath = () => {};
+		/** How NARs are downloaded (tests swap in a flaky one). */
+		this.narFetch = (url, init) => fetch(url, init);
+		this.stallMs = NAR_STALL_MS;
 	}
 
 	/** Whether a small file can be written (OPFS can exist and still refuse writes). */
@@ -135,34 +144,45 @@ export class NixStore {
 		const totalBytes = missing.reduce((n, i) => n + (i.fileSize || 0), 0);
 		onProgress({ phase: "fetch", done, total, bytes, totalBytes });
 		const queue = [...missing];
+		// Bytes of NARs still downloading, so one big NAR shows progress as it
+		// arrives rather than jumping at the end (at most 4 updates a second).
+		let partial = 0, lastTick = 0;
+		const onBytes = (n, name) => {
+			partial += n;
+			const now = performance.now();
+			if (now - lastTick < 250) return;
+			lastTick = now;
+			onProgress({ phase: "fetch", done, total, bytes: bytes + partial, totalBytes, name });
+		};
 		await Promise.all(Array.from({ length: Math.min(NAR_CONCURRENCY, queue.length) }, async () => {
 			for (let info; (info = queue.shift());) {
-				await this.installOne(info);
+				let mine = 0;
+				await this.installOne(info, (n) => {
+					mine += n;
+					onBytes(n, info.storePath);
+				}).finally(() => (partial -= mine));
 				bytes += info.fileSize || 0;
-				onProgress({ phase: "fetch", done: ++done, total, bytes, totalBytes, name: info.storePath });
+				onProgress({ phase: "fetch", done: ++done, total, bytes: bytes + partial, totalBytes, name: info.storePath });
 			}
 		}));
 		return infos.map((i) => i.storePath);
 	}
 
-	installOne(info) {
+	installOne(info, onBytes = () => {}) {
 		const base = basenameOf(info.storePath);
 		let p = this.installing.get(base);
 		if (!p) {
-			p = this.fetchAndStore(info, base).finally(() => this.installing.delete(base));
+			p = this.fetchAndStore(info, base, onBytes).finally(() => this.installing.delete(base));
 			this.installing.set(base, p);
 		}
 		return p;
 	}
 
-	async fetchAndStore(info, base) {
+	async fetchAndStore(info, base, onBytes = () => {}) {
 		const signed = await verify(info, readSubstituters());
 		if (signed === false) throw new Error(`${info.storePath}: no trusted signature`);
 		if (signed === null) this.log(`[nix] ${base}: this browser cannot check Ed25519 signatures; relying on the NAR hash`);
-		const res = await fetch(`${info.substituter}/${info.url}`);
-		if (!res.ok) throw new Error(`${info.storePath}: NAR HTTP ${res.status}`);
-		const nar = await decompress(res, info.compression);
-		if ((await verifyHash(nar, info.narHash)) === false) throw new Error(`${info.storePath}: NAR hash mismatch`);
+		const nar = await this.fetchNar(info, base, onBytes);
 		const { manifest, files } = toManifest(parseNar(nar));
 		if (this.dir) {
 			try {
@@ -179,6 +199,83 @@ export class NixStore {
 		this.onMemoryPath({ basename: base, manifest, files });
 	}
 
+	/**
+	 * The NAR of `info`, decompressed as it downloads and checked against
+	 * the narinfo's FileSize, NarSize and NarHash. onBytes(n) hears the
+	 * compressed bytes as they arrive (negative when a failed try's bytes
+	 * are taken back). A bad or stalled download is retried, the later
+	 * tries with cache: "reload" so the browser refetches rather than
+	 * handing back the same cached bytes; a 404/403/410 is not.
+	 */
+	async fetchNar(info, base, onBytes = () => {}) {
+		const url = `${info.substituter}/${info.url}`;
+		let last;
+		for (let attempt = 1; attempt <= NAR_ATTEMPTS; attempt++) {
+			let got = 0;
+			const counted = (n) => {
+				got += n;
+				onBytes(n);
+			};
+			try {
+				const nar = await this.fetchNarOnce(url, info, attempt > 1, counted);
+				if ((await verifyHash(nar, info.narHash)) === false) throw new Error("NAR hash mismatch");
+				if (attempt > 1) this.log(`[nix] ${base}: fetched on try ${attempt}`);
+				return nar;
+			} catch (e) {
+				onBytes(-got);
+				last = e;
+				if (e?.final || attempt === NAR_ATTEMPTS) break;
+				this.log(`[nix] ${base}: ${e?.message ?? e}; fetching it again (try ${attempt + 1} of ${NAR_ATTEMPTS})`);
+				await new Promise((r) => setTimeout(r, 400 * 2 ** (attempt - 1)));
+			}
+		}
+		throw new Error(`${info.storePath}: ${last?.message ?? last}`);
+	}
+
+	/** One try of fetchNar: stream the body through the decompressor into one buffer. */
+	async fetchNarOnce(url, info, reload, onBytes) {
+		const abort = new AbortController();
+		const res = await this.narFetch(url, { signal: abort.signal, ...(reload ? { cache: "reload" } : {}) });
+		if (!res.ok) throw Object.assign(new Error(`NAR HTTP ${res.status}`), { final: [403, 404, 410].includes(res.status) });
+		const out = new NarSink(info.narSize);
+		const dec = decompressor(info.compression, (chunk) => out.push(chunk));
+		const reader = res.body.getReader();
+		let got = 0;
+		const head = new Uint8Array(16);
+		const fail = (msg) => new Error(`${msg} (${got} bytes starting ${describe(head.subarray(0, Math.min(got, 16)))})`);
+		try {
+			for (;;) {
+				let timer;
+				const stalled = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`NAR download stalled for ${this.stallMs / 1000} s`)), this.stallMs)));
+				const { done, value } = await Promise.race([reader.read(), stalled]).finally(() => clearTimeout(timer));
+				if (done) break;
+				if (got < 16) head.set(value.subarray(0, 16 - got), got);
+				got += value.length;
+				onBytes(value.length);
+				if (info.fileSize && got > info.fileSize) throw fail(`NAR download is longer than ${info.fileSize} bytes`);
+				if (got >= 4 && info.compression === "zstd" && !ZSTD_MAGIC.every((b, i) => head[i] === b)) throw fail("NAR download is not zstd data");
+				try {
+					await dec.push(value);
+				} catch (e) {
+					throw fail(`NAR ${info.compression}: ${e?.message ?? e}`);
+				}
+			}
+			if (info.fileSize && got !== info.fileSize) throw fail(`NAR download was ${got} bytes, expected ${info.fileSize}`);
+			try {
+				await dec.end();
+			} catch (e) {
+				throw fail(`NAR ${info.compression}: ${e?.message ?? e}`);
+			}
+		} catch (e) {
+			abort.abort();
+			reader.cancel().catch(() => {});
+			throw e;
+		}
+		const nar = out.bytes();
+		if (info.narSize && nar.length !== info.narSize) throw new Error(`NAR unpacked to ${nar.length} bytes, expected ${info.narSize}`);
+		return nar;
+	}
+
 	async writeOpfs(base, manifest, files) {
 		const d = await this.dir.getDirectoryHandle(base, { create: true });
 		for (const [i, bytes] of files.entries()) {
@@ -189,6 +286,20 @@ export class NixStore {
 		const w = await (await d.getFileHandle(MANIFEST, { create: true })).createWritable();
 		await w.write(JSON.stringify(manifest));
 		await w.close();
+	}
+
+	/**
+	 * A store path as this store keeps it (store-layout.js): { manifest,
+	 * file(n) -> Promise<Uint8Array> }, for sending it elsewhere (boxes on
+	 * your computer, local.js).
+	 */
+	async readPath(base) {
+		const m = this.memory.get(base);
+		if (m) return { manifest: m.manifest, file: async (n) => new Uint8Array(m.files[n]) };
+		if (!this.dir) throw new Error(`${base} is not in the Nix store`);
+		const d = await this.dir.getDirectoryHandle(base);
+		const manifest = JSON.parse(await (await (await d.getFileHandle(MANIFEST)).getFile()).text());
+		return { manifest, file: async (n) => new Uint8Array(await (await (await d.getFileHandle(fileName(n))).getFile()).arrayBuffer()) };
 	}
 
 	/** What the store holds, for the UI: { mode, persisted, paths, usage, quota }. */
@@ -225,15 +336,69 @@ export class NixStore {
 	}
 }
 
-async function decompress(res, compression) {
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+
+/**
+ * A streaming decompressor: push(chunk) and end(), handing out what it
+ * decodes to `onData`. zstd goes through fzstd's streaming decoder: its
+ * one-shot decompress() garbles inputs past 256 MiB ("invalid zstd data"
+ * on jdk's 407 MB NAR), the streaming one reads them right.
+ */
+function decompressor(compression, onData) {
 	switch (compression) {
 		case "none":
-			return new Uint8Array(await res.arrayBuffer());
-		case "zstd":
-			return zstdDecompress(new Uint8Array(await res.arrayBuffer()));
-		case "xz":
-			return new Uint8Array(await new Response(new XzReadableStream(res.body)).arrayBuffer());
+			return { push: onData, end() {} };
+		case "zstd": {
+			const dec = new ZstdDecompress((chunk) => chunk.length && onData(chunk));
+			return { push: (c) => dec.push(c), end: () => dec.push(new Uint8Array(0), true) };
+		}
+		case "xz": {
+			// xz NARs are rare now (cache.nixos.org serves zstd): decode once whole.
+			const parts = [];
+			return {
+				push: (c) => parts.push(c),
+				async end() {
+					const reader = new XzReadableStream(new Blob(parts).stream()).getReader();
+					for (let r; !(r = await reader.read()).done;) onData(r.value);
+				},
+			};
+		}
 		default:
-			throw new Error(`NAR compression ${compression} is not supported yet`);
+			throw Object.assign(new Error(`NAR compression ${compression} is not supported yet`), { final: true });
 	}
+}
+
+/** Collects a NAR: into one buffer of the narinfo's NarSize, or in parts when that is unknown. */
+class NarSink {
+	constructor(size) {
+		this.buf = size ? new Uint8Array(size) : null;
+		this.parts = [];
+		this.length = 0;
+	}
+
+	push(chunk) {
+		if (this.buf) {
+			if (this.length + chunk.length > this.buf.length) throw new Error(`NAR unpacks to more than ${this.buf.length} bytes`);
+			this.buf.set(chunk, this.length);
+		} else {
+			this.parts.push(chunk.slice());
+		}
+		this.length += chunk.length;
+	}
+
+	bytes() {
+		if (this.buf) return this.length === this.buf.length ? this.buf : this.buf.subarray(0, this.length);
+		const out = new Uint8Array(this.length);
+		let at = 0;
+		for (const p of this.parts) {
+			out.set(p, at);
+			at += p.length;
+		}
+		return out;
+	}
+}
+
+function describe(bytes) {
+	const text = new TextDecoder().decode(bytes);
+	return /^[\x20-\x7e\s]+$/.test(text) ? JSON.stringify(text) : [...bytes].map((b) => b.toString(16).padStart(2, "0")).join(" ");
 }
