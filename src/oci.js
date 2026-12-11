@@ -32,6 +32,7 @@ import { Sha256 } from "./sha256.js";
 import { TarIndexer } from "./tar.js";
 import { ZstdDecompress } from "../vendor/deps/dist/deps.mjs";
 import { OCI_DIR, LAYER_MANIFEST, LAYER_TAR } from "./oci-fs.js";
+import { usage } from "./opfs-usage.js";
 
 const MANIFEST_TYPES = [
 	"application/vnd.oci.image.index.v1+json",
@@ -319,6 +320,8 @@ export class ImageStore {
 		const layers = manifest.layers.filter((l) => !/foreign|nondistributable/.test(l.mediaType ?? ""));
 		const missing = [];
 		for (const l of layers) if (!(await this.hasLayer(hexOf(l.digest)))) missing.push(l);
+		const have = layers.filter((l) => !missing.includes(l)).map((l) => hexOf(l.digest)).filter((h) => !this.memory.has(h));
+		if (this.layersDir && have.length) usage.touch(have.map((h) => `oci/${h}`));
 		const totalBytes = missing.reduce((n, l) => n + (l.size || 0), 0);
 		let done = 0, bytes = 0;
 		onProgress({ done, total: missing.length, bytes, totalBytes });
@@ -358,6 +361,8 @@ export class ImageStore {
 
 	/** The image plus, for layers kept in memory, their bytes for the worker. */
 	withMemory(image) {
+		// In use from now: never evicted from under this tab's boxes (opfs-usage.js).
+		if (this.layersDir) usage.touch(image.layers.filter((h) => !this.memory.has(h)).map((h) => `oci/${h}`));
 		const memory = image.layers.filter((h) => this.memory.has(h)).map((h) => ({ hex: h, ...this.memory.get(h) }));
 		return { ...image, memory };
 	}
@@ -407,7 +412,7 @@ export class ImageStore {
 		if (!writer) chunks = [];
 		// OPFS writes cost per call, and decompression hands out small
 		// chunks: write them in batches of WRITE_BATCH bytes.
-		let batch = [], batched = 0;
+		let batch = [], batched = 0, seenTar = 0;
 		const flush = async () => {
 			if (!batched) return;
 			const blob = new Blob(batch);
@@ -431,6 +436,7 @@ export class ImageStore {
 				const { value, done } = await reader.read();
 				if (done) break;
 				indexer.push(value);
+				seenTar += value.length;
 				if (writer) {
 					batch.push(value);
 					batched += value.length;
@@ -455,6 +461,7 @@ export class ImageStore {
 			const w = await (await dir.getFileHandle(LAYER_MANIFEST, { create: true })).createWritable();
 			await w.write(JSON.stringify(manifest));
 			await w.close();
+			usage.touch([`oci/${hex}`], seenTar);
 			return;
 		}
 		const tar = new Uint8Array(await new Blob(chunks).arrayBuffer());
@@ -485,6 +492,7 @@ export class ImageStore {
 				const m = await (await dir.getFileHandle(LAYER_MANIFEST, { create: true })).createWritable();
 				await m.write(JSON.stringify(manifest));
 				await m.close();
+				usage.touch([`oci/${hex}`], tar.length);
 				return result;
 			} catch (e) {
 				this.log(`[oci] OPFS write failed (${e?.name ?? e}); keeping built layers in memory`);
@@ -506,6 +514,7 @@ export class ImageStore {
 		}
 		if (!rec) return null;
 		if (rec.layer && !(await this.hasLayer(rec.layer))) return null;
+		if (rec.layer && this.layersDir && !this.memory.has(rec.layer)) usage.touch([`oci/${rec.layer}`]);
 		return rec;
 	}
 
@@ -572,5 +581,6 @@ export class ImageStore {
 			if (!d) continue;
 			for await (const [name] of d.entries()) await d.removeEntry(name, { recursive: true }).catch(() => {});
 		}
+		await usage.settle();
 	}
 }
