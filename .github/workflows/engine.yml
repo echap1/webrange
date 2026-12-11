@@ -55,6 +55,7 @@ jobs:
   qemu-windows:
     name: QEMU for Windows
     runs-on: windows-2025
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash

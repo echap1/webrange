@@ -21,7 +21,6 @@ echo "QEMU from $url"
 curl -fsSL -o "$work/setup.exe" "$url"
 sz=$(command -v 7z || command -v 7z.exe || echo "/c/Program Files/7-Zip/7z.exe")
 "$sz" x -y -o"$work/x" "$work/setup.exe" >/dev/null
-ls "$work/x" | head -50
 b=$work/qemu
 mkdir -p "$b/share"
 cp "$work/x/qemu-system-x86_64.exe" "$work/x/qemu-img.exe" "$work"/x/*.dll "$b/"
@@ -29,9 +28,9 @@ for f in "$work"/x/share/*; do
 	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png|*.ico) ;; *) cp -a "$f" "$b/share/" ;; esac
 done
 # Some builds keep the firmware next to the programs, not in share/.
-for f in "$work"/x/*.bin "$work"/x/*.rom; do [ -e "$f" ] && cp "$f" "$b/share/"; done
+for f in "$work"/x/*.bin "$work"/x/*.rom; do if [ -e "$f" ]; then cp "$f" "$b/share/"; fi; done
 basename "$url" > "$b/VERSION"
 # It must run from the bundle alone.
-(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version && /usr/bin/timeout 60 ./qemu-img.exe --version)
+(cd "$b" && PATH=/c/Windows/System32:/c/Windows ./qemu-system-x86_64.exe --version && ./qemu-img.exe --version)
 tar -C "$work" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
