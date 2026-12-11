@@ -32,7 +32,7 @@ import { MAX_NICS, PALETTE, bytesToBase64, fileBytes, isRouter, joinArgs, nextFr
 import { EXAMPLES, SCHEMA, configFromSpec, parseConfig, sameSpec } from "../config.js";
 import { ConfigEditor } from "./config-editor.js";
 import { DEFAULT_HELPER } from "../hostnet.js";
-import { BACKENDS, getBackend, setBackend } from "../local.js";
+import { BACKENDS, ENGINES, getBackend, getEngine, setBackend, setEngine } from "../local.js";
 import { ARCHES, normalizeArch } from "../arch.js";
 import { HASH_RE, hashFlag } from "../ctf.js";
 import { netGroup, playbookOf, targetsOf } from "../ansible.js";
@@ -1126,7 +1126,7 @@ export class Settings {
 					hn ? ` Your computer's networks: ${hn.lan.map((c) => c.text).join(", ") || "none found"}; boxes may reach ${st.hello.allow.join(", ") || "nothing"}.` : "")
 				: h("p", { className: "warn" }, `Helper not connected (${st.error ?? "connecting"}) at ${st.url}. ${waits} wait for it.`),
 			st?.up && local && (d?.error ? h("p", { className: "warn" }, `Boxes on your computer: ${d.error}.`)
-				: h("p", { className: "ok" }, `Boxes on your computer: Docker ${d?.version ?? "?"} (${d?.os}/${d?.arch}), running ${[...local.boxes.keys()].join(", ") || "none"}.`)),
+				: h("p", { className: "ok" }, `Boxes on your computer: ${dockerText(d)}, running ${[...local.boxes.keys()].join(", ") || "none"}.`)),
 			...hostWarnings(hn).map((w) => h("p", { className: "warn" }, w)));
 	}
 
@@ -1179,14 +1179,19 @@ export class Settings {
 	 */
 	backendField() {
 		const cur = getBackend(), running = this.app.backend;
+		const eng = getEngine(), runningEng = this.app.local?.pref ?? eng;
 		return h("div", { className: "field" }, h("span", {}, "Container boxes run"),
 			h("div", { className: "backends" }, Object.entries(BACKENDS).map(([k, b]) =>
 				h("label", { className: "radio", title: b.doc },
 					h("input", { type: "radio", name: "backend", value: k, checked: cur === k, onchange: () => { setBackend(k); this.render(); } }),
 					h("span", {}, b.label), h("small", {}, ` ${b.doc}`)))),
-			cur !== running && h("p", { className: "warn" }, "Applies when the range restarts. ",
+			cur === "local" && h("div", { className: "backends engines" }, h("span", {}, "In"), Object.entries(ENGINES).map(([k, b]) =>
+				h("label", { className: "radio", title: b.doc },
+					h("input", { type: "radio", name: "engine", value: k, checked: eng === k, onchange: () => { setEngine(k); this.render(); } }),
+					h("span", {}, b.label), h("small", {}, ` ${b.doc}`)))),
+			(cur !== running || (running === "local" && eng !== runningEng)) && h("p", { className: "warn" }, "Applies when the range restarts. ",
 				h("button", { onclick: () => this.app.reboot() }, "Restart the range now")),
-			h("small", {}, "A choice of this browser, not saved in the range: a shared link runs wherever its viewer picked. Boxes with image: or build: run in Docker on your computer through the helper (below), which needs Docker installed and running; plain boxes and ones Ansible provisions stay in the browser, and both kinds share the range's networks."));
+			h("small", {}, "A choice of this browser, not saved in the range: a shared link runs wherever its viewer picked. Boxes with image: or build: run as containers on your computer through the helper (below): in Docker if you have it, or in the helper's own small VM, which needs nothing installed (macOS: Apple's Virtualization framework; Linux: QEMU; Windows: WSL2 or QEMU). Plain boxes and ones Ansible provisions stay in the browser, and both kinds share the range's networks."));
 	}
 
 	// --- Storage ------------------------------------------------------------
@@ -1234,6 +1239,14 @@ export class Settings {
 }
 
 /** Problems with the running helper setup worth showing: forwards that failed, LANs that clash with range networks. */
+/** One line on the Docker local boxes run in (local.js LocalDocker.docker). */
+export function dockerText(d) {
+	if (!d) return "waiting for the helper";
+	if (d.engine !== "vm") return `your Docker ${d.version ?? "?"} (${d.os}/${d.arch})`;
+	const what = `the helper's VM (${[d.backend, d.detail].filter(Boolean).join(": ")}; ${d.os}/${d.arch}${d.arch === "arm64" ? `, amd64 images via ${d.x86}` : ""})`;
+	return d.state === "ready" ? `${what}, Docker ${d.version}` : d.state === "starting" ? `${what}, starting${d.progress ? `: ${d.progress}` : ""}` : `${what}, starts when a box needs it`;
+}
+
 export function hostWarnings(hn) {
 	if (!hn?.link.up) return [];
 	const out = [];

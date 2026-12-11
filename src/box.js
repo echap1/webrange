@@ -337,7 +337,7 @@ export class Box {
 	get archInfo() {
 		if (this.local) {
 			const d = this.range.local?.docker;
-			return { label: `Your computer (Docker${d?.arch ? `, ${d.os}/${d.arch}` : ""})`, engine: "docker", nixSystem: ARCHES[this.arch]?.nixSystem, bootSeconds: 2 };
+			return { label: `Your computer (${d?.engine === "vm" ? "the helper's VM" : "Docker"}${d?.arch ? `, ${d.os}/${d.arch}` : ""})`, engine: "docker", nixSystem: ARCHES[this.arch]?.nixSystem, bootSeconds: 2 };
 		}
 		return ARCHES[this.arch];
 	}
