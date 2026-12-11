@@ -558,8 +558,10 @@ terminal: it opens as a window on the page, framed in the box's colour.
   the window GPU to GPU. x86_64 programs under qemu-user get it too.
   **Without WebGPU, apps still work**: they find no Vulkan device and draw
   on the CPU.
-- GUI apps run on **arm64 boxes only** (image boxes included). `arch:
-  amd64` boxes have no display path yet.
+- GUI apps run on **arm64 boxes** (image boxes included) and on **boxes
+  on your computer** (any amd64 or arm64 image, see
+  [below](#boxes-on-your-computer-docker)). In-browser `arch: amd64`
+  boxes have no display path yet.
 - Expect it to be slow to start: Wireshark is about 400 MB to download
   the first time (once per browser), every pixel is drawn by an emulated
   CPU, and `dumpcap` takes a few seconds to start capturing.
@@ -936,7 +938,16 @@ What changes, and what doesn't:
   `/usr/local/bin`, all before the image's command starts. An image with
   a `/nix/store` of its own gets the paths copied into it instead.
   `docker volume rm webrange-nix-store` frees the space.
-- **Not on local boxes**: GUI apps, Ansible (boxes the playbook targets
+- **GUI apps** open as windows on the page, as for a box in the browser,
+  but run at your computer's speed: add them to `packages:` (with
+  `xwayland-satellite` for X11 apps) and run them from the box's
+  terminal. The page puts wland's display relay (for the image's
+  machine) in the container, with the display variables (`DISPLAY=:0`,
+  `WAYLAND_DISPLAY`, ...) in its environment and the session owned by the
+  image's user; the relay talks to the page through the box's sidecar
+  (a unix socket in a volume they share, removed with the box). No
+  Vulkan: apps draw on the CPU. Boxes with packages get DejaVu fonts too.
+- **Not on local boxes**: Ansible (boxes the playbook targets
   stay in the browser), and `memoryMiB` (containers get what Docker
   allows). Plain boxes always run in the browser.
 - **Cleanup**: everything the helper starts is labelled and removed when
@@ -1026,6 +1037,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image, an x86-64 file among its files) runs that image as an amd64 box with `socat` on 5000; `nc` from the attacker gets the challenge's greeting (with its `JAIL_ENV_` variable, in `/app`, on x86_64), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 40 s. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs). |
 | `node scripts/ansible.mjs` | Ansible provisioning: a role, templates with facts and extra vars, `vars_files`, `group_vars`, a file's mode, a handler, `import_playbook`, a user, plays picking boxes by group and network group, the startup script after the play, a box no play targets left without Ansible, a failing play shown on its box, a play inside a container image, the sidebar's status. | Downloads Ansible (~140 MB); about 10 min. `PROFILE=dir` with a fixed `PORT` keeps the download between runs; `NO_IMAGE=1`, `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
+| `node scripts/local-gui.mjs` | GUI apps on boxes on your computer: two amd64 images in this machine's Docker, the display relay up in each and its session owned by the image's user (one image has `USER app`); xterm through Xwayland opens a window in the box's colour, takes typing, and ends when its window is closed; Wireshark opens, draws and captures pings from an in-browser box; the GUI volumes go with the containers. | Needs Docker, image pulls and cache.nixos.org (`IMAGE_PREFIX`, `WEBRANGE_AGENT_IMAGE` as for `local.mjs`). Wireshark's x86_64 closure is ~400 MB: `NO_WIRESHARK=1` skips it (about 1 min). |
 
 Run them one at a time: two test browsers at once can run out of memory.
 For Vulkan in headless Chromium, `gui.mjs` passes

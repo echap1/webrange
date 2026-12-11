@@ -1,9 +1,12 @@
 import os, sys, socket, struct, selectors, fcntl, ctypes, json, subprocess, errno
 # webrange agent: runs in a helper container on the user's machine (see webrange-helper.mjs).
 #  pump MAC...    carry Ethernet frames between stdio and the interfaces with these MACs
-#  side ROUTES    in a box's network namespace: checksum/TSO offloads off, routes, TCP relay
+#  side CONF      in a box's network namespace: checksum/TSO offloads off, routes, TCP relay,
+#                 and (conf gui: a unix socket path) the box's wland relay's link to the page
 # stdio messages: u8 type, u32 id, u32 length, payload.
-FRAME, OPEN, DATA, SHUT, CLOSE, OPENED, LOG = 1, 2, 3, 4, 5, 6, 7
+FRAME, OPEN, DATA, SHUT, CLOSE, OPENED, LOG, ACCEPT = 1, 2, 3, 4, 5, 6, 7, 8
+# Connections the agent accepted (the GUI link) have ids with the top bit set; the page's are below it.
+ACCEPTED = 0x80000000
 import threading
 out = os.fdopen(1, "wb", buffering=0)
 out_lock = threading.Lock()
@@ -36,6 +39,19 @@ stdin = os.fdopen(0, "rb", buffering=0)
 os.set_blocking(0, False)
 nics = {}   # index -> packet socket
 conns = {}  # id -> {"s": socket, "open": bool, "wq": bytearray, "shut": bool}
+accepted = 0
+
+def on_gui(lsock):
+    """The box's wland relay dialed its link (an app started): a stream to the page, ACCEPT first."""
+    global accepted
+    try: s, _ = lsock.accept()
+    except OSError: return
+    s.setblocking(False)
+    accepted = (accepted + 1) & 0x7fffffff
+    i = ACCEPTED | accepted
+    conns[i] = {"s": s, "open": True, "wq": bytearray(), "shut": False, "eof": False, "reg": False}
+    send(ACCEPT, i)
+    update(i)
 
 def on_packet(idx, s):
     try:
@@ -236,6 +252,18 @@ else:
     for name in ifaces().values(): offloads_off(name)
     # Renaming took the links down, and with them their subnet routes' state: make sure they are back.
     for cmd in conf.get("routes", []): ip(*cmd)
+    # GUI apps: the box's wland relay dials this socket (in a volume both containers mount) when an app starts.
+    gui = conf.get("gui")
+    if gui:
+        try:
+            os.unlink(gui)
+        except OSError: pass
+        ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ls.bind(gui)
+        os.chmod(gui, 0o666)  # the relay runs as the image's user
+        ls.listen(8)
+        ls.setblocking(False)
+        sel.register(ls, selectors.EVENT_READ, ("gui", 0))
 send(LOG, 0, b"ready")
 sel.register(0, selectors.EVENT_READ, ("stdin", 0))
 while True:
@@ -243,4 +271,5 @@ while True:
         kind, i = key.data
         if kind == "stdin": on_stdin()
         elif kind == "nic": on_packet(i, key.fileobj)
+        elif kind == "gui": on_gui(key.fileobj)
         else: on_conn(i, mask)

@@ -53,6 +53,8 @@ export class HelperLink {
 		/** Docker (local.js): a box's container stopped; the link went down. */
 		this.onBoxExit = null;
 		this.onDown = null;
+		/** Docker (local.js): a box's wland relay connected (GUI apps), on a helper-made id. */
+		this.onGui = null;
 		this.upWaiters = [];
 		this.nextId = 1;
 		this.stopped = false;
@@ -142,6 +144,7 @@ export class HelperLink {
 		}
 		if (m.t === "accept") return void this.onAccept?.(m.port, m.id >>> 0);
 		if (m.t === "d.exit") return void this.onBoxExit?.(m);
+		if (m.t === "d.gui") return void (this.onGui ? this.onGui(m) : this.json({ t: "close", id: m.id >>> 0 }));
 		if (m.t === "d.vm") {
 			// The helper's VM (helper/vm.mjs) started, failed or stopped.
 			if (this.hello) this.hello.vm = m.vm;

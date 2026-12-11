@@ -194,7 +194,7 @@
                 $out/unkernel/node.mjs $out/unkernel/cli.mjs $out/unkernel/_chunks/cli-imports.mjs
           cp ${s.alpine} $out/distros/alpine.erofs
           # The browser side of wland (ES modules + wland.wasm, served as is), and
-          # the aarch64 relay the boxes run (served at /opt/webrange).
+          # the aarch64 relay the boxes run (served at /opt/webrange),
           tar -xzf ${s.wland} -C work && mv work/package work/wland
           for f in work/wland/dist/*.mjs work/wland/dist/wland.wasm work/wland/LICENSE; do cp "$f" $out/wland/; done
           rm -f $out/wland/cli.mjs $out/wland/index.mjs
@@ -204,6 +204,8 @@
           # black too (src/gui.js presents on 2D). willReadFrequently keeps the canvas in CPU memory.
           substituteInPlace $out/wland/present.mjs --replace-fail '{ desynchronized: true }' '{ willReadFrequently: true }'
           brotli -d -c work/wland/dist/wlandr-linux-arm64.br > $out/wland/wlandr-arm64
+          # and the x86_64 one, for amd64 boxes on your computer (local Docker, src/local.js).
+          brotli -d -c work/wland/dist/wlandr-linux-x64.br > $out/wland/wlandr-x64
           tar -xzf ${s.coi} -C work package/coi-serviceworker.js && cp work/package/coi-serviceworker.js $out/coi-serviceworker.js
           cp -r ${depsFor pkgs} $out/deps
           cp -r ${trynixFor pkgs} $out/trynix
