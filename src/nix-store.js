@@ -197,8 +197,8 @@ export class NixStore {
 				usage.touch([`nix/${base}`], files.reduce((n, f) => n + f.byteLength, 0));
 				return;
 			} catch (e) {
-				// Out of quota, or storage revoked mid-session: keep going in memory.
-				this.log(`[nix] OPFS write failed (${e?.name ?? e}); keeping the store in memory from here on`);
+				// Out of quota, storage revoked mid-session, or files stored wrong: keep going in memory.
+				this.log(`[nix] OPFS write failed (${e?.message ?? e?.name ?? e}); keeping the store in memory from here on`);
 				// What OPFS already holds stays readable (readPath, has): boxes on your computer read paths from here.
 				if (this.dir) this.oldDir = this.dir; // (other paths failing at the same time find it gone)
 				this.dir = null;
@@ -287,15 +287,25 @@ export class NixStore {
 	}
 
 	async writeOpfs(base, manifest, files) {
-		const d = await this.dir.getDirectoryHandle(base, { create: true });
+		const root = this.dir;
+		const d = await root.getDirectoryHandle(base, { create: true });
 		for (const [i, bytes] of files.entries()) {
-			const w = await (await d.getFileHandle(fileName(i), { create: true })).createWritable();
+			const h = await d.getFileHandle(fileName(i), { create: true });
+			const w = await h.createWritable();
 			// bytes is a view into the whole NAR. Safari's write() of a view
 			// stores the start of its buffer instead (iPhone boxes got the NAR's
 			// header as every program: "syntax error", "invalid ELF header");
 			// a Blob of the view holds exactly its bytes in every browser.
 			await w.write(new Blob([bytes]));
 			await w.close();
+			// A browser that stores something else (the Safari bug above wrote
+			// the whole NAR into every file: gigabytes the storage limit never
+			// saw) gets this path dropped and the store kept in memory instead.
+			const stored = (await h.getFile()).size;
+			if (stored !== bytes.byteLength) {
+				await root.removeEntry(base, { recursive: true }).catch(() => {});
+				throw new Error(`OPFS stored ${stored} bytes for a ${bytes.byteLength}-byte file`);
+			}
 		}
 		const w = await (await d.getFileHandle(MANIFEST, { create: true })).createWritable();
 		await w.write(JSON.stringify(manifest));
