@@ -1,44 +1,35 @@
 #!/usr/bin/env bash
-# A QEMU for Windows machines without WSL2, from MSYS2's UCRT64 packages:
+# A QEMU for Windows machines without WSL2: Stefan Weil's Windows build (the
+# one qemu.org links to), unpacked from its installer without running it, so
+# it carries every DLL it needs.
 #   qemu-windows-x86_64.tar.gz   qemu/ (qemu-system-x86_64.exe, qemu-img.exe, DLLs, share/)
-# Run in an MSYS2 UCRT64 shell (CI: msys2/setup-msys2).
+# Run on Windows in Git Bash (CI: windows runner), with 7-Zip on PATH.
 #
-#   engine/build-qemu-windows.sh OUTDIR
+#   engine/build-qemu-windows.sh OUTDIR [installer-url]
 set -euo pipefail
-out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR}")
+out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR [installer-url]}")
 mkdir -p "$out"
-pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-qemu mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-ncurses >/dev/null
-b=$(mktemp -d)/qemu
+base=https://qemu.weilnetz.de/w64
+url=${2:-}
+if [ -z "$url" ]; then
+	# The newest release build (qemu-w64-setup-YYYYMMDD.exe).
+	name=$(curl -fsSL "$base/" | grep -oE 'qemu-w64-setup-[0-9]{8}\.exe' | sort -u | tail -1)
+	url=$base/$name
+fi
+work=$(mktemp -d)
+echo "QEMU from $url"
+curl -fsSL -o "$work/setup.exe" "$url"
+7z x -y -o"$work/x" "$work/setup.exe" >/dev/null
+b=$work/qemu
 mkdir -p "$b/share"
-cp /ucrt64/bin/qemu-system-x86_64.exe /ucrt64/bin/qemu-img.exe "$b/"
-# Every DLL they load from MSYS2, all the way down (Windows' own come from
-# the system). objdump's import lists, not ldd: ldd stops short.
-todo=("$b"/*.exe)
-while [ ${#todo[@]} -gt 0 ]; do
-	f=${todo[0]}; todo=("${todo[@]:1}")
-	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
-		[ -e "$b/$dll" ] && continue
-		src=$(find /ucrt64/bin -maxdepth 1 -iname "$dll" | head -1)
-		[ -n "$src" ] || continue
-		cp "$src" "$b/"
-		todo+=("$b/$dll")
-	done
+cp "$work/x/qemu-system-x86_64.exe" "$work/x/qemu-img.exe" "$work"/x/*.dll "$b/"
+for f in "$work"/x/share/*; do
+	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png|*.ico) ;; *) cp -a "$f" "$b/share/" ;; esac
 done
-ls "$b" | wc -l
-mkdir -p "$b/share"
-for f in /ucrt64/share/qemu/*; do
-	case $(basename "$f") in edk2-*|*.fd|*.img|*.dtb|keymaps|firmware|vgabios*|*.ndrv|openbios*|*.svg|*.bmp|*.png) ;; *) cp -a "$f" "$b/share/" ;; esac
-done
-pacman -Q mingw-w64-ucrt-x86_64-qemu > "$b/VERSION"
-# MSYS2-style DLLs (lib*) that are imported but not in the bundle: there should be none.
-for f in "$b"/*.exe "$b"/*.dll; do
-	for dll in $(objdump -p "$f" | awk '/DLL Name:/ { print $3 }'); do
-		case $dll in lib*|LIB*|SDL*|zlib*) ;; *) continue ;; esac
-		ls "$b" | grep -qix "$dll" || echo "missing: $dll (imported by $(basename "$f"))"
-	done
-done
-# It must run from the bundle alone, with only Windows' own DLLs besides.
-(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version; echo "qemu-system: exit $?"; PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-img.exe --version; echo "qemu-img: exit $?")
-(cd "$b" && /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version) # (and with MSYS2's PATH)
-tar -C "$(dirname "$b")" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
+# Some builds keep the firmware next to the programs, not in share/.
+for f in "$work"/x/*.bin "$work"/x/*.rom; do [ -e "$f" ] && cp "$f" "$b/share/"; done
+basename "$url" > "$b/VERSION"
+# It must run from the bundle alone.
+(cd "$b" && PATH=/c/Windows/System32:/c/Windows /usr/bin/timeout 60 ./qemu-system-x86_64.exe --version && /usr/bin/timeout 60 ./qemu-img.exe --version)
+tar -C "$work" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
