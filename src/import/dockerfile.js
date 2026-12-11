@@ -2,21 +2,18 @@
 // the build context files it copies), built for real in the page
 // (src/build/): buildFor() below.
 //
-// Jail images are the exception: redpwn's pwn.red/jail (also published as
-// redpwn/jail) and kCTF's nsjail image sandbox the challenge with
-// namespaces, cgroups and seccomp that a box (an emulated machine, often
-// running the jail's amd64 binaries through qemu-user) can't give, so
-// nsjail never comes up and nothing answers on the port. What they jail is
-// an ordinary system: an earlier stage or an image copied whole under /srv
-// or /chroot (`COPY --from=ubuntu:20.04 / /srv`), plus the challenge files
-// under that prefix. jailOf() finds that, and the box runs that system
-// directly, with socat (from Nix) on the jail's port running the
-// challenge the way the jail would (redpwn: /app/run in /app). When the
-// system needs no build steps (the usual redpwn case: an image plus a few
-// COPYs), it's translated (translateDockerfile): the image is the box's
-// image and the copies its files, so nothing is built. Otherwise
-// unjailedDockerfile() gives the Dockerfile without the jail stage, which
-// is built for real.
+// Jail images: redpwn's pwn.red/jail (also published as redpwn/jail) is
+// built and run as written (src/import/index.js dockerBox): amd64 boxes and
+// boxes on your computer give its nsjail what it needs (src/jail.js), and
+// arm64 boxes run its challenge without the sandbox. kCTF's nsjail image
+// is still the exception: what it jails is an ordinary system, an earlier
+// stage or an image copied whole under /srv or /chroot, plus the challenge
+// files under that prefix. jailOf() finds that, and the box runs that
+// system directly, with socat (from Nix) on the jail's port running the
+// challenge the way the jail would. When the system needs no build steps,
+// it's translated (translateDockerfile): the image is the box's image and
+// the copies its files, so nothing is built. Otherwise unjailedDockerfile()
+// gives the Dockerfile without the jail stage, which is built for real.
 //
 // Translation, as near as a browser gets without building: FROM is the
 // box's image, COPY/ADD from the build context become box files, ENV its
@@ -210,6 +207,11 @@ export function jailCommand(jail, prefix = "") {
 const SOCAT = "/usr/local/bin/socat";
 /** Text in a socat address: its separators (: , !) escaped. EXEC's spaces still split the command's arguments. */
 const socatWord = (s) => String(s).replace(/([\\:,!])/g, "\\$1");
+
+/** Whether an image is redpwn's pwn.red/jail (published as redpwn/jail too). */
+export function isRedpwnJail(image) {
+	return JAIL_IMAGE.test(String(image)) && !/kctf/.test(String(image));
+}
 
 /** redpwn's and kCTF's jail images. */
 const JAIL_IMAGE = /(^|\/)(pwn\.red\/jail|redpwn\/jail)([:@]|$)|kctf-docker\/challenge|kctf.*nsjail/;

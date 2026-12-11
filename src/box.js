@@ -11,6 +11,7 @@ import { ANSIBLE_DIR, ANSIBLE_LOG, ANSIBLE_PACKAGE, inventoryOf, runCommand } fr
 import { LocalVm, runsLocally, storeLinks, wlandrFor } from "./local.js";
 import { resolveSh } from "./upload.js";
 import { withUrlBytes } from "./web-file.js";
+import { jailFallback, jailOfImage } from "./jail.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
 /** Guest helpers served at /opt/webrange (box-worker.js). */
@@ -721,9 +722,48 @@ export class Box {
 		const cmdPart = own == null ? (c.Cmd ?? []) : Array.isArray(own) ? own.map(String) : ["/bin/sh", "-c", String(own)];
 		const argv = [...(c.Entrypoint ?? []), ...cmdPart];
 		if (!argv.length) return;
-		const cmd = [ENTER, ...this.enterArgs(), "--", ...argv].map(shq).join(" ");
+		this.jail = jailOfImage(c, { command: own, env: this.spec.env });
+		if (this.jail && this.archInfo.engine !== "qemu") return this.startJailFallback();
+		let cmd = [ENTER, ...this.enterArgs(), "--", ...argv].map(shq).join(" ");
+		if (this.jail) {
+			// A CTF jail (jail.js): nsjail makes namespaces and cgroups of its own. Its own mount namespace with
+			// the image as its real root (a chrooted process can't make user namespaces), and a fresh cgroup
+			// with its own cgroup namespace, as a container would have.
+			const cg = `/sys/fs/cgroup/webrange-image-${Date.now()}`;
+			const r = await this.sh([
+				"mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup",
+				`for c in cpu memory pids; do echo +$c > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; done; mkdir -p ${cg}`,
+			].join("\n"));
+			if (r.exitCode) console.warn(`[${this.name}] the jail's cgroup:`, r.stderr);
+			cmd = `sh -c ${shq(`echo $$ > ${cg}/cgroup.procs; exec ${[ENTER, "-n", ...this.enterArgs(), "--", ...argv].map(shq).join(" ")}`)}`;
+		}
 		const r = await this.sh(`setsid ${cmd} </dev/null >/var/log/webrange-image.log 2>&1 & echo $! > /run/webrange-image.pid; sleep 0.3`);
 		if (r.exitCode) console.warn(`[${this.name}] image command exited ${r.exitCode}:`, r.stderr);
+	}
+
+	/**
+	 * A jail image on an arm64 box, where nsjail can't run (qemu-user can't
+	 * emulate its namespaces): socat from Nix on the jail's port runs its
+	 * challenge as the jail would, without the sandbox (jail.js jailFallback).
+	 */
+	async startJailFallback() {
+		const store = this.range.store;
+		const socat = await store.resolve("socat");
+		await store.install([socat]);
+		for (const b of this.range.boxes.values()) b.vm?.refreshStore();
+		const argv = jailFallback(this.jail, { socat: `${socat}/bin/socat`, enter: ENTER, root: `${IMAGE_ROOT}/srv` });
+		if (!argv) {
+			console.warn(`[${this.name}] ${this.imageName} runs nsjail, which arm64 boxes can't run; make it an amd64 box (arch: amd64)`);
+			return;
+		}
+		console.info(`[${this.name}] ${this.imageName} is a CTF jail: nsjail can't run on arm64 boxes, so socat runs its challenge on port ${this.jail.port} without it`);
+		// qemu-user (binfmt_misc) is found by its /nix/store path inside the jailed system too.
+		const srv = `${IMAGE_ROOT}/srv`;
+		const r = await this.sh([
+			`sleep 1.1; mkdir -p ${srv}/nix/store && { mountpoint -q ${srv}/nix/store || mount --bind /nix/store ${srv}/nix/store; }`,
+			`setsid ${argv.map(shq).join(" ")} </dev/null >/var/log/webrange-image.log 2>&1 & echo $! > /run/webrange-image.pid; sleep 0.3`,
+		].join("\n"));
+		if (r.exitCode) console.warn(`[${this.name}] the jail's socat exited ${r.exitCode}:`, r.stderr);
 	}
 
 	/**

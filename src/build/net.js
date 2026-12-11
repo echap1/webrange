@@ -16,7 +16,7 @@
 // TCP only: no UDP or ping out (DNS is the one UDP service, answered here).
 
 import { VirtualSwitch, ip4, ip4str } from "../switch.js";
-import { HostNet } from "../hostnet.js";
+import { HelperLink, HostNet } from "../hostnet.js";
 
 export const BUILD_SUBNET = "10.255.255.0/24";
 export const BUILDER_IP = "10.255.255.10";
@@ -34,14 +34,16 @@ export function buildEgress() {
 
 class BuildGateway extends HostNet {
 	constructor(egress, onChange) {
+		// A link of its own to the egress (a range's HostNet shares the range's helper link instead).
+		const helper = new HelperLink(egress || "ws://0.0.0.0:9/no-egress");
+		if (!egress) helper.stop();
 		super({
 			spec: {
 				networks: [{ name: "build", subnet: BUILD_SUBNET }],
 				boxes: [{ name: "builder", nics: [{ net: "build", ip: BUILDER_IP }], hostLan: ["0.0.0.0/0"] }],
-				helper: egress || "ws://0.0.0.0:9/no-egress",
 			},
+			helper,
 		}, onChange);
-		if (!egress) this.link.stop();
 		/** name -> placeholder address, and back */
 		this.byName = new Map();
 		this.byIp = new Map();
@@ -144,6 +146,7 @@ export class BuildNet {
 
 	stop() {
 		this.gateway.stop();
+		this.gateway.link.stop();
 	}
 }
 
