@@ -6,7 +6,7 @@
 # Run on Windows in Git Bash (CI: windows runner), with 7-Zip on PATH.
 #
 #   engine/build-qemu-windows.sh OUTDIR [installer-url]
-set -euxo pipefail
+set -euo pipefail
 out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR [installer-url]}")
 mkdir -p "$out"
 base=https://qemu.weilnetz.de/w64
@@ -30,7 +30,7 @@ done
 # Some builds keep the firmware next to the programs, not in share/.
 for f in "$work"/x/*.bin "$work"/x/*.rom; do if [ -e "$f" ]; then cp "$f" "$b/share/"; fi; done
 basename "$url" > "$b/VERSION"
-# It must run from the bundle alone.
-(cd "$b" && { ldd ./qemu-system-x86_64.exe | grep -i "not found" || true; } && ./qemu-system-x86_64.exe --version && ./qemu-img.exe --version)
+# CI's Windows boot test checks that it runs from the bundle alone (with a
+# time limit: a missing DLL can leave Windows waiting on an error box).
 tar -C "$work" -czf "$out/qemu-windows-x86_64.tar.gz" qemu
 ls -la "$out"
