@@ -26,6 +26,15 @@ export const macStr = (m) => [...m].map((b) => b.toString(16).padStart(2, "0")).
 
 const LEASE_FOREVER = 1e15; // ms since epoch, far beyond any session
 
+/**
+ * lwIP bridges take at most this many ports, and only when the bridge is
+ * made. A switch makes a few spare ones too (up to SPARE_PORTS), so a box
+ * added to the running range can plug into its network without a new
+ * bridge (and without restarting every box on it).
+ */
+export const MAX_PORTS = 31;
+const SPARE_PORTS = 6;
+
 /** One bridge port: frames between a box's NIC and a tcpip.js tap interface. */
 export class SwitchPort {
 	constructor(sw, name, mac, tap) {
@@ -109,10 +118,17 @@ export class VirtualSwitch {
 		return port;
 	}
 
-	/** Bridge the ports together and start DHCP. */
+	/** Bridge the ports together (with spares, see MAX_PORTS) and start DHCP. */
 	async ready() {
+		/** Ports no box uses: taken by boxes that come later (takePort), given back by boxes that go (releasePort). */
+		this.spares = [];
+		for (let i = 0, n = Math.min(SPARE_PORTS, MAX_PORTS - this.ports.size); i < n; i++) {
+			const tap = await this.stack.interfaces.createTap();
+			const port = new SwitchPort(this, null, null, tap);
+			this.spares.push(port);
+		}
 		this.bridge = await this.stack.interfaces.createBridge({
-			ports: [...this.ports].map((p) => p.tap),
+			ports: [...this.ports, ...this.spares].map((p) => p.tap),
 			ip: `${this.bridgeIp}/${this.prefix}`,
 		});
 		this.bridgeMac = this.bridge.mac.toLowerCase();
@@ -126,6 +142,45 @@ export class VirtualSwitch {
 		});
 		// Every box keeps the address the range spec gives it.
 		for (const l of this.fixedLeases) this.dhcp.leases.set(l.mac, { ...l, expiresAt: LEASE_FOREVER });
+	}
+
+	/** How many more boxes' NICs can plug in once the bridge is up (takePort). */
+	get free() {
+		return this.spares?.length ?? Infinity;
+	}
+
+	/**
+	 * A port for a NIC: a new one before the bridge is up (addPort), a spare
+	 * one after (a box added to the running range). Throws when none is left.
+	 */
+	async port(name, mac, ip) {
+		if (!this.bridge) return this.addPort(name, mac, ip);
+		const port = this.spares?.shift();
+		if (!port) throw new Error(`network ${this.name} has no free switch port left (a restart of the range makes more)`);
+		port.name = name;
+		port.mac = mac;
+		port.stats = { rx: 0, tx: 0 };
+		this.ports.add(port);
+		if (ip) {
+			const l = { mac: mac.toLowerCase(), ip };
+			this.fixedLeases.push(l);
+			this.dhcp?.leases.set(l.mac, { ...l, expiresAt: LEASE_FOREVER });
+		}
+		return port;
+	}
+
+	/** A box went: its port goes back to the spares (its frames go nowhere until another box takes it). */
+	releasePort(port) {
+		if (!this.ports.delete(port)) return;
+		port.kernel = null;
+		if (port.mac) {
+			const mac = port.mac.toLowerCase();
+			this.fixedLeases = this.fixedLeases.filter((l) => l.mac !== mac);
+			this.dhcp?.leases.delete(mac);
+		}
+		port.name = null;
+		port.mac = null;
+		if (this.bridge) this.spares.push(port);
 	}
 
 	/** Watch every frame on the segment: fn(frame, ingressPort | null for the bridge's own). Returns an unsubscribe function. */

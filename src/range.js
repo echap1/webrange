@@ -338,3 +338,64 @@ export function splitArgs(text) {
 	if (cur != null) out.push(cur);
 	return out;
 }
+
+/** The range's names, as hosts file lines ("ip<TAB>name"), as every box gets them at boot. */
+export function hostsLines(spec) {
+	return spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => `${n.ip}\t${b.name}`));
+}
+
+/** JSON with keys sorted and undefined left out (two specs that say the same thing compare equal). */
+export function canon(v) {
+	const norm = (o) => (Array.isArray(o) ? o.map(norm) : o && typeof o === "object"
+		? Object.fromEntries(Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => [k, norm(o[k])])) : o);
+	return JSON.stringify(norm(v));
+}
+
+/**
+ * What a box's running instance was made from: its own entry, the networks
+ * it is on and the routes it got. What a running box takes on in place is
+ * left out: packages (installed and removed live), its color, host LAN
+ * rules (hostnet.js reads them as frames pass) and the hosts file
+ * (Box.updateHosts). `extra` adds what else decides how it runs (main.js:
+ * where it runs, the Ansible play it gets).
+ */
+export function boxFingerprint(spec, name, extra = {}) {
+	const b = spec.boxes.find((x) => x.name === name);
+	if (!b) return null;
+	const { packages, color, hostLan, ...own } = b;
+	const nets = (b.nics ?? []).map((c) => {
+		const { hostLan: _, ...net } = spec.networks.find((n) => n.name === c.net) ?? { name: c.net };
+		return net;
+	});
+	return canon({ own, nets, routes: routesFor(spec, name), extra });
+}
+
+/**
+ * How to go from running `before` to `after` (Settings > Apply): `full`
+ * (a reason) when only a restart of the whole range will do, else which
+ * boxes start (added), stop (removed) and restart (their fingerprint
+ * changed), which networks must be made again (changed or removed), and
+ * whether the hosts file changed. `extra(spec, name)` as for
+ * boxFingerprint.
+ */
+export function planChanges(before, after, extra = () => ({})) {
+	if (canon(before.v) !== canon(after.v)) return { full: "the config version changed" };
+	if (canon(before.helper) !== canon(after.helper)) return { full: "the helper's address changed" };
+	const had = new Map(before.boxes.map((b) => [b.name, b]));
+	const has = new Set(after.boxes.map((b) => b.name));
+	const added = after.boxes.filter((b) => !had.has(b.name)).map((b) => b.name);
+	const removed = before.boxes.filter((b) => !has.has(b.name)).map((b) => b.name);
+	const restart = new Set(after.boxes.filter((b) => had.has(b.name) &&
+		boxFingerprint(before, b.name, extra(before, b.name)) !== boxFingerprint(after, b.name, extra(after, b.name))).map((b) => b.name));
+	const netOf = (spec, name) => {
+		const n = spec.networks.find((x) => x.name === name);
+		if (!n) return null;
+		const { hostLan, ...rest } = n;
+		return canon(rest);
+	};
+	const netsChanged = new Set(before.networks.filter((n) => netOf(before, n.name) !== netOf(after, n.name)).map((n) => n.name));
+	return {
+		full: null, added, removed, restart, netsChanged,
+		hostsChanged: canon(hostsLines(before)) !== canon(hostsLines(after)),
+	};
+}

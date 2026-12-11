@@ -415,7 +415,9 @@ class Session {
 
 	/** A port forward: 127.0.0.1:port on this computer, into the range (the page says where). */
 	listen(port) {
-		if (!(port > 0 && port < 65536) || this.listeners.has(port)) return;
+		if (!(port > 0 && port < 65536)) return;
+		// Already open (the page's range restarted on the same connection): say so again.
+		if (this.listeners.has(port)) return void (this.listeners.get(port).listening && this.sendJson({ t: "listening", port }));
 		const srv = createTcpServer({ pauseOnConnect: true }, (s) => {
 			const id = (0x80000000 | (this.nextId++ & 0x7fffffff)) >>> 0;
 			const c = { kind: "tcp", s, pausedByPage: true, pausedByUs: false, open: true };

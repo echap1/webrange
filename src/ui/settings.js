@@ -48,6 +48,18 @@ const PLATFORMS = ["arm64", "amd64", "linux/arm/v7", "linux/arm/v6", "386", "ppc
 /** The spec without what applies to a running range in place (packages, the README): any other change restarts it. */
 const strip = ({ readme, ...spec }) => JSON.stringify({ ...spec, boxes: spec.boxes.map(({ packages, ...b }) => b) });
 
+/** What Apply will do to the running range (main.js planApply), in a sentence. */
+function applyNote(plan) {
+	if (plan.full) return `Applying restarts every box (${plan.full}; Nix packages stay cached).`;
+	const list = (a) => (a.length <= 1 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a.at(-1)}`);
+	const parts = [];
+	if (plan.restart.size) parts.push(`restarts ${list([...plan.restart])}`);
+	if (plan.added.length) parts.push(`starts ${list(plan.added)}`);
+	if (plan.removed.length) parts.push(`stops ${list(plan.removed)}`);
+	if (!parts.length) return "Applies to the running range; no box restarts.";
+	return `Applying ${list(parts)}; the other boxes keep running.`;
+}
+
 export class Settings {
 	/**
 	 * @param {object} app { spec, config, store, applyPackages(draft, yaml), restart(draft, yaml) }
@@ -280,16 +292,18 @@ export class Settings {
 		const errors = this.parsed.problems.filter((p) => p.severity === "error");
 		const warnings = this.parsed.problems.filter((p) => p.severity !== "error");
 		const structural = strip(this.draft) !== strip(JSON.parse(this.original));
+		const plan = structural && !errors.length ? this.app.planApply?.(this.draft) ?? { full: "restart" } : null;
+		const restarts = plan && (plan.full || plan.restart.size || plan.added.length || plan.removed.length);
 		const where = (p) => h("button", { className: "link", title: "Show in the config file", onclick: () => this.showProblem(p) }, `line ${p.line}`);
 		fill(this.footEl,
 			errors.length
 				? h("ul", { className: "problems" }, errors.slice(0, 3).map((p) => h("li", {}, where(p), " ", p.message)), errors.length > 3 && h("li", {}, `and ${errors.length - 3} more`))
 				: h("span", { className: "note" },
-					!this.dirty() ? "No changes." : structural ? "Applying restarts every box (Nix packages stay cached)." : "Package and README changes apply to the running range.",
+					!this.dirty() ? "No changes." : plan ? applyNote(plan) : structural ? "Applying restarts the boxes that changed." : "Package and README changes apply to the running range.",
 					warnings.length > 0 && h("span", { className: "warn" }, ` ${warnings.length} warning${warnings.length > 1 ? "s" : ""} in the config file (`, where(warnings[0]), ").")),
 			h("span", { className: "spacer" }),
 			h("button", { onclick: () => this.close() }, "Cancel"),
-			h("button", { className: "primary", disabled: !this.dirty() || errors.length > 0, onclick: () => this.apply(structural) }, structural ? "Apply and restart" : "Apply"),
+			h("button", { className: "primary", disabled: !this.dirty() || errors.length > 0, onclick: () => this.apply(structural) }, restarts ? (plan.full ? "Apply and restart" : plan.restart.size ? "Apply and restart changed boxes" : "Apply") : "Apply"),
 		);
 	}
 
@@ -310,7 +324,7 @@ export class Settings {
 		this.syncYaml();
 		const { draft, yaml } = this;
 		this.dialog.close();
-		if (structural) await this.app.restart(draft, yaml);
+		if (structural) await (this.app.apply ? this.app.apply(draft, yaml) : this.app.restart(draft, yaml));
 		else await this.app.applyPackages(draft, yaml);
 	}
 
