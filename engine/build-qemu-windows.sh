@@ -9,7 +9,7 @@
 #
 # Without a URL it takes the newest installer that passes
 # check-qemu-windows.py (every DLL present, --version answers): some builds
-# ship broken (e.g. 20261205 links libcrypto-3 but carries libcrypto-4).
+# ship broken (the 202612xx ones link libcrypto-3 but carry libcrypto-4).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "${1:?usage: build-qemu-windows.sh OUTDIR [installer-url]}")
@@ -18,7 +18,11 @@ base=https://qemu.weilnetz.de/w64
 if [ -n "${2:-}" ]; then
 	urls=$2
 else
-	urls=$(curl -fsSL "$base/" | grep -oE 'qemu-w64-setup-[0-9]{8}\.exe' | sort -u | tail -6 | tac | sed "s|^|$base/|")
+	# Every build is kept under its year: this year's and last year's, newest first.
+	y=$(date +%Y)
+	urls=$(for d in $((y - 1)) "$y"; do curl -fsSL "$base/$d/" || true; done |
+		grep -oE 'qemu-w64-setup-[0-9]{8}\.exe' | sort -u | tail -10 | tac |
+		sed -E "s|^qemu-w64-setup-([0-9]{4}).*|$base/\1/&|")
 fi
 python -m pip install -q pefile
 sz=$(command -v 7z || command -v 7z.exe || echo "/c/Program Files/7-Zip/7z.exe")
@@ -49,5 +53,5 @@ for url in $urls; do
 	fi
 	rm -rf "$work"
 done
-echo "no working QEMU installer among: $urls" >&2
+echo "no working QEMU installer among:" $urls >&2
 exit 1
