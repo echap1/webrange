@@ -9,7 +9,7 @@ import { NixStore } from "./nix-store.js";
 import { ImageStore } from "./oci.js";
 import { VirtualSwitch } from "./switch.js";
 import { Box } from "./box.js";
-import { validateRange } from "./range.js";
+import { canon, hostsLines, planChanges, validateRange } from "./range.js";
 import { DEFAULT_CONFIG, configFromSpec, decodeConfig, encodeConfig, parseConfig } from "./config.js";
 import { $, fill, h } from "./ui/dom.js";
 import { Sidebar } from "./ui/sidebar.js";
@@ -22,7 +22,7 @@ import { ReadmeWindow } from "./ui/readme-window.js";
 import { showMenu } from "./ui/menu.js";
 import { pickFiles, showUpload } from "./ui/upload.js";
 import { DEFAULT_HELPER, HelperLink, HostNet, usesHelper } from "./hostnet.js";
-import { LocalDocker, getBackend } from "./local.js";
+import { LocalDocker, getBackend, runsLocally } from "./local.js";
 import { targetsOf } from "./ansible.js";
 import { parseDocument } from "../vendor/deps/dist/deps.mjs";
 
@@ -135,23 +135,12 @@ class App {
 		for (const sw of this.switches.values()) await sw.ready();
 		// The local helper: for host LAN and port forwards when the config asks, and for boxes on this computer.
 		const locals = boxes.filter((b) => b.local);
-		if (usesHelper(spec) || locals.length) {
-			this.helper = new HelperLink(spec.helper ?? DEFAULT_HELPER, () => {
-				this.sidebar.renderHost();
-				this.settings.renderHostStatus();
-			});
-		}
+		this.linkHelper(usesHelper(spec) || locals.length > 0);
 		if (locals.length) {
 			this.local = new LocalDocker(this, this.helper);
 			for (const b of locals) this.local.addBox(b);
 		}
-		if (usesHelper(spec)) {
-			this.hostNet = new HostNet(this, () => {
-				this.sidebar.renderHost();
-				this.settings.renderHostStatus();
-			});
-			for (const sw of this.switches.values()) sw.hostNet = this.hostNet;
-		}
+		if (usesHelper(spec)) this.startHostNet();
 		this.sidebar.renderHost();
 		this.sidebar.setBoxes(boxes);
 		this.sidebar.renderStore();
@@ -222,6 +211,35 @@ class App {
 		btn.classList.toggle("on", !!this.readmeWin?.shown);
 	}
 
+	/**
+	 * The local helper's link, when the range needs it (host LAN, forwards,
+	 * boxes on this computer). A restart keeps the link it had (same
+	 * address): the helper then takes the old range down before it makes
+	 * the new one's networks, in order, on one connection.
+	 */
+	linkHelper(needed) {
+		const url = this.spec.helper ?? DEFAULT_HELPER;
+		if (this.helper && (!needed || this.helper.url !== url)) {
+			this.helper.stop();
+			this.helper = null;
+		}
+		if (!needed) return;
+		const onChange = () => {
+			this.sidebar.renderHost();
+			this.settings.renderHostStatus();
+		};
+		if (this.helper) this.helper.onChange ??= onChange;
+		else this.helper = new HelperLink(url, onChange);
+	}
+
+	startHostNet() {
+		this.hostNet = new HostNet(this, () => {
+			this.sidebar.renderHost();
+			this.settings.renderHostStatus();
+		});
+		for (const sw of this.switches.values()) sw.hostNet = this.hostNet;
+	}
+
 	/** Stop everything and boot `spec` instead (in this page; the Nix store stays). */
 	async restart(spec, config) {
 		this.generation++;
@@ -234,8 +252,8 @@ class App {
 		this.hostNet = null;
 		this.local?.stop();
 		this.local = null;
-		this.helper?.stop();
-		this.helper = null;
+		// The helper's link stays for the next range (start: linkHelper), so its d.down comes before the new d.up.
+		if (this.helper) Object.assign(this.helper, { onChange: null, onAccept: null, onListen: null, onUp: null });
 		this.windows.clear();
 		this.lastWindow.clear();
 		this.boxes.clear();
@@ -248,6 +266,195 @@ class App {
 	reboot() {
 		const { spec } = parseConfig(this.config);
 		return this.restart(spec, this.config);
+	}
+
+	/** What a box's running instance depends on beyond the spec's text (range.js boxFingerprint): where it runs, its Ansible play. */
+	boxExtra(spec, name, targets = spec.ansible ? targetsOf(spec, yamlValue) : new Set()) {
+		const b = spec.boxes.find((x) => x.name === name);
+		return { local: runsLocally(b, this.backend, targets), ansible: targets.has(name) ? spec.ansible : null };
+	}
+
+	/**
+	 * What applying `draft` to the running range does (Settings shows it):
+	 * { full } when the whole range restarts, else { restart, added,
+	 * removed: [names], netsChanged, hostsChanged }. A box restarts when what
+	 * it was made from changed (range.js planChanges), and so does every box
+	 * on a network that must be made again: its subnet changed, it has no
+	 * spare switch port left for the boxes that join it, or its Docker side
+	 * no longer fits (local.js netStale).
+	 */
+	planApply(draft) {
+		if (!this.spec) return { full: "no range is running" };
+		let plan;
+		try {
+			const t0 = this.spec.ansible ? targetsOf(this.spec, yamlValue) : new Set();
+			const t1 = draft.ansible ? targetsOf(draft, yamlValue) : new Set();
+			plan = planChanges(this.spec, draft, (spec, name) => this.boxExtra(spec, name, spec === draft ? t1 : t0));
+		} catch (e) {
+			return { full: e.message };
+		}
+		if (plan.full) return plan;
+		const restart = plan.restart;
+		const onNet = (spec, net) => spec.boxes.filter((b) => (b.nics ?? []).some((c) => c.net === net)).map((b) => b.name);
+		const rebuild = new Set(plan.netsChanged);
+		const t1 = draft.ansible ? targetsOf(draft, yamlValue) : new Set();
+		for (;;) {
+			const before = restart.size + rebuild.size;
+			for (const n of rebuild) for (const name of onNet(draft, n)) if (this.boxes.has(name)) restart.add(name);
+			for (const n of draft.networks) {
+				if (rebuild.has(n.name)) continue;
+				const sw = this.switches.get(n.name);
+				if (!sw) continue;
+				// Ports the boxes that go give back, against those the boxes that come take.
+				const going = [...this.boxes.values()].filter((b) => restart.has(b.name) || plan.removed.includes(b.name));
+				const back = going.reduce((k, b) => k + b.nics.filter((c) => c.net === n.name).length, 0);
+				const want = draft.boxes.filter((b) => restart.has(b.name) || plan.added.includes(b.name))
+					.reduce((k, b) => k + (b.nics ?? []).filter((c) => c.net === n.name).length, 0);
+				if (want > sw.free + back) rebuild.add(n.name);
+				// A box on your computer needs the network's Docker side as it is.
+				if (this.local?.netStale(n.name, draft) && draft.boxes.some((b) => (b.nics ?? []).some((c) => c.net === n.name) && runsLocally(b, this.backend, t1)))
+					for (const b of this.local.boxes.values()) if (b.nics.some((c) => c.net === n.name)) restart.add(b.name);
+			}
+			if (restart.size + rebuild.size === before) break;
+		}
+		return { ...plan, restart, netsChanged: rebuild };
+	}
+
+	/**
+	 * Apply a Settings draft to the running range, restarting only what has
+	 * to (planApply): boxes that changed restart, new ones start, removed
+	 * ones stop, and the rest keep running, with their packages, hosts file,
+	 * host LAN rules and the README brought up to date in place. Anything
+	 * planApply can't do piecemeal restarts the whole range.
+	 */
+	async apply(draft, config = configFromSpec(draft, this.config)) {
+		const plan = this.planApply(draft);
+		if (plan.full) return this.restart(draft, config);
+		validateRange(draft);
+		this.ready = false;
+		try {
+			await this.applyPlan(plan, draft, config);
+		} finally {
+			this.ready = true;
+		}
+	}
+
+	async applyPlan(plan, draft, config) {
+		const before = this.spec;
+		const going = [...plan.restart, ...plan.removed].map((n) => this.boxes.get(n)).filter(Boolean);
+		// Where the restarted boxes' windows were, for their new ones.
+		const geos = new Map();
+		for (const b of going) {
+			for (const w of [...this.windows].filter((w) => w.box === b)) {
+				if (!geos.has(b.name)) geos.set(b.name, { x: w.el.offsetLeft, y: w.el.offsetTop, w: w.el.offsetWidth, h: w.el.offsetHeight });
+				w.close();
+			}
+			for (const w of [...this.browsers].filter((w) => w.box === b)) w.close();
+			this.local?.removeBox(b);
+			b.stop();
+			b.unplug();
+			this.boxes.delete(b.name);
+		}
+		this.spec = draft;
+		this.config = config;
+		this.ansibleTargets = draft.ansible ? targetsOf(draft, yamlValue) : new Set();
+		// Networks: gone ones and ones made again leave; new ones (and the remade) get a switch.
+		for (const name of [...this.switches.keys()]) if (plan.netsChanged.has(name) || !draft.networks.some((n) => n.name === name)) this.switches.delete(name);
+		const fresh = [];
+		for (const n of draft.networks) {
+			if (this.switches.has(n.name)) continue;
+			const sw = await VirtualSwitch.create(n);
+			this.switches.set(n.name, sw);
+			fresh.push(sw);
+		}
+		// Boxes that stay: the new spec, and their packages as it lists them.
+		const jobs = [];
+		const indexes = new Set([...this.boxes.values()].map((b) => b.index));
+		const oldIndex = new Map(going.map((b) => [b.name, b.index]));
+		const boxes = [];
+		for (const [i, bspec] of draft.boxes.entries()) {
+			let box = this.boxes.get(bspec.name);
+			if (box) {
+				jobs.push(...this.syncPackages(box, bspec));
+				box.spec = bspec;
+				box.color = bspec.color ?? "#868e96";
+			} else {
+				// A new box keeps its old MAC (its index) when it had one, else takes the first free index.
+				let idx = oldIndex.get(bspec.name);
+				if (idx == null || indexes.has(idx)) for (idx = i; indexes.has(idx); idx++);
+				indexes.add(idx);
+				box = new Box(bspec, idx, this);
+				box.isNew = true;
+			}
+			boxes.push(box);
+		}
+		this.boxes = new Map(boxes.map((b) => [b.name, b]));
+		const added = boxes.filter((b) => b.isNew);
+		for (const b of added) await b.connect();
+		for (const sw of fresh) await sw.ready();
+		// The helper: for host LAN and forwards, and boxes on this computer.
+		const locals = added.filter((b) => b.local);
+		const needsLocal = locals.length > 0 || (this.local?.boxes.size ?? 0) > 0;
+		this.linkHelper(usesHelper(draft) || needsLocal);
+		if (!needsLocal && this.local) {
+			this.local.stop();
+			this.local = null;
+		}
+		if (locals.length) {
+			this.local ??= new LocalDocker(this, this.helper);
+			for (const b of locals) this.local.addBox(b);
+		}
+		// Networks that went from Docker go now; new ones come when their first box asks (local.js up).
+		if (this.local?.upPromise) this.local.up().catch(() => {});
+		if (usesHelper(draft)) {
+			if (this.hostNet) this.hostNet.reconfigure(draft);
+			else this.startHostNet();
+			for (const sw of this.switches.values()) sw.hostNet = this.hostNet;
+		} else if (this.hostNet) {
+			this.hostNet.stop();
+			this.hostNet = null;
+			if (this.helper) Object.assign(this.helper, { onChange: null, onAccept: null, onListen: null, onUp: null });
+			this.linkHelper(needsLocal);
+			for (const sw of this.switches.values()) sw.hostNet = null;
+		}
+		// Boxes that kept running: the range's names as they are now.
+		if (plan.hostsChanged) {
+			const was = hostsLines(before), now = hostsLines(draft);
+			for (const b of boxes) if (!b.isNew) jobs.push(b.updateHosts(was, now));
+		}
+		this.sidebar.renderHost();
+		this.sidebar.setBoxes(boxes);
+		this.sidebar.renderStore();
+		for (const b of added) b.listeners.add(() => this.renderTitle());
+		this.renderTitle();
+		if (canon(before.ctf) !== canon(draft.ctf)) {
+			this.ctfWin?.destroy();
+			this.ctfWin = draft.ctf ? new CtfWindow(this) : null;
+			this.ctfWin?.listeners.add(() => this.renderCtf());
+			this.ctfWin?.show();
+			this.renderCtf();
+		}
+		this.setReadme(draft.readme);
+		const n = added.length;
+		if (n) status(`Starting ${added.map((b) => b.name).join(", ")}…`);
+		for (const b of added) {
+			delete b.isNew;
+			b.start().catch(() => {});
+			this.newWindow(b, { geo: geos.get(b.name) ?? null });
+		}
+		await this.save();
+		await Promise.allSettled([...jobs, ...added.map((b) => b.ready)]);
+		const failed = added.filter((b) => b.state === "failed");
+		if (n) status(failed.length ? `${failed.map((b) => b.name).join(", ")} failed to start; see the sidebar.` : "", failed.length ? "error" : "");
+	}
+
+	/** A running box's packages to match `bspec`'s: jobs installing and removing them. */
+	syncPackages(box, bspec) {
+		const jobs = [];
+		const want = new Set(bspec.packages ?? []);
+		for (const p of [...box.packages.keys()]) if (!want.has(p) && !box.packages.get(p)?.auto) jobs.push(box.removePackage(p));
+		for (const p of want) if (!box.packages.has(p)) jobs.push(box.addPackage(p));
+		return jobs;
 	}
 
 	/** Apply a draft that differs only in packages: install/remove in the running boxes. */

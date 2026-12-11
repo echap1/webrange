@@ -294,7 +294,41 @@ export class HostNet {
 			this.changed();
 		};
 		this.link.onAccept = (port, id) => this.accept(port, id);
+		// A link kept from the range before (main.js linkHelper) is up already: ask for the forwards now.
+		if (this.link.up) this.link.onUp();
 		this.windowTimer = setInterval(() => this.tick(), 200);
+	}
+
+	/**
+	 * The range changed while it runs (main.js apply): host LAN rules and
+	 * networks from `spec`, and forwards opened and closed to match it.
+	 */
+	reconfigure(spec) {
+		this.spec = spec;
+		this.rangeNets = spec.networks.map((n) => parseSubnet(n.subnet)).filter(Boolean);
+		this.rules = new Map();
+		for (const b of spec.boxes)
+			for (const nic of b.nics ?? []) {
+				const net = spec.networks.find((n) => n.name === nic.net);
+				const v = b.hostLan !== undefined ? b.hostLan : net?.hostLan;
+				this.rules.set(`${nic.net}/${b.name}`, v === true ? true : Array.isArray(v) && v.length ? v.map(parseCidr).filter(Boolean) : null);
+			}
+		const want = new Map((spec.forwards ?? []).map((f) => [Number(f.port), f]));
+		for (const port of [...this.forwards.keys()]) {
+			if (want.has(port)) continue;
+			this.forwards.delete(port);
+			if (this.link.up) this.link.json({ t: "unlisten", port });
+		}
+		for (const [port, f] of want) {
+			const had = this.forwards.get(port);
+			if (had) {
+				had.spec = f;
+				continue;
+			}
+			this.forwards.set(port, { spec: f, state: "waiting", error: null });
+			if (this.link.up) this.link.json({ t: "listen", port });
+		}
+		this.changed();
 	}
 
 	changed() {

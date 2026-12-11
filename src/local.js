@@ -274,28 +274,86 @@ export class LocalDocker {
 		});
 	}
 
-	/** The networks in Docker and the pump: once per range, when the first local box needs them. */
+	/**
+	 * A local box leaves the running range (restarted or removed: main.js
+	 * apply). Its container goes with its vm (d.rm); a network left with no
+	 * local box goes from Docker at the next up().
+	 */
+	removeBox(box) {
+		if (this.boxes.get(box.name) !== box) return;
+		this.boxes.delete(box.name);
+		box.nics.forEach((nic, n) => {
+			const mac = box.macOf(n).toLowerCase();
+			this.macs.delete(mac);
+			const net = this.nets.get(nic.net);
+			if (!net) return;
+			const port = net.ports.get(mac);
+			net.ports.delete(mac);
+			if (net.primary === port) net.primary = net.ports.values().next().value ?? null;
+			if (!net.ports.size) {
+				this.nets.delete(nic.net);
+				this.link.conns.delete(net.fid);
+			}
+		});
+	}
+
+	/**
+	 * Whether a network's Docker side would have to be made again for `spec`
+	 * (its subnet changed, or a box now has the address Docker's gateway or
+	 * the pump took): the local boxes on it restart with it.
+	 */
+	netStale(name, spec) {
+		const net = this.nets.get(name);
+		if (!net?.docker) return false;
+		const sn = parseSubnet(spec.networks.find((n) => n.name === name)?.subnet);
+		if (!sn || `${ip4str(sn.net)}/${sn.prefix}` !== net.docker.subnet) return true;
+		const used = new Set(spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => n.ip)));
+		return used.has(net.docker.gateway) || used.has(net.docker.ip);
+	}
+
+	/**
+	 * The networks in Docker and the pump: made when the first local box
+	 * needs them, and brought in line again (d.up is incremental) when the
+	 * set of networks with local boxes changes.
+	 */
 	up() {
-		return (this.upPromise ??= this.ready().then(async () => {
-			const spec = this.app.spec;
-			const used = new Set(spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => n.ip)));
-			const nets = [];
-			[...this.nets.values()].forEach((net, i) => {
+		const spec = this.app.spec;
+		const nets = [...this.nets.values()].map((net) => {
+			if (!net.docker) {
 				const sn = parseSubnet(spec.networks.find((n) => n.name === net.name)?.subnet);
 				// Docker wants a gateway, and the pump an address: two the range doesn't use, from the top
-				// (below the switch's own address, the last usable one).
+				// (below the switch's own address, the last usable one). Kept while the network lives.
+				const used = new Set(spec.boxes.flatMap((b) => (b.nics ?? []).map((n) => n.ip)));
 				const bcast = (sn.net | ~sn.mask) >>> 0;
 				const free = [];
 				for (let a = bcast - 2; a > sn.net && free.length < 2; a--) if (!used.has(ip4str(a >>> 0))) free.push(ip4str(a >>> 0));
-				if (free.length < 2) throw new Error(`network ${net.name} (${ip4str(sn.net)}/${sn.prefix}) has no free addresses for Docker's gateway and the frame pump`);
-				nets.push({ name: net.name, subnet: `${ip4str(sn.net)}/${sn.prefix}`, gateway: free[0], ip: free[1], mac: `02:77:72:70:${hex2(i >> 8)}:${hex2(i)}`, fid: net.fid });
-				this.link.conns.set(net.fid, { data: (f) => this.fromDocker(net, f), close() {} });
-			});
-			await this.call({ t: "d.up", range: this.key, nets });
+				if (free.length < 2) return { error: `network ${net.name} (${ip4str(sn.net)}/${sn.prefix}) has no free addresses for Docker's gateway and the frame pump` };
+				const i = (this.netSeq = (this.netSeq ?? -1) + 1);
+				net.docker = { subnet: `${ip4str(sn.net)}/${sn.prefix}`, gateway: free[0], ip: free[1], mac: `02:77:72:70:${hex2(i >> 8)}:${hex2(i)}` };
+			}
+			this.link.conns.set(net.fid, { data: (f) => this.fromDocker(net, f), close() {} });
+			return { name: net.name, ...net.docker, fid: net.fid };
+		});
+		const sig = JSON.stringify(nets);
+		if (this.upPromise && this.upSig === sig) return this.upPromise;
+		const bad = nets.find((n) => n.error);
+		if (bad) return Promise.reject(new Error(bad.error));
+		this.upSig = sig;
+		// One at a time, in order: each brings the helper's side to the list it sends.
+		const prev = this.upPromise?.catch(() => {}) ?? Promise.resolve();
+		const p = (this.upPromise = prev.then(() => this.ready()).then(async () => {
+			const r = await this.call({ t: "d.up", range: this.key, nets });
+			// Networks Docker wouldn't make (the boxes on them fail with why): tried again at the next up().
+			if (r.failed && Object.keys(r.failed).length && this.upPromise === p) this.upSig = null;
+			return r.failed ?? {};
 		}).catch((e) => {
-			this.upPromise = null;
+			if (this.upPromise === p) {
+				this.upPromise = null;
+				this.upSig = null;
+			}
 			throw e;
 		}));
+		return p;
 	}
 
 	/** A frame the switch sends a local box's port: onto its Docker network, once. */
@@ -595,7 +653,9 @@ export class LocalVm {
 		}
 		box.image = imageOf(image);
 		box.setState("booting");
-		await local.up();
+		const failed = await local.up();
+		const bad = box.nics.find((n) => failed[n.net]);
+		if (bad) throw new Error(failed[bad.net]);
 		const files = await box.filesReady.catch((e) => {
 			throw new Error(`files: ${e.message}`);
 		});

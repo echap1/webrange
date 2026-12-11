@@ -317,13 +317,46 @@ export class Box {
 		this.changed();
 	}
 
-	/** Plug each NIC into its network's switch (before the switches are bridged). */
+	/** Plug each NIC into its network's switch (a new port before the switch is bridged, a spare one after). */
 	async connect() {
 		this.ports = [];
 		for (const [n, nic] of this.nics.entries()) {
 			const sw = this.range.switches.get(nic.net);
-			this.ports.push(await sw.addPort(`${this.name}/eth${n}`, this.macOf(n), nic.ip));
+			this.ports.push(await sw.port(`${this.name}/eth${n}`, this.macOf(n), nic.ip));
 		}
+	}
+
+	/** Give the box's switch ports back (it leaves a running range: main.js apply). */
+	unplug() {
+		for (const p of this.ports) p.sw.releasePort(p);
+		this.ports = [];
+	}
+
+	/**
+	 * The range's names changed (boxes added, removed or readdressed) while
+	 * this box runs on: its hosts file's range lines (boot, or the
+	 * container's ExtraHosts) swapped for the new ones, the rest kept.
+	 * Lines are "ip<TAB>name".
+	 */
+	async updateHosts(before, after) {
+		if (!this.sh || this.state !== "running") return;
+		const files = this.root ? ["/etc/hosts", `${this.root}/etc/hosts`] : ["/etc/hosts"];
+		// Plain sh (an image may have no awk or sed), and not a new file put in place: a container's
+		// /etc/hosts is a bind mount, which can only be rewritten.
+		const script = [
+			`NL='\n'`,
+			`D="$NL"${shq(before.join("\n"))}"$NL" T=/tmp/.webrange-hosts`,
+			`for f in ${files.join(" ")}; do`,
+			`[ -f "$f" ] || continue`,
+			`: > $T`,
+			`while IFS= read -r l || [ -n "$l" ]; do case "$D" in *"$NL$l$NL"*) ;; *) printf '%s\n' "$l" >> $T ;; esac; done < "$f"`,
+			...(after.length ? [`printf '%s\n' ${shq(after.join("\n"))} >> $T`] : []),
+			`cat $T > "$f"`,
+			`done`,
+			`rm -f $T`,
+		].join("\n");
+		const r = await this.sh(script).catch((e) => ({ exitCode: 1, stderr: e.message }));
+		if (r.exitCode) console.warn(`[${this.name}] updating /etc/hosts exited ${r.exitCode}:`, r.stderr);
 	}
 
 	start() {
@@ -363,7 +396,11 @@ export class Box {
 		// url: files download while the box boots (web-file.js); writing them waits for them.
 		this.filesReady = withUrlBytes(this.spec.files ?? []);
 		this.filesReady.catch(() => {});
-		if (this.local) return this.bootLocal();
+		if (this.local) return this.bootLocal().catch((e) => {
+			// Its networks no longer wait for it in Docker (one Docker refused stays out of the next ones).
+			this.range.local?.removeBox(this);
+			throw e;
+		});
 		const distro = DISTROS[this.spec.distro ?? "alpine"];
 		if (!distro) throw new Error(`unknown distro ${this.spec.distro}`);
 		if (this.archInfo.needsIsolation && !self.crossOriginIsolated)

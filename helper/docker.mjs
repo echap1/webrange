@@ -361,6 +361,32 @@ function imageInfo(ref, v) {
 
 const safe = (s) => String(s).replace(/[^a-zA-Z0-9_.-]/g, "-").replace(/^[^a-zA-Z0-9]+/, "x");
 
+/** An IPv4 CIDR as [first, last] address numbers, or null (IPv6, garbage). */
+function cidrRange(text) {
+	const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/.exec(String(text ?? "").trim());
+	if (!m) return null;
+	const ip = ((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0, bits = +m[5];
+	const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+	const net = (ip & mask) >>> 0;
+	return [net, (net | ~mask) >>> 0];
+}
+
+/** Whether two IPv4 CIDRs share any address. */
+export function cidrsOverlap(a, b) {
+	const x = cidrRange(a), y = cidrRange(b);
+	return !!x && !!y && x[0] <= y[1] && y[0] <= x[1];
+}
+
+/**
+ * What all of one Docker's sessions share (one per Docker, so the helper's
+ * VM has its own): the sessions still open, by tag, and the removals still
+ * under way. A new network waits for those, or a restart's new networks
+ * would meet the old ones still there ("Pool overlaps with other one").
+ */
+function shared(docker) {
+	return (docker.webrange ??= { live: new Map(), settling: new Set() });
+}
+
 /** One agent container's stdio (attached before it starts). */
 class Agent {
 	constructor(sock, onMsg, onLog) {
@@ -415,6 +441,21 @@ export class DockerSession {
 		/** range key -> { nets: [{ name, id, fid }], pump, boxes: Map(name -> { id, side }) } */
 		this.ranges = new Map();
 		this.labels = { [LABEL]: "1", "dev.webrange.session": this.tag };
+		shared(docker).live.set(this.tag, this);
+	}
+
+	/** Remember a removal under way (any session's new networks and boxes wait for it). */
+	track(p) {
+		const { settling } = shared(this.docker);
+		const t = p.catch(() => {}).finally(() => settling.delete(t));
+		settling.add(t);
+		return p;
+	}
+
+	/** Wait for every removal under way on this Docker. */
+	async settled() {
+		const { settling } = shared(this.docker);
+		while (settling.size) await Promise.all([...settling]);
 	}
 
 	reply(id, v) {
@@ -428,7 +469,7 @@ export class DockerSession {
 			switch (m.t) {
 				case "d.pull": return this.reply(id, { ok: true, image: await this.pull(id, String(m.ref), m.platform) });
 				case "d.build": return this.reply(id, { ok: true, image: await this.build(id, m) });
-				case "d.up": await this.up(m); return this.reply(id, { ok: true });
+				case "d.up": return this.reply(id, { ok: true, failed: await this.up(m) });
 				case "d.run": return this.reply(id, { ok: true, ...(await this.run(m)) });
 				case "d.exec": return await this.exec(id, m);
 				case "d.resize": return void this.docker.req("POST", `/exec/${this.execs?.get(id)}/resize?h=${m.rows >>> 0}&w=${m.cols >>> 0}`).catch(() => {});
@@ -461,6 +502,8 @@ export class DockerSession {
 	async pull(id, ref, plat) {
 		const pr = new PullProgress();
 		let last = 0, err = null;
+		// No tag: Docker's API would pull every tag of the repository (docker pull's CLI adds :latest itself).
+		if (!/@sha256:/.test(ref) && !/:[^/]+$/.test(ref)) ref = `${ref}:latest`;
 		const q = new URLSearchParams({ fromImage: ref });
 		if (plat) q.set("platform", plat.includes("/") ? plat : `linux/${plat}`);
 		this.session.log(`docker pull ${ref}`);
@@ -586,46 +629,179 @@ export class DockerSession {
 	 */
 	async up(m) {
 		const key = String(m.range);
-		if (this.ranges.has(key)) await this.down(key);
-		const r = { nets: [], pump: null, boxes: new Map() };
-		this.ranges.set(key, r);
+		let r = this.ranges.get(key);
+		const fresh = !r;
+		if (!r) this.ranges.set(key, (r = { nets: [], pump: null, boxes: new Map() }));
+		// A restart's removals (this page's, or a page that just went away) finish before anything new is made.
+		await this.settled();
 		try {
-			for (const n of m.nets ?? []) {
-				const name = `webrange-${this.tag}-${safe(n.name)}`;
-				// No address on this computer's side of the bridge: the range's subnet can't shadow your LAN, and
-				// with nothing to route through, the network has no way out (like a range network in the browser).
-				// Not an `internal` network, and no "direct routing" protection (Docker 28+): with bridge netfilter
-				// on, both drop bridged frames for other subnets, which routed traffic (a router box, host LAN
-				// through the page's switch) is. Older Dockers don't know gateway_mode_ipv4: retry without it.
-				const options = { "com.docker.network.bridge.inhibit_ipv4": "true", "com.docker.network.bridge.enable_ip_masquerade": "false" };
-				const create = (opts) => this.docker.json("POST", "/networks/create", {
-					Name: name, Driver: "bridge", CheckDuplicate: true, Labels: this.labels,
-					IPAM: { Config: [{ Subnet: n.subnet, Gateway: n.gateway }] },
-					Options: opts,
-				});
-				const v = await create({ ...options, "com.docker.network.bridge.gateway_mode_ipv4": "nat-unprotected" })
-					.catch((e) => (/gateway_mode|invalid|unknown/i.test(e.message) ? create(options) : Promise.reject(e)))
-					.catch((e) => {
-						throw new Error(`making network ${n.name} (${n.subnet}) in Docker: ${e.message}`);
-					});
-				r.nets.push({ ...n, docker: name, id: v.Id });
-			}
-			if (!r.nets.length) return;
-			const [first, ...rest] = r.nets;
-			const ep = (n) => ({ IPAMConfig: { IPv4Address: n.ip }, MacAddress: n.mac });
-			r.pump = await this.startAgent(`webrange-${this.tag}-pump`, {
-				Cmd: ["python3", "-u", "-c", AGENT, "pump", ...r.nets.map((n) => n.mac)],
-				HostConfig: { NetworkMode: first.docker },
-				NetworkingConfig: { EndpointsConfig: Object.fromEntries([[first.docker, ep(first)], ...rest.map((n) => [n.docker, ep(n)])]) },
-			}, (t, idx, p) => {
-				if (t === FRAME && r.nets[idx]) this.session.sendData(r.nets[idx].fid, p);
-			});
-			r.nets.forEach((n, idx) => this.session.conns.set(n.fid >>> 0, { kind: "x", write: (d) => r.pump.send(FRAME, idx, d), close() {} }));
-			this.session.log(`range networks up in Docker: ${r.nets.map((n) => `${n.name} ${n.subnet}`).join(", ")}`);
+			const failed = await this.syncNets(r, m.nets ?? []);
+			// Every network failed: the whole call did. Else the boxes on a failed one fail (the page reads `failed`).
+			if (Object.keys(failed).length && !r.nets.length) throw new Error(Object.values(failed)[0]);
+			return failed;
 		} catch (e) {
-			await this.down(key);
+			if (fresh) await this.down(key);
 			throw e;
 		}
+	}
+
+	/**
+	 * Make the range's Docker networks match `want` (the page's list; the
+	 * page calls again when a box on a new network comes along, or a
+	 * network changes): networks that went or changed are removed (with
+	 * the boxes still on them), new ones made, and the pump started again
+	 * on the whole set. Unchanged networks, and the boxes on them, stay.
+	 */
+	async syncNets(r, want) {
+		const same = (a, b) => a.subnet === b.subnet && a.gateway === b.gateway && a.ip === b.ip && a.mac === b.mac;
+		const keep = r.nets.filter((n) => want.some((w) => w.name === n.name && same(w, n)));
+		const stale = r.nets.filter((n) => !keep.includes(n));
+		const add = want.filter((w) => !keep.some((n) => n.name === w.name));
+		// The page's frame ids may be new (the same network, another restart's page): take its.
+		for (const n of keep) {
+			const w = want.find((x) => x.name === n.name);
+			if (w.fid !== n.fid) this.session.conns.delete(n.fid >>> 0);
+			n.fid = w.fid;
+		}
+		if (!stale.length && !add.length && (r.pump || !want.length)) {
+			r.nets.forEach((n, idx) => this.session.conns.set(n.fid >>> 0, { kind: "x", write: (d) => r.pump.send(FRAME, idx, d), close() {} }));
+			return {};
+		}
+		if (r.pump) {
+			r.pump.sock.destroy();
+			const cid = r.pump.cid;
+			r.pump = null;
+			await this.docker.req("DELETE", `/containers/${cid}?force=1`).catch(() => {});
+		}
+		for (const n of stale) {
+			this.session.conns.delete(n.fid >>> 0);
+			// Boxes still on a network that goes (the page restarts them anyway).
+			for (const [name, b] of r.boxes) if (b.nets?.includes(n.name)) await this.rmBox(null, name, r);
+			await this.dropNet(n);
+		}
+		r.nets = keep;
+		// A network that can't be made fails the boxes on it, not the rest: the pump still comes back for them.
+		const failed = {};
+		for (const n of add) {
+			try {
+				const made = await this.makeNet(n);
+				r.nets.push({ ...n, docker: made.name, id: made.id });
+			} catch (e) {
+				failed[n.name] = e.message;
+			}
+		}
+		// The page's order (the pump's interfaces are in it).
+		r.nets.sort((a, b) => want.findIndex((w) => w.name === a.name) - want.findIndex((w) => w.name === b.name));
+		if (r.nets.length) await this.startPump(r);
+		return failed;
+	}
+
+	/** The pump: one container on every network of the range, frames between them and the page's switches. */
+	async startPump(r) {
+		const [first, ...rest] = r.nets;
+		const ep = (n) => ({ IPAMConfig: { IPv4Address: n.ip }, MacAddress: n.mac });
+		const nets = r.nets;
+		r.pump = await this.startAgent(`webrange-${this.tag}-pump-${randomBytes(2).toString("hex")}`, {
+			Cmd: ["python3", "-u", "-c", AGENT, "pump", ...nets.map((n) => n.mac)],
+			HostConfig: { NetworkMode: first.docker },
+			NetworkingConfig: { EndpointsConfig: Object.fromEntries([[first.docker, ep(first)], ...rest.map((n) => [n.docker, ep(n)])]) },
+		}, (t, idx, p) => {
+			if (t === FRAME && nets[idx]) this.session.sendData(nets[idx].fid, p);
+		});
+		const pump = r.pump;
+		nets.forEach((n, idx) => this.session.conns.set(n.fid >>> 0, { kind: "x", write: (d) => pump.send(FRAME, idx, d), close() {} }));
+		this.session.log(`range networks up in Docker: ${nets.map((n) => `${n.name} ${n.subnet}`).join(", ")}`);
+	}
+
+	/**
+	 * One range network as a Docker bridge network, after clearing the way:
+	 * a network webrange left behind with an overlapping subnet (a page or
+	 * helper that went away without cleaning up) is removed with its
+	 * containers. One another open page uses, or one webrange didn't make,
+	 * is left alone, and the error says which it is.
+	 */
+	async makeNet(n) {
+		const name = `webrange-${this.tag}-${safe(n.name)}`;
+		await this.clearOverlaps(n);
+		// No address on this computer's side of the bridge: the range's subnet can't shadow your LAN, and
+		// with nothing to route through, the network has no way out (like a range network in the browser).
+		// Not an `internal` network, and no "direct routing" protection (Docker 28+): with bridge netfilter
+		// on, both drop bridged frames for other subnets, which routed traffic (a router box, host LAN
+		// through the page's switch) is. Older Dockers don't know gateway_mode_ipv4: retry without it.
+		const options = { "com.docker.network.bridge.inhibit_ipv4": "true", "com.docker.network.bridge.enable_ip_masquerade": "false" };
+		const create = (opts) => this.docker.json("POST", "/networks/create", {
+			Name: name, Driver: "bridge", CheckDuplicate: true, Labels: this.labels,
+			IPAM: { Config: [{ Subnet: n.subnet, Gateway: n.gateway }] },
+			Options: opts,
+		});
+		const v = await create({ ...options, "com.docker.network.bridge.gateway_mode_ipv4": "nat-unprotected" })
+			.catch((e) => (/gateway_mode|invalid option|unknown/i.test(e.message) && !/overlap/i.test(e.message) ? create(options) : Promise.reject(e)))
+			.catch((e) => {
+				throw new Error(`making network ${n.name} (${n.subnet}) in Docker: ${e.message}`);
+			});
+		return { name, id: v.Id };
+	}
+
+	/** Docker networks whose subnets overlap `n.subnet`: [{ Id, Name, Labels, subnet }]. */
+	async overlapping(n) {
+		const all = await this.docker.json("GET", "/networks").catch(() => []);
+		const out = [];
+		for (const x of all) {
+			const c = (x.IPAM?.Config ?? []).find((c) => cidrsOverlap(c.Subnet, n.subnet));
+			if (c) out.push({ ...x, subnet: c.Subnet });
+		}
+		return out;
+	}
+
+	/** See makeNet. */
+	async clearOverlaps(n) {
+		const live = shared(this.docker).live;
+		for (let tries = 0; ; tries++) {
+			const found = await this.overlapping(n);
+			if (!found.length) return;
+			const foreign = found.find((x) => !x.Labels?.[LABEL]);
+			if (foreign) throw new Error(`making network ${n.name} (${n.subnet}) in Docker: Docker network "${foreign.Name}" (${foreign.subnet}) wasn't made by webrange and has addresses in it. Change the range's subnet, or remove that network (docker network rm ${foreign.Name}).`);
+			const mine = new Set([...this.ranges.values()].flatMap((r) => r.nets.map((x) => x.id)));
+			const clash = found.find((x) => mine.has(x.Id));
+			if (clash) throw new Error(`making network ${n.name} (${n.subnet}) in Docker: its addresses overlap the range's network ${clash.Name} (${clash.subnet})`);
+			const busy = found.filter((x) => {
+				const tag = x.Labels["dev.webrange.session"];
+				return tag !== this.tag && live.has(tag);
+			});
+			const left = found.filter((x) => !busy.includes(x));
+			for (const x of left) await this.removeLeftover(x);
+			if (busy.length) {
+				// A page that just went away (a reload) may still be cleaning up: give it a moment.
+				if (tries < 20) {
+					await this.settled();
+					await new Promise((res) => setTimeout(res, 250));
+					continue;
+				}
+				throw new Error(`making network ${n.name} (${n.subnet}) in Docker: another webrange page open on this computer (another tab?) runs a range with addresses in ${busy[0].subnet}. Close it, or change this range's subnet.`);
+			}
+			if (!left.length) return;
+		}
+	}
+
+	/** A webrange network nothing uses any more: its webrange containers, then itself. */
+	async removeLeftover(x) {
+		const tag = x.Labels?.["dev.webrange.session"];
+		const own = tag === this.tag;
+		const f = encodeURIComponent(JSON.stringify(own ? { label: [LABEL], network: [x.Id] } : { label: [`dev.webrange.session=${tag}`] }));
+		const cs = await this.docker.json("GET", `/containers/json?all=1&filters=${f}`).catch(() => []);
+		await Promise.all(cs.map((c) => this.docker.req("DELETE", `/containers/${c.Id}?force=1&v=1`).catch(() => {})));
+		if (!own && tag) {
+			// The rest of what that session left (its other networks).
+			const nf = encodeURIComponent(JSON.stringify({ label: [`dev.webrange.session=${tag}`] }));
+			const ns = await this.docker.json("GET", `/networks?filters=${nf}`).catch(() => []);
+			await Promise.all(ns.filter((o) => o.Id !== x.Id).map((o) => this.docker.req("DELETE", `/networks/${o.Id}`).catch(() => {})));
+		}
+		const r = await this.docker.req("DELETE", `/networks/${x.Id}`).catch((e) => ({ status: 500, body: Buffer.from(e.message) }));
+		if (r.status >= 400 && r.status !== 404) {
+			const msg = r.body.toString().trim();
+			throw new Error(`a network an earlier webrange run left behind (${x.Name}, ${x.subnet}) can't be removed: ${(() => { try { return JSON.parse(msg).message; } catch { return msg; } })()}`);
+		}
+		this.session.log(`removed ${x.Name} (${x.subnet}), left behind by ${own ? "an earlier range of this page" : "a page that went away"}`);
 	}
 
 	/**
@@ -642,6 +818,8 @@ export class DockerSession {
 		const nics = (b.nics ?? []).filter((n) => netOf(n.net));
 		const prev = r.boxes.get(b.name);
 		if (prev) await this.rmBox(m.range, b.name);
+		// The same box restarted: its old container (same name) must be gone first.
+		await this.settled();
 		const ep = (n) => [netOf(n.net), { IPAMConfig: { IPv4Address: n.ip }, MacAddress: n.mac, Aliases: [b.name] }];
 		// Nix packages: the store volume at /nix/store, unless the image has a store of its own (a Nix-based
 		// image), which then gets the paths copied in. Paths are in the volume already (the page sent them).
@@ -668,7 +846,7 @@ export class DockerSession {
 			},
 			NetworkingConfig: { EndpointsConfig: Object.fromEntries(nics.map(ep)) },
 		});
-		const box = { id: c.Id, name, side: null, nixMode, gui: new Map() };
+		const box = { id: c.Id, name, side: null, nixMode, gui: new Map(), nets: nics.map((n) => n.net) };
 		r.boxes.set(b.name, box);
 		// Before the image's command starts, like in the browser: packages, then files (a file wins over a package's link).
 		if (b.nix) await this.nixAdd(box, b.nix);
@@ -951,11 +1129,19 @@ export class DockerSession {
 		return Buffer.concat(out.length ? out : [buf]).toString();
 	}
 
-	async rmBox(key, name, r = this.ranges.get(String(key))) {
+	rmBox(key, name, r = this.ranges.get(String(key))) {
 		const b = r?.boxes.get(String(name));
-		if (!b) return;
+		if (!b) return Promise.resolve();
+		// The range's own removal waits for its boxes' (a network with containers still on it can't go).
+		const p = this.track(this.removeBox(r, String(name), b));
+		(r.removing ??= new Set()).add(p);
+		p.finally(() => r.removing.delete(p)).catch(() => {});
+		return p;
+	}
+
+	async removeBox(r, name, b) {
 		b.removed = true;
-		r.boxes.delete(String(name));
+		r.boxes.delete(name);
 		b.side?.sock.destroy();
 		for (const id of b.gui?.values() ?? []) if (this.session.conns.delete(id)) this.session.sendJson({ t: "close", id });
 		// The sidecar first: it uses the box's GUI volume, which goes with the box (v=1) only once nothing else does.
@@ -963,22 +1149,39 @@ export class DockerSession {
 		await this.docker.req("DELETE", `/containers/${b.id}?force=1&v=1`).catch(() => {});
 	}
 
-	/** Remove a range: its boxes, its pump, its networks. */
-	async down(key) {
+	/** Remove a range: its boxes, its pump, its networks (new networks wait for this: settled). */
+	down(key) {
 		const r = this.ranges.get(String(key));
-		if (!r) return;
+		if (!r) return Promise.resolve();
 		this.ranges.delete(String(key));
+		return this.track(this.removeRange(key, r));
+	}
+
+	async removeRange(key, r) {
 		await Promise.all([...r.boxes.keys()].map((n) => this.rmBox(key, n, r).catch(() => {})));
+		// Boxes the page removed just before (a restart stops each box, then the range).
+		await Promise.all([...(r.removing ?? [])].map((p) => p.catch(() => {})));
 		for (const n of r.nets) this.session.conns.delete(n.fid >>> 0);
 		if (r.pump) {
 			r.pump.sock.destroy();
 			await this.docker.req("DELETE", `/containers/${r.pump.cid}?force=1`).catch(() => {});
 		}
-		await Promise.all(r.nets.map((n) => this.docker.req("DELETE", `/networks/${n.id}`).catch(() => {})));
+		await Promise.all(r.nets.map((n) => this.dropNet(n)));
+	}
+
+	/** Remove a range network from Docker (a failure is logged: makeNet clears what is left over later). */
+	async dropNet(n) {
+		const r = await this.docker.req("DELETE", `/networks/${n.id}`).catch((e) => ({ status: 500, body: Buffer.from(e.message) }));
+		if (r.status >= 400 && r.status !== 404) this.session.log(`removing network ${n.docker ?? n.id}: ${r.body.toString().trim()}`);
 	}
 
 	/** The page went away: remove everything it ran. */
-	async teardown() {
+	teardown() {
+		shared(this.docker).live.delete(this.tag);
+		return this.track(this.removeAll());
+	}
+
+	async removeAll() {
 		const keys = [...this.ranges.keys()];
 		await Promise.all(keys.map((k) => this.down(k).catch(() => {})));
 		const holder = await this.nixHolderP?.catch(() => null);

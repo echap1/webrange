@@ -174,11 +174,14 @@ await ipInput.blur();
 check("bad address blocks Apply", await page.locator("dialog footer .primary").isDisabled(), await page.textContent("dialog footer .problems"));
 await ipInput.fill(auto);
 await ipInput.blur();
-check("structural change restarts", (await page.textContent("dialog footer .primary")) === "Apply and restart");
+check("adding a box starts it without restarting the others", (await page.textContent("dialog footer .primary")) === "Apply"
+	&& /starts box3; the other boxes keep running/.test(await page.textContent("dialog footer")), await page.textContent("dialog footer"));
+const bootedBefore = await page.evaluate(() => [...window.webrange.boxes.values()].map((b) => b.bootedAt));
 await page.click("dialog footer .primary");
 await page.waitForTimeout(500);
 await ready();
-check("three boxes after restart", (await page.locator(".boxtab").count()) === 3);
+check("three boxes after Apply", (await page.locator(".boxtab").count()) === 3);
+check("the first two kept running", JSON.stringify(await page.evaluate(() => [...window.webrange.boxes.values()].slice(0, 2).map((b) => b.bootedAt))) === JSON.stringify(bootedBefore));
 check(`new box3 at ${auto} reachable`, (await run("attacker", "ping -c 2 -W 2 box3")).code === 0);
 check("target kept hello across restart", (await run("target", "hello")).out === "Hello, world!");
 await shot("4-three-boxes");
