@@ -259,13 +259,16 @@
         x86-guest = x86GuestFor pkgs;
         # The deployable static site: copy result/ to any static host.
         site = siteFor pkgs;
+        # The site with its server (bin/webrange-serve): what a host runs.
+        # Deploy: nix build .#serve --print-out-paths, then nix copy that path.
+        serve = serveFor pkgs site;
         helper = helperFor pkgs;
         default = site;
       });
 
       apps = forAll (pkgs: {
         # nix run: serve the built site on http://localhost:8080/ (PORT=… to change).
-        default = { type = "app"; program = "${serveFor pkgs (siteFor pkgs)}/bin/webrange-serve"; };
+        default = { type = "app"; program = "${serveFor pkgs (siteFor pkgs)}/bin/webrange-serve"; }; # = packages.serve
         # nix run .#helper: the optional local helper (host LAN and port forwards; see the README).
         helper = { type = "app"; program = "${helperFor pkgs}/bin/webrange-helper"; };
       });
