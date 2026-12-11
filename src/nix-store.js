@@ -17,6 +17,7 @@ import { bootable, indexFile, mergeVersions, shardOf } from "../vendor/trynix/mu
 import { MULTIVERSE_URL } from "../vendor/trynix/config.js";
 import { XzReadableStream, ZstdDecompress } from "../vendor/deps/dist/deps.mjs";
 import { MANIFEST, fileName, openStoreDir, toManifest } from "./store-layout.js";
+import { usage } from "./opfs-usage.js";
 
 const STORE_PREFIX = "/nix/store/";
 const NAR_CONCURRENCY = 4;
@@ -55,6 +56,7 @@ export class NixStore {
 	/** Open the store: OPFS when the browser gives it, memory otherwise. */
 	static async open({ log = () => {} } = {}) {
 		const store = new NixStore(log);
+		usage.log = log;
 		store.dir = await openStoreDir();
 		if (store.dir && !(await store.probeWrite())) store.dir = null;
 		store.mode = store.dir ? "opfs" : "memory";
@@ -140,6 +142,8 @@ export class NixStore {
 			for (const [d, info] of more) closure.set(d, info);
 		}
 		const infos = [...closure.values()];
+		// In use from now: never evicted from under this tab's boxes (opfs-usage.js).
+		if (this.dir) usage.touch(infos.map((i) => `nix/${basenameOf(i.storePath)}`));
 		const missing = [];
 		for (const info of infos) if (!(await this.has(basenameOf(info.storePath)))) missing.push(info);
 		let done = 0, bytes = 0;
@@ -190,6 +194,7 @@ export class NixStore {
 		if (this.dir) {
 			try {
 				await this.writeOpfs(base, manifest, files);
+				usage.touch([`nix/${base}`], files.reduce((n, f) => n + f.byteLength, 0));
 				return;
 			} catch (e) {
 				// Out of quota, or storage revoked mid-session: keep going in memory.
@@ -328,6 +333,7 @@ export class NixStore {
 	async clear() {
 		if (!this.dir) return;
 		for await (const [name] of this.dir.entries()) await this.dir.removeEntry(name, { recursive: true }).catch(() => {});
+		await usage.settle();
 	}
 
 	/** Package names the site pins (vendor/pins.json), for suggestions. */

@@ -40,6 +40,7 @@ import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { importFiles, readPicked } from "../import/index.js";
 import { ChallengeLibrary } from "./challenge-library.js";
 import { markdown } from "./markdown.js";
+import { defaultLimitGB, getLimitGB, setLimitGB, usage } from "../opfs-usage.js";
 
 const MEMORY = [128, 256, 512, 1024, 1536, 2048, 3072, 4096];
 const DEFAULT_MEMORY = 256;
@@ -1212,7 +1213,7 @@ export class Settings {
 
 	storageView() {
 		const out = h("div", {}, h("p", {}, "Loading…"));
-		this.app.store.info().then((info) => {
+		Promise.all([this.app.store.info(), this.app.store.mode === "opfs" || this.app.images?.mode === "opfs" ? usage.summary().catch(() => null) : null]).then(([info, kept]) => {
 			const st = this.app.store;
 			fill(out, 
 				h("dl", { className: "facts" },
@@ -1224,8 +1225,17 @@ export class Settings {
 						: h("span", {}, h("span", { className: "warn" }, "Best-effort: the browser may evict it under storage pressure. "),
 							h("button", { onclick: async () => { await st.requestPersist(); this.render(); } }, "Ask to keep it"))),
 					h("dt", {}, "Store paths"), h("dd", {}, String(info.paths)),
+					kept && h("dt", {}, "Kept here"), kept && h("dd", {}, `Nix packages ${kept.nix.count ? `${mb(kept.nix.bytes)} (${kept.nix.count} paths)` : "none"}, image layers ${kept.oci.count ? `${mb(kept.oci.bytes)} (${kept.oci.count})` : "none"}`),
 					h("dt", {}, "Site storage"), h("dd", {}, info.usage == null ? "unknown" : `${mb(info.usage)} used of ${mb(info.quota)}`),
 				),
+				kept && h("label", { className: "field" }, h("span", {}, "Storage limit (GB)"),
+					h("input", { type: "number", min: 0, step: 0.5, value: getLimitGB(), style: "width: 6em", onchange: async (e) => {
+						const v = e.target.value.trim();
+						setLimitGB(v === "" ? null : Math.max(0, Number(v) || 0));
+						await usage.settle();
+						this.render();
+					} }),
+					h("small", {}, ` Past this, the packages and image layers no range has used for longest are deleted (they download again if a range needs them). Never those of the range running in any open tab. 0 for no limit; default ${defaultLimitGB()} on this device. A choice of this browser, not saved in the range.`)),
 				info.mode === "opfs" && h("button", { onclick: async () => {
 					if (!confirm("Delete every Nix package kept in this browser? Running boxes keep what they use until the range restarts.")) return;
 					await st.clear();

@@ -987,6 +987,15 @@ to `""`, run `nix build .#vendor`, and paste the hash Nix reports.
 Copy `result/` to any static host that answers HTTP range requests (every
 common one does).
 
+- **Caching and compression**: the site build writes `file.br` beside every
+  file brotli shrinks (unkernel.wasm goes from 13 MB to 3.9 MB), and
+  `scripts/serve.mjs` sends it to browsers that take brotli, gzips other
+  text, and answers every file with a content-hash ETag, so a reload is a
+  round of 304s. Behind a reverse proxy (Caddy, nginx) nothing more is
+  needed; don't add on-the-fly compression in front of it. Another static
+  host should serve the `.br` files itself (Caddy's `file_server
+  { precompressed br }`, nginx's `brotli_static on`).
+
 - **amd64 boxes** need the page cross-origin isolated (QEMU's threads use
   SharedArrayBuffer): serve it with `Cross-Origin-Opener-Policy:
   same-origin` and `Cross-Origin-Embedder-Policy: require-corp`

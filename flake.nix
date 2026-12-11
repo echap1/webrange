@@ -184,6 +184,16 @@
       qemuFor = pkgs: import ./nix/qemu-engine.nix { inherit pkgs; };
       x86GuestFor = pkgs: import ./nix/x86-guest { inherit pkgs; x86 = nixpkgs.legacyPackages.x86_64-linux; tlsrelay = tlsrelayX86For pkgs; };
 
+      # scripts/serve.mjs sends file.br in place of file when the browser takes
+      # brotli: write one beside every file over 1 KiB that brotli shrinks by
+      # at least a tenth (wasm, JS, ELF binaries; not bzImage or .gz).
+      precompress = pkgs: dir: ''
+        find ${dir} -type f -size +1k ! -name '*.br' ! -name '*.gz' -print0 \
+          | xargs -0 -r -P "$NIX_BUILD_CORES" -I{} sh -c '
+              ${pkgs.brotli}/bin/brotli -q 11 -w 24 -f -o "$1.br" "$1"
+              if [ $(( $(stat -c %s "$1.br") * 10 )) -gt $(( $(stat -c %s "$1") * 9 )) ]; then rm "$1.br"; fi' _ {}
+      '';
+
       vendorFor = pkgs:
         let s = sources pkgs; in
         pkgs.runCommand "webrange-vendor-${unkernelVersion}" { nativeBuildInputs = [ pkgs.brotli ]; } ''
@@ -216,6 +226,8 @@
           cp -r ${x86GuestFor pkgs} $out/x86
           cp -r ${enterFor pkgs} $out/enter
           cp -r ${kwvkX86For pkgs} $out/kwvk-x86_64
+          chmod -R u+w $out
+          ${precompress pkgs "$out"}
         '';
 
       siteFor = pkgs: pkgs.runCommand "webrange-site" { } ''
@@ -225,6 +237,8 @@
         cp ${vendorFor pkgs}/coi-serviceworker.js $out/coi-serviceworker.js
         cp -r ${./src} $out/src
         cp -r ${vendorFor pkgs} $out/vendor
+        chmod -R u+w $out
+        ${precompress pkgs "$out/index.html $out/coi-serviceworker.js $out/src"}
       '';
 
       helperFor = pkgs: pkgs.writeShellScriptBin "webrange-helper" ''

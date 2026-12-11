@@ -13,6 +13,35 @@ import { resolveSh } from "./upload.js";
 import { withUrlBytes } from "./web-file.js";
 
 const DISTROS = { alpine: new URL("../vendor/distros/alpine.erofs", import.meta.url).href };
+/**
+ * The distro image as a blob: URL, fetched once per page for every box.
+ * unkernel reads it lazily with Range requests, and Chrome's HTTP cache
+ * keeps a file read that way (several workers at once, ranges plus a
+ * whole-file prefetch) so badly that every reload fetched it again, once per
+ * box. One plain GET revalidates with a 304; blob: URLs answer Range
+ * requests too. Where a browser's don't, boxes use the site URL as before.
+ */
+const distroBlobs = new Map();
+function distroUrl(url) {
+	let p = distroBlobs.get(url);
+	if (!p) {
+		p = (async () => {
+			const probe = URL.createObjectURL(new Blob([new Uint8Array(4)]));
+			const ranged = await fetch(probe, { headers: { range: "bytes=1-2" } }).then((r) => r.status === 206 && r.headers.get("content-range") === "bytes 1-2/4", () => false);
+			URL.revokeObjectURL(probe);
+			if (!ranged) return url;
+			const r = await fetch(url);
+			if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+			return URL.createObjectURL(await r.blob());
+		})().catch((e) => {
+			distroBlobs.delete(url);
+			console.warn(`[box] distro image: ${e?.message ?? e}; reading it from the site`);
+			return url;
+		});
+		distroBlobs.set(url, p);
+	}
+	return p;
+}
 /** Guest helpers served at /opt/webrange (box-worker.js). */
 const TOOLS = {
 	tapvsock: new URL("../vendor/tapvsock/tapvsock", import.meta.url).href,
@@ -433,7 +462,7 @@ export class Box {
 		this.vm = new RemoteVm({
 			name: this.name,
 			arch: this.arch,
-			distro,
+			distro: this.arch === "arm64" ? await distroUrl(distro) : distro,
 			mac: this.ports.length ? this.mac : undefined,
 			macs: this.ports.map((_, n) => this.macOf(n)),
 			ports: this.ports,
