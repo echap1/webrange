@@ -748,20 +748,37 @@ proxy, which relays `api.github.com`, `raw.githubusercontent.com` and
 **Dockerfiles** are built for real: the box gets a `build:` with the
 Dockerfile and the context files its `COPY` and `ADD` steps take (less
 what `.dockerignore` leaves out), and compose's build `args` and `target`
-(see [Building from a Dockerfile](#building-from-a-dockerfile)). Jail
-images (kCTF's nsjail image, redpwn's `pwn.red/jail`, also published as
-`redpwn/jail`) are the exception: nsjail needs namespaces, cgroups and
-seccomp a box can't give it (and the jail is amd64-only), so it would
-never listen. The box runs the system they jail instead, with no sandbox:
-the stage or image copied under `/srv` or `/chroot` (`COPY
---from=ubuntu:20.04 / /srv`), the jail stage's files under that prefix in
-the same places, and `socat` on the jail's port running the challenge
-the way the jail does (redpwn: `/app/run` in `/app`, `JAIL_ENV_`
-variables; kCTF: the command after nsjail's `--`). When that system is an
-image plus a few files, nothing is built: the image is the box's image
-and the files its files. When it needs `RUN` steps (an earlier stage that
-installs things, a `RUN sed` on the jailed files), the Dockerfile is
-built without the jail stage. The jail's proof-of-work, time and memory
+(see [Building from a Dockerfile](#building-from-a-dockerfile)).
+
+**CTF jails.** redpwn's `pwn.red/jail` (also published as `redpwn/jail`)
+is built and run as written, nsjail and all: the challenge is sandboxed as
+on the real CTF (`/app/run` in `/app` inside `/srv`, as uid 1000, with the
+jail's time, memory, process and syscall limits; its proof of work is
+turned off with `JAIL_POW: 0`, since its solver comes from the internet).
+The jail is amd64-only, so these boxes are amd64. nsjail makes namespaces
+and cgroups of its own, and each place a box runs gives it what Docker
+gives it with `--privileged`:
+
+- an amd64 box in the page runs the image's command in a mount namespace
+  whose root is the image itself (not a chroot, which can't make user
+  namespaces) and in a cgroup with its own cgroup namespace;
+- a box on your computer (your Docker or the helper's VM) is a privileged
+  container, as the jail's own instructions ask (update and restart the
+  helper if it says it's too old);
+- an arm64 box (`arch: arm64`: the jail through qemu-user, which can't
+  emulate nsjail's namespaces) runs the challenge without the sandbox:
+  `socat` on the jail's port, `/app/run` in `/app` inside `/srv` as uid
+  1000, with the `JAIL_ENV_` variables.
+
+The jail's root is read-only once it starts (`JAIL_READ_ONLY`, as in
+Docker), so files you upload to such a box later can't land in it.
+
+kCTF's nsjail image is still run without its jail: the box runs the
+system it jails (the stage or image copied under `/chroot`), with `socat`
+on the challenge's port running the command after nsjail's `--`. When
+that system is an image plus a few files, nothing is built: the image is
+the box's image and the files its files; when it needs `RUN` steps, the
+Dockerfile is built without the jail stage. kCTF's proof of work and
 limits are left out.
 
 The box's machine follows the challenge: an x86-64 binary among the files
@@ -1043,7 +1060,7 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/vm.mjs` | The helper's VM on this OS (QEMU, vfkit or WSL2): its API refuses requests without the token; pull, run, a BuildKit build with a heredoc, `AMD64=1` an amd64 image on arm64; stops cleanly and boots again with its disk. CI runs it on Linux (KVM, software CPU, arm64) and Windows. | `WEBRANGE_ENGINE_URL=` the VM's files (default: the release). About 2 min on QEMU's software CPU. |
 | `node scripts/library.mjs` | Challenge library (an imported Vulhub README becomes `readme:` with absolute picture links): a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
 | `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology, training and provisioning, Vagrant with shell and Ansible provisioners, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags, and imported Ansible projects keep their groups, vars and limit; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
-| `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image, an x86-64 file among its files) runs that image as an amd64 box with `socat` on 5000; `nc` from the attacker gets the challenge's greeting (with its `JAIL_ENV_` variable, in `/app`, on x86_64), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 40 s. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs). |
+| `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image) is built as written and runs on an amd64 box with nsjail itself (its log shows the sandboxed connection), and on an arm64 copy of the box without it (`socat`); from both, `nc` from the attacker gets the challenge's greeting (in `/app`, on x86_64, as uid 1000), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 5 min. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs; `JAIL_IMAGE=mirror.gcr.io/redpwn/jail:v0.0.2` if Docker Hub refuses). |
 | `node scripts/ansible.mjs` | Ansible provisioning: a role, templates with facts and extra vars, `vars_files`, `group_vars`, a file's mode, a handler, `import_playbook`, a user, plays picking boxes by group and network group, the startup script after the play, a box no play targets left without Ansible, a failing play shown on its box, a play inside a container image, the sidebar's status. | Downloads Ansible (~140 MB); about 10 min. `PROFILE=dir` with a fixed `PORT` keeps the download between runs; `NO_IMAGE=1`, `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/gui.mjs` | Wireshark (window, live capture, keys, dialogs), xterm through Xwayland, `vulkaninfo` and `vkcube` for aarch64 and x86_64. | Downloads ~500 MB. `NO_WEBGPU=1` tests the CPU fallback. |
 | `node scripts/local-gui.mjs` | GUI apps on boxes on your computer: two amd64 images in this machine's Docker, the display relay up in each and its session owned by the image's user (one image has `USER app`); xterm through Xwayland opens a window in the box's colour, takes typing, and ends when its window is closed; Wireshark opens, draws and captures pings from an in-browser box; the GUI volumes go with the containers. | Needs Docker, image pulls and cache.nixos.org (`IMAGE_PREFIX`, `WEBRANGE_AGENT_IMAGE` as for `local.mjs`). Wireshark's x86_64 closure is ~400 MB: `NO_WIRESHARK=1` skips it (about 1 min). |

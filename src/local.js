@@ -30,6 +30,7 @@ import { DEFAULT_HELPER, HelperLink } from "./hostnet.js";
 import { finishPartial, segmentTcp } from "./segment.js";
 import { ip4str, macStr } from "./switch.js";
 import { bytesToBase64, fileBytes, fileMode, isRouter, parseSubnet, routesFor } from "./range.js";
+import { jailOfImage } from "./jail.js";
 
 /** Where the page keeps the choice (a preference of this browser, not the range's: a shared link runs wherever its viewer chose). */
 const BACKEND_KEY = "webrange.backend";
@@ -176,6 +177,11 @@ export class LocalDocker {
 			return { ...h.vm, engine, error: h.vm.state === "failed" || h.vm.state === "off" ? h.vm.error : undefined };
 		}
 		return { ...(h.docker ?? { error: "the helper is too old for boxes on your computer: update it" }), engine };
+	}
+
+	/** Whether the helper runs privileged containers, for CTF jails (hello's privileged; older helpers don't). */
+	get privileged() {
+		return !!this.link.hello?.privileged;
 	}
 
 	/** Whether the helper can carry GUI apps' windows (hello's gui; older helpers can't). */
@@ -661,8 +667,11 @@ export class LocalVm {
 		});
 		const nix = await beforeRun?.(box.image);
 		// GUI apps: the relay and its files go in with the box's own (before them: a range file wins).
+		// A CTF jail (jail.js) runs nsjail, which needs a privileged container, as the jail's own instructions say.
+		const jail = jailOfImage(box.image.config, { command: spec.command, env: spec.env });
+		if (jail && !local.privileged) throw new Error(`${box.imageName} is a CTF jail (nsjail), which needs a newer helper: update it and restart it`);
 		const gui = local.gui ? await box.localGuiFiles().catch((e) => (console.warn(`[${box.name}] GUI apps:`, e.message), null)) : null;
-		const run = this.runSpec(image, gui ? [...gui, ...files] : files, !!gui);
+		const run = { ...this.runSpec(image, gui ? [...gui, ...files] : files, !!gui), ...(jail ? { privileged: true } : {}) };
 		const r = await local.call({ t: "d.run", range: local.key, box: { ...run, ...(nix ? { nix } : {}) } });
 		this.container = r.container;
 		this.gui = !!gui;

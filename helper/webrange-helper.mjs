@@ -45,7 +45,8 @@
 //                          {t:"d.resize", id, cols, rows}; helper -> page: {t:"d.res", id, ok|error, ...}  {t:"d.progress", id, ...}
 //                          {t:"d.exited", id, code} (a terminal's command ended)  {t:"d.exit", range, box, code} (a box's container stopped)
 //                          {t:"d.gui", range, box, id}: a box's wland relay connected (GUI apps); a stream on id (helper's, top bit set)
-//                          to the page's compositor, ended by end/close either way. d.run's box.gui asks for it; hello's gui: true offers it
+//                          to the page's compositor, ended by end/close either way. d.run's box.gui asks for it; hello's gui: true offers it.
+//                          d.run's box.privileged (a CTF jail) runs the container privileged; hello's privileged: true offers it
 //                          hello carries docker: {version, os, arch} or {error} (this computer's Docker)
 //                          and vm: {state, backend, arch, ...} (the helper's VM, vm.mjs). A d.* message's
 //                          engine ("docker" or "vm") says which runs it (default docker).
@@ -257,7 +258,7 @@ class Session {
 		(docker ? docker.check() : Promise.resolve({ error: "off (the helper runs with --no-docker)" })).then((st) => {
 			this.sendJson({
 				t: "hello", v: 2, version: VERSION, lan: lan.map((c) => c.text), allow: allow.map((c) => c.text), docker: st,
-				vm: vm ? vm.status() : { state: "off", error: "off (the helper runs with --no-vm)" }, agentImage: AGENT_IMAGE, gui: true,
+				vm: vm ? vm.status() : { state: "off", error: "off (the helper runs with --no-vm)" }, agentImage: AGENT_IMAGE, gui: true, privileged: true,
 			});
 		});
 	}

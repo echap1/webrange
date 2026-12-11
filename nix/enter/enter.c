@@ -4,7 +4,14 @@
 // command go through here: chroot to ROOT, become the image's user,
 // change to its working directory and take its environment.
 //
-//   enter [-r ROOT] [-u USER[:GROUP]] [-w DIR] [-e KEY=VALUE]... [-l] [--] [PROGRAM [ARG]...]
+//   enter [-r ROOT] [-u USER[:GROUP]] [-w DIR] [-e KEY=VALUE]... [-l] [-n] [--] [PROGRAM [ARG]...]
+//
+// -n: a mount namespace of its own whose root is ROOT itself (ROOT moved
+// onto /, as switch_root does), not a chroot into it. A chrooted process
+// can't make user namespaces (the kernel refuses them with EPERM), so a
+// sandbox like nsjail, which a CTF jail image runs, needs this. ROOT must be
+// a mount point. It also gets a cgroup namespace of its own, rooted at the
+// cgroup it is in.
 //
 // USER and GROUP are names (looked up in the image's /etc/passwd and
 // /etc/group) or numbers, as in a Dockerfile's USER. Without a PROGRAM it
@@ -12,7 +19,10 @@
 // The environment is the image's, with a default PATH, HOME from the
 // user's entry, and TERM kept from the caller. Static (musl), so it needs
 // nothing from the image.
+#define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <grp.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -37,12 +47,13 @@ static int number(const char *s, unsigned *out) {
 int main(int argc, char **argv) {
 	const char *root = "/webrange/c", *user = NULL, *dir = NULL;
 	const char *envs[256];
-	int nenv = 0, login = 0, i = 1;
+	int nenv = 0, login = 0, ns = 0, i = 1;
 	for (; i < argc; i++) {
 		const char *a = argv[i];
 		if (!strcmp(a, "--")) { i++; break; }
 		if (a[0] != '-') break;
 		if (!strcmp(a, "-l")) { login = 1; continue; }
+		if (!strcmp(a, "-n")) { ns = 1; continue; }
 		if (i + 1 >= argc) { fprintf(stderr, "enter: %s needs a value\n", a); return 2; }
 		if (!strcmp(a, "-r")) root = argv[++i];
 		else if (!strcmp(a, "-u")) user = argv[++i];
@@ -54,7 +65,16 @@ int main(int argc, char **argv) {
 	char termbuf[64] = "";
 	if (term) snprintf(termbuf, sizeof termbuf, "%s", term);
 
-	if (chroot(root)) die("chroot", root);
+	if (ns) {
+		// Our own copy of the mounts, none shared back, then ROOT (with its /proc, /dev...) moved onto /.
+		// And a cgroup namespace rooted at our cgroup, as a container has: what the program makes
+		// there (nsjail's cgroups) stays under it.
+		if (unshare(CLONE_NEWNS | CLONE_NEWCGROUP)) die("unshare", "CLONE_NEWNS");
+		if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) die("mount", "/ private");
+		if (chdir(root)) die("chdir", root);
+		if (mount(".", "/", NULL, MS_MOVE, NULL)) die("move", root);
+		if (chroot(".")) die("chroot", root);
+	} else if (chroot(root)) die("chroot", root);
 	if (chdir("/")) die("chdir", "/");
 
 	// Who to be: USER[:GROUP], names resolved in the image.

@@ -446,22 +446,22 @@ const chal = (r, n) => r.spec?.ctf?.challenges.find((c) => c.name === n);
 {
 	const r = R.rcds, c = chal(r, "echo"), b = box(r, "echo");
 	check("rcds: flag from file, hashed", c?.flags[0] === (await sha("flag{rcds_echo}")));
-	check("rcds: jail image -> the app stage with socat on 5000", b?.image === "debian:bookworm-slim" && b.packages?.includes("socat") && /TCP-LISTEN:5000.*EXEC:\/app\/run,chdir=\/app/.test(JSON.stringify(b.command ?? "")), JSON.stringify(b));
-	check("rcds: /srv/app/run copied as /app/run", b?.files?.some((f) => f.path === "/app/run" && f.mode === "755"), JSON.stringify(b?.files?.map((f) => [f.path, f.mode])));
+	check("rcds: jail image -> built as written (the jail runs), amd64, no command of its own", /FROM pwn\.red\/jail\nCOPY --from=app \/ \/srv/.test(b?.build?.dockerfile ?? "") && b.platform === "amd64" && b.command == null && !b.packages?.includes("socat"), JSON.stringify(b));
+	check("rcds: the challenge binary is in the build context", b?.build?.context?.some((f) => f.path === "echo"), JSON.stringify(b?.build?.context?.map((f) => [f.path, f.mode])));
 	check("rcds: memory, connection, category from folder", b?.memoryMiB === 128 && c.connection === "nc echo 5000" && c.category === "pwn", `${b?.memoryMiB} ${c?.connection} ${c?.category}`);
 }
 // redpwnCTF 2021
 {
 	const r = R.redpwn, b = box(r, "beginner"), c = chal(r, "beginner"), sb = box(r, "subst"), a = box(r, "attacker");
-	check("redpwn: redpwn/jail + COPY --from=<image> is a jail: the image is the box, nothing to build", b?.image === "ubuntu:20.04" && !b.build && b.files?.some((f) => f.path === "/app/run" && f.mode === "755") && b.files.some((f) => f.path === "/app/flag.txt"), JSON.stringify(b));
-	check("redpwn: socat on 5000 runs /app/run in /app, no shell needed", JSON.stringify(b?.command) === JSON.stringify(["/usr/local/bin/socat", "TCP-LISTEN:5000,reuseaddr,fork", "EXEC:/app/run,chdir=/app,stderr"]) && b.packages?.includes("socat"), JSON.stringify(b?.command));
+	check("redpwn: redpwn/jail + COPY --from=<image> is built as written: the jail itself runs (nsjail)", /^FROM redpwn\/jail:v0\.0\.2\n\nCOPY --from=ubuntu:20\.04 \/ \/srv\n/.test(b?.build?.dockerfile ?? "") && b.build.context?.some((f) => f.path === "bin/beginner"), JSON.stringify(b));
+	check("redpwn: no command or socat of its own (the jail's /jail/run listens on 5000)", b?.command == null && !b.packages?.includes("socat") && c?.connection === "nc beginner 5000", JSON.stringify(b?.command));
 	check("redpwn: an x86-64 challenge binary makes the box amd64", b?.platform === "amd64", b?.platform);
 	check("redpwn: {{ nc }} in the description is the connection", /`nc beginner 5000`/.test(c?.description ?? "") && c.connection === "nc beginner 5000", c?.description);
 	check("redpwn: x86-64 handouts run on the attacker (qemu-user, x86-64 glibc), OpenBSD netcat", ["qemu-user", "glibc-x86_64", "gcc-lib-x86_64", "netcat-openbsd"].every((p) => a?.packages?.includes(p)) && !a.packages.includes("netcat-gnu"), JSON.stringify(a?.packages));
 	const df = sb?.build?.dockerfile ?? "";
-	check("redpwn: a jail stage RUN on the jailed files -> built without the jail", /^# The jail stage[^\n]*\nFROM python:3\.9-slim\nCOPY \["chall\.py","\/app\/run"\]\nRUN sed -i 's\/REDACTED\/flag\{subst\}\/g' \/app\/run\n$/.test(df) && !/hook|jail:/.test(df.replace(/^#.*\n/, "")), df);
-	check("redpwn: .dockerignore's ! exceptions", JSON.stringify(sb?.build?.context?.map((f) => f.path)) === JSON.stringify(["chall.py"]), JSON.stringify(sb?.build?.context?.map((f) => f.path)));
-	check("redpwn: JAIL_ENV_ variables reach the challenge; no platform from a script", sb?.env?.LEVELS === "3" && !sb.platform && JSON.stringify(sb.command)?.includes("EXEC:/app/run"), JSON.stringify(sb));
+	check("redpwn: a jail stage RUN and hook.sh -> built as written, jail included", /^FROM redpwn\/jail:v0\.0\.2\nCOPY --from=python:3\.9-slim \/ \/srv\n[\s\S]*COPY hook\.sh \/jail\/hook\.sh\nRUN sed -i/.test(df), df);
+	check("redpwn: .dockerignore's ! exceptions", JSON.stringify(sb?.build?.context?.map((f) => f.path).sort()) === JSON.stringify(["chall.py", "hook.sh"]), JSON.stringify(sb?.build?.context?.map((f) => f.path)));
+	check("redpwn: a jail with no x86 binary is amd64 too (the jail is amd64 only); no command", sb?.platform === "amd64" && sb.command == null, JSON.stringify(sb));
 }
 // OpenChallSpec
 {

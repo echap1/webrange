@@ -28,7 +28,7 @@
 import { parseDocument } from "../../vendor/deps/dist/deps.mjs";
 import { configFromSpec } from "../config.js";
 import { ATTACKER_PACKAGES, RangeBuilder, asText, slug } from "./build.js";
-import { buildFor, jailCommand, jailOf, jailTranslates, parseStages, startup, translateDockerfile, unjailedDockerfile } from "./dockerfile.js";
+import { buildFor, isRedpwnJail, jailCommand, jailOf, jailTranslates, parseStages, startup, translateDockerfile, unjailedDockerfile } from "./dockerfile.js";
 import { splitArgs, joinArgs } from "../range.js";
 import { absoluteLinks } from "../ui/markdown.js";
 
@@ -212,28 +212,27 @@ function dockerBox(B, { name, ctx, dockerfile = "Dockerfile", image = null, comm
 	const plat = (p) => String(p).replace(/^linux\//, "");
 	const dft = df && text(df);
 	const jail = dft ? jailOf(dft, args) : null;
-	if (jail && jail.base) {
-		// A jail image built on directly (challenge files copied onto it, no system
-		// brought in): build it as written and run the challenge with socat on the
-		// jail's port instead of its nsjail entrypoint, which webrange can't run.
-		const listen = jailCommand(jail.jail, jail.prefix);
+	if (jail && isRedpwnJail(jail.jail.image)) {
+		// pwn.red/jail (redpwn/jail): built and run as written, nsjail and all (jail.js). amd64 boxes and
+		// boxes on your computer run the jail itself; arm64 boxes run its challenge without it (socat).
+		// The jail is amd64 only, so the system it jails is too.
 		const r = buildFor(dft, ctx, { args });
-		box.build = r.build;
-		box.ports = [...r.ports, ...(listen ? [listen.port] : [])];
-		B.note(`${name}: ${jail.jail.image} is a sandbox (jail) image and the challenge is built on it directly; the box runs the challenge under ${jail.prefix} with socat on the jail's port instead of nsjail.`);
-		if (listen) {
-			box.command = listen.argv;
-			box.packages = ["socat"];
-			for (const n of listen.notes) B.note(`${name}: ${n}`);
-		} else B.note(`${name}: couldn't tell what the jail runs; set the box's command yourself.`);
 		const jenv = Object.assign({}, ...jail.jail.steps.filter((s) => s.op === "ENV").map((s) => s.env));
+		const port = Number(jenv.JAIL_PORT ?? 5000) || 5000;
+		box.build = r.build;
+		box.ports = [...new Set([...r.ports, port])];
+		B.note(`${name}: ${jail.jail.image} is a CTF jail (nsjail); the box runs it as written, so the challenge is sandboxed as on the real CTF (amd64 boxes and boxes on your computer; an arm64 box runs it without the sandbox, with socat on port ${port}).`);
 		const e = {};
-		for (const [k, v] of Object.entries(jenv)) if (k.startsWith("JAIL_ENV_")) e[k.slice(9)] = v;
+		if (Number(jenv.JAIL_POW)) {
+			// The jail's proof of work needs a solver from the internet: off in the range.
+			e.JAIL_POW = "0";
+			B.note(`${name}: the jail's proof of work (JAIL_POW=${jenv.JAIL_POW}) is turned off (JAIL_POW: 0).`);
+		}
 		Object.assign(e, env ?? {});
 		if (Object.keys(e).length) box.env = e;
 		if (command != null) box.command = Array.isArray(command) ? command.map(String) : String(command);
 		if (memoryMiB) box.memoryMiB = memoryMiB;
-		if (platform || r.platform) box.platform = plat(platform ?? r.platform);
+		box.platform = plat(platform ?? r.platform ?? "amd64");
 		return withPorts(B, box);
 	}
 	if (jail && !jailTranslates(jail, parseStages(dft, args))) {

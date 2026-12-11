@@ -807,8 +807,9 @@ export class DockerSession {
 	/**
 	 * Run one box: create its container on its networks (addresses, MACs,
 	 * hostname, hosts), put its files in, start it, then its sidecar.
-	 * box: { name, image, cmd?, env[], user?, hosts[], files[{ path, base64, mode, owner }], nics[{ net, ip, mac }], names{mac: ethN}, routes[[ip args]], gui? }
-	 * (gui: the page's files put wland's relay in GUI_DIR, and the sidecar takes its link)
+	 * box: { name, image, cmd?, env[], user?, hosts[], files[{ path, base64, mode, owner }], nics[{ net, ip, mac }], names{mac: ethN}, routes[[ip args]], gui?, privileged? }
+	 * (gui: the page's files put wland's relay in GUI_DIR, and the sidecar takes its link;
+	 * privileged: like docker run --privileged, for a CTF jail image, whose nsjail makes namespaces and cgroups)
 	 */
 	async run(m) {
 		const r = this.range(m.range);
@@ -836,6 +837,7 @@ export class DockerSession {
 				NetworkMode: nics.length ? netOf(nics[0].net) : "none",
 				ExtraHosts: b.hosts ?? [],
 				...(b.memoryMiB ? { Memory: b.memoryMiB * 1048576 } : {}),
+				...(b.privileged ? { Privileged: true } : {}),
 				Mounts: [
 					...(nixMode === "mount" ? [{ Type: "volume", Source: NIX_VOLUME, Target: "/nix/store", ReadOnly: true, VolumeOptions: { NoCopy: true } }] : []),
 					// GUI apps: an anonymous volume (removed with the box) for the relay and the sidecar's socket.
