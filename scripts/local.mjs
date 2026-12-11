@@ -24,13 +24,21 @@
 // emulator (project sweep, 2026-12-10): Vulhub's flask/ssti (gunicorn) and
 // log4j's Solr (a JVM), and times how soon each answers an in-browser box.
 //
+// ENGINE=vm runs the boxes in the helper's own VM (helper/vm.mjs) instead of
+// this machine's Docker: set WEBRANGE_ENGINE_URL to a directory holding
+// engine/build-guest.sh's output (or leave it unset to download the release),
+// WEBRANGE_QEMU to a QEMU if the bundled one shouldn't be used, and
+// WEBRANGE_HOME to keep the VM's downloads and disk somewhere of your own.
+//
 // Needs Docker (the helper finds it) and the internet for the images.
 // IMAGE_PREFIX=mirror.gcr.io/library/ pulls through Google's mirror (Docker
 // Hub rate-limits shared hosts); WEBRANGE_AGENT_IMAGE likewise for the
 // agents' python image.
 //   node scripts/local.mjs [site-root]
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const { chromium } = await import(process.env.PLAYWRIGHT_CORE ?? "playwright-core");
@@ -41,7 +49,9 @@ mkdirSync(shots, { recursive: true });
 const server = spawn(process.execPath, [fileURLToPath(new URL("serve.mjs", import.meta.url)), ...process.argv.slice(2)],
 	{ env: { ...process.env, PORT: String(port) }, stdio: ["ignore", "pipe", "inherit"] });
 await new Promise((r) => server.stdout.once("data", r));
-const helper = spawn(process.execPath, [fileURLToPath(new URL("../helper/webrange-helper.mjs", import.meta.url)), "--port", String(helperPort)],
+// HELPER_BIN: a one-file helper (scripts/helper-bin.mjs) instead of node helper/webrange-helper.mjs.
+const helperCmd = process.env.HELPER_BIN ? [process.env.HELPER_BIN] : [process.execPath, fileURLToPath(new URL("../helper/webrange-helper.mjs", import.meta.url))];
+const helper = spawn(helperCmd[0], [...helperCmd.slice(1), "--port", String(helperPort)],
 	{ stdio: ["ignore", "pipe", "inherit"] });
 const helperLog = [];
 helper.stdout.on("data", (d) => { helperLog.push(String(d)); if (process.env.VERBOSE) process.stdout.write(`[helper] ${d}`); });
@@ -121,7 +131,11 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "c
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 page.on("console", (m) => m.type() === "error" && console.log("[page]", m.text()));
 page.on("pageerror", (e) => console.log("[pageerror]", e.message));
-await page.addInitScript(() => localStorage.setItem("webrange.backend", "local"));
+const VM = process.env.ENGINE === "vm";
+await page.addInitScript((vm) => {
+	localStorage.setItem("webrange.backend", "local");
+	localStorage.setItem("webrange.engine", vm ? "vm" : "docker");
+}, VM);
 
 let ok = true;
 const check = (label, cond, extra = "") => {
@@ -132,8 +146,18 @@ const run = (box, cmd) => page.evaluate(async ([b, c]) => {
 	const r = await window.webrange.boxes.get(b).vm.exec("sh", ["-c", c], { user: "root" });
 	return { code: r.exitCode, out: (r.stdout + r.stderr).trim() };
 }, [box, cmd]);
-const containers = () => execFileSync("docker", ["ps", "-aq", "--filter", "label=dev.webrange.helper"]).toString().trim().split("\n").filter(Boolean);
-const networks = () => execFileSync("docker", ["network", "ls", "-q", "--filter", "label=dev.webrange.helper"]).toString().trim().split("\n").filter(Boolean);
+// The VM's Docker: its forwarded port (from the helper's log) and token (its config disk), for the docker CLI.
+let dockerEnv = process.env;
+const vmDocker = () => {
+	const port = /127\.0\.0\.1:(\d+)-:2375/.exec(helperLog.join(""))?.[1];
+	const home = process.env.WEBRANGE_HOME ?? join(process.env.XDG_DATA_HOME ?? join(process.env.HOME, ".local", "share"), "webrange");
+	const token = /token=(\w+)/.exec(readFileSync(join(home, "vm", "config.img"), "latin1"))?.[1];
+	const dir = mkdtempSync(join(tmpdir(), "wr-docker-"));
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ HttpHeaders: { "X-Webrange-Token": token } }));
+	dockerEnv = { ...process.env, DOCKER_HOST: `tcp://127.0.0.1:${port}`, DOCKER_CONFIG: dir };
+};
+const containers = () => execFileSync("docker", ["ps", "-aq", "--filter", "label=dev.webrange.helper"], { env: dockerEnv }).toString().trim().split("\n").filter(Boolean);
+const networks = () => execFileSync("docker", ["network", "ls", "-q", "--filter", "label=dev.webrange.helper"], { env: dockerEnv }).toString().trim().split("\n").filter(Boolean);
 
 const t0 = Date.now();
 const frag = await (async () => {
@@ -144,9 +168,10 @@ const frag = await (async () => {
 await page.goto(`http://localhost:${port}/#${frag}`);
 await page.waitForFunction(() => window.webrange?.ready, null, { timeout: 300_000 });
 const states = await page.evaluate(() => Object.fromEntries([...window.webrange.boxes].map(([n, b]) => [n, `${b.state}${b.local ? " local" : ""}${b.error ? ` (${b.error})` : ""}`])));
+if (VM) vmDocker();
 check(`range up in ${((Date.now() - t0) / 1000).toFixed(1)} s`, Object.values(states).every((s) => s.startsWith("running")), JSON.stringify(states));
 check("image and build boxes run on this computer, plain ones in the browser", /local/.test(states.web) && /local/.test(states.app) && !/local/.test(states.attacker) && !/local/.test(states.inner));
-check("Docker runs them", containers().length >= (process.env.HEAVY ? 9 : 5) && networks().length === 2, `${containers().length} containers, ${networks().length} networks`);
+check(VM ? "the helper's VM runs them" : "Docker runs them", containers().length >= (process.env.HEAVY ? 9 : 5) && networks().length === 2, `${containers().length} containers, ${networks().length} networks`);
 
 let r = await run("attacker", "wget -qO- -T 10 http://web/hi.txt");
 check("browser box -> container: HTTP by name", r.out === "hi from a file", r.out);
@@ -243,14 +268,15 @@ check("openTcp to a closed port is refused", refused === "ECONNREFUSED", refused
 
 await page.click(".boxtab:has-text('web')");
 const side = await page.textContent("#sidebar");
-check("sidebar names the backend", /Your computer \(Docker/.test(side) && /Helper: connected · Docker/.test(side));
+check("sidebar names the backend", VM ? /Your computer \(the helper's VM/.test(side) && /Helper: connected · VM/.test(side) : /Your computer \(Docker/.test(side) && /Helper: connected · Docker/.test(side));
 await page.screenshot({ path: `${shots}local-range.png` });
 
 await page.click("#settings");
 await page.click("dialog nav [data-section=networks]");
 await page.waitForSelector("dialog .hoststatus p");
 const st = await page.textContent("dialog .hostsec");
-check("Settings offers the backend and shows Docker", /Container boxes run/.test(st) && /On your computer \(Docker\)/.test(st) && /Boxes on your computer: Docker/.test(st), (await page.textContent("dialog .hoststatus")).trim());
+check("Settings offers the backend and the engines and shows the one in use", /Container boxes run/.test(st) && /On your computer/.test(st) && /The helper's VM/.test(st) && /Your Docker/.test(st)
+	&& (VM ? /Boxes on your computer: the helper's VM \(.*Docker \d/ : /Boxes on your computer: your Docker \d/).test(st), (await page.textContent("dialog .hoststatus")).trim());
 await page.screenshot({ path: `${shots}local-settings.png` });
 
 await page.close();

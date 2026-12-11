@@ -30,10 +30,11 @@ What a range can have:
 - **Your real network, optionally**: with a small helper running on your
   computer, boxes can reach your LAN, and ports on your computer can
   forward into the range.
-- **Boxes on your computer, optionally**: with Docker and the same helper,
-  container image boxes run as real Docker containers at native speed
-  (heavy amd64 services such as a JVM answer in seconds), still on the
-  range's networks with the in-browser boxes.
+- **Boxes on your computer, optionally**: with the same helper, container
+  image boxes run as real containers at native speed (heavy amd64
+  services such as a JVM answer in seconds), still on the range's
+  networks with the in-browser boxes. In your Docker if you have one, or
+  in the helper's own small VM: nothing to install, no admin rights.
 - **CTF mode**: a `ctf:` section makes the range a set of challenges, with
   a Challenges window where players submit flags (checked in the page,
   stored as SHA-256 hashes), hints, unlocks and a score.
@@ -59,7 +60,7 @@ switched LAN.
 - [Container images (Docker)](#container-images-docker)
 - [GUI apps and Vulkan](#gui-apps-and-vulkan)
 - [Host LAN and port forwards (local helper)](#host-lan-and-port-forwards-local-helper)
-- [Boxes on your computer (Docker)](#boxes-on-your-computer-docker)
+- [Boxes on your computer](#boxes-on-your-computer)
 - [CTF mode](#ctf-mode)
 - [Ansible provisioning](#ansible-provisioning)
 - [Importing other formats](#importing-other-formats)
@@ -780,11 +781,22 @@ server), and network operating systems (containerlab's SR Linux, cEOS).
 
 A web page can't open network connections of its own, so a range is
 sealed off from your real network. The **local helper** is an optional
-little program you run on your computer (Node 18+, no dependencies) that
-opens them for the page, the way websockify does for VNC:
+little program you run on your computer that opens them for the page,
+the way websockify does for VNC. It comes as one file per OS, with
+nothing else to install, from the
+[`engine-v1` release](https://github.com/echap1/webrange/releases/tag/engine-v1)
+(`webrange-helper-linux-x64`, `-linux-arm64`, `-darwin-arm64`,
+`-darwin-x64`, `-windows-x64.exe`), or runs from the source with Node 18+
+and no dependencies:
 
 ```sh
 nix run github:echap1/webrange#helper     # or: node helper/webrange-helper.mjs
+
+# macOS (Apple silicon), one file; curl doesn't mark it as downloaded, so
+# Gatekeeper doesn't stop it (a browser download needs System Settings >
+# Privacy & Security > Open Anyway the first time):
+curl -LO https://github.com/echap1/webrange/releases/download/engine-v1/webrange-helper-darwin-arm64
+chmod +x webrange-helper-darwin-arm64 && ./webrange-helper-darwin-arm64
 ```
 
 It listens on `ws://127.0.0.1:7655` (`--port` to change, then set
@@ -841,32 +853,64 @@ default subnets). Chrome may ask to allow a deployed page to reach
 "apps on this device" (Local Network Access); that is the page asking
 for the helper.
 
-## Boxes on your computer (Docker)
+## Boxes on your computer
 
 Container image boxes (`image:` or `build:`) normally run in the page: an
 arm64 box, or an emulated x86-64 PC for amd64-only images. That needs
 nothing installed, but emulation is slow: a JVM (Solr, Tomcat) or a Python
-web server under gunicorn can take minutes to answer, or never does. If
-you have Docker, the local helper can run those boxes as real Docker
-containers on your computer instead:
+web server under gunicorn can take minutes to answer, or never does. The
+local helper can run those boxes as real containers on your computer
+instead:
 
-1. Start Docker (Docker Desktop, Colima, OrbStack, or the Docker Engine).
-2. Run the helper: `nix run github:echap1/webrange#helper` (or
-   `node helper/webrange-helper.mjs`). It finds Docker through
-   `$DOCKER_HOST` or the usual sockets and says so when it starts.
-3. In **Settings > Networks > Your computer**, set **Container boxes run**
-   to **On your computer (Docker)**, and restart the range.
+1. Run the helper (see [above](#host-lan-and-port-forwards-local-helper)).
+2. In **Settings > Networks > Your computer**, set **Container boxes run**
+   to **On your computer**, pick where (below), and restart the range.
 
-That choice belongs to your browser, not to the range: a shared link runs
+**Where they run.** Under **On your computer**, Settings offers:
+
+- **Automatic** (the default): your Docker when it is running, else the
+  helper's VM.
+- **Your Docker**: Docker Desktop, OrbStack, Colima, Rancher Desktop,
+  Podman's Docker API or the Docker Engine; the helper finds it through
+  `$DOCKER_HOST` or the usual sockets and says so when it starts.
+- **The helper's VM**: a small Linux VM with Docker inside that the
+  helper runs itself, for computers without Docker. No admin rights and
+  nothing to install: the helper downloads it the first time a box needs
+  it (about 100 MB, with progress on the box) and boots it with what the
+  OS gives a normal user:
+
+  | OS | Runs the VM with | amd64 images |
+  |---|---|---|
+  | macOS | Apple's Virtualization framework, through [vfkit](https://github.com/crc-org/vfkit) (downloaded too) | native on Intel; on Apple silicon Rosetta when installed (`softwareupdate --install-rosetta`), else QEMU in the VM (slower) |
+  | Linux | QEMU: yours if installed, else a bundled one that runs on any distro. KVM when you can open `/dev/kvm` (most distros; on Debian and Ubuntu join the `kvm` group), else QEMU's software CPU | native on x86-64; QEMU in the VM on arm64 |
+  | Windows | WSL2 when it is set up (the VM becomes a WSL distro, `webrange-engine`), else a bundled QEMU, fast when the Windows Hypervisor Platform feature is on | native |
+
+  It boots in seconds with a hypervisor (about 25 s on QEMU's software
+  CPU), keeps Docker's images and containers on its own disk between runs
+  (sparse, up to `--vm-disk` GiB), and stops with the helper. It runs
+  only Docker and `webrange-engine`, which guards the VM's Docker API
+  with a token only the helper knows: other programs on your computer
+  and web pages can't use it. The helper passes your `HTTPS_PROXY` and
+  extra CA certificates (`NODE_EXTRA_CA_CERTS`) in for pulls. Options:
+  `--vm-start` (boot it when the helper starts), `--vm-cpus`,
+  `--vm-memory`, `--vm-disk`, `--vm-backend vfkit|qemu|wsl`, `--no-vm`.
+  Downloads go in your cache directory (`~/.cache/webrange`,
+  `~/Library/Caches/webrange`, `%LOCALAPPDATA%\webrange\cache`), the disk
+  in `~/.local/share/webrange`, `~/.webrange` or `%LOCALAPPDATA%\webrange`;
+  delete them to start over. How it is built: `engine/` and
+  `.github/workflows/engine.yml`.
+
+These choices belong to your browser, not to the range: a shared link runs
 wherever whoever opens it chose. The sidebar's **Container boxes** line
 shows it and links to the setting.
 
 What changes, and what doesn't:
 
-- **Images and builds** come from your Docker: `docker pull` (your
+- **Images and builds** come from that Docker: `docker pull` (your
   machine's platform; `platform:` still picks one) and `docker build` with
   BuildKit (the `docker` CLI when it's installed, else the Engine's own
-  builder). Docker's cache makes the second start instant.
+  builder; the helper's VM always has BuildKit). Docker's cache makes the
+  second start instant.
 - **Networks stay the range's.** Each range network with a local box gets
   a Docker bridge network with the same subnet, joined to the page's
   switch by a small agent container (the *pump*) that carries Ethernet
@@ -902,7 +946,7 @@ What changes, and what doesn't:
 **Safety.** The same origin rules as above decide which pages may use it,
 and a page can only ask for what WebRange needs: it can't mount your
 files, publish ports, run privileged containers or touch containers it
-didn't start. `--no-docker` turns the feature off. The agent containers
+didn't start. `--no-docker` and `--no-vm` turn the two Dockers off. The agent containers
 run `python:3.12-alpine` (`WEBRANGE_AGENT_IMAGE` to use another image
 with Python 3 and busybox's `ip`) with the `NET_ADMIN` and `NET_RAW`
 capabilities, for their network work only.
@@ -975,7 +1019,8 @@ read `CHROME` (browser path) and `PLAYWRIGHT_CORE` (playwright-core's
 | `node scripts/upload.mjs` | Uploads: files dropped on a terminal go into its shell's directory (the overlay names box, directory and user; the list marks a replaced file and an executable), owned by the shell's user, byte for byte, with no partial files left; the box's Upload… button picks a file into an image box's terminal, into a new directory; `url:` files are downloaded at boot, and one that can't be fails its box. | `LOCAL=1` runs the image box in local Docker through the helper (needs dockerd; `WEBRANGE_AGENT_IMAGE` as for `local.mjs`); `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. Downloads the README from raw.githubusercontent.com. |
 | `node scripts/files.mjs` | Box files: text, binary and a big chunked binary byte for byte, modes and owners, directories made, symlinked parents, files there before `init`, and in an image box inside the image before its command (busybox httpd serves one); the page's `#x=` link boots the same files. | `X86=1` adds an amd64 box (about 3 min more); `NO_IMAGE=1` skips the image box; `IMAGE_PREFIX`, `NODE_USE_ENV_PROXY` as for `images.mjs`. |
 | `node scripts/hostlan.mjs` | Host LAN and port forwards through the real helper: a banner, a refused port, 5 MiB each way and UDP echo from a box to a server on this machine's LAN address; `hostLan` per network, per box (a list) and off (`false`, and a network without it); a forward from `127.0.0.1` into a box; the helper's status in the sidebar and Settings. | Runs offline. `X86=1` makes the per-box host LAN box amd64 (about 2 min more). |
-| `node scripts/local.mjs` | Boxes on your computer through the real helper and this machine's Docker: a pulled image and a Dockerfile build run as containers while plain boxes stay in the page, all on the range's networks; HTTP and 5 MiB each way between an in-browser box and a container, container to in-browser box and to container, an in-browser box reaching a container through a container router, `files:` owners, hostname and routes, a terminal on a pty, `openTcp` from inside the box (and a refused port), the sidebar and Settings, and every container and network gone when the page closes. | Needs Docker and image pulls (`IMAGE_PREFIX=mirror.gcr.io/library/` and `WEBRANGE_AGENT_IMAGE=mirror.gcr.io/library/python:3.12-alpine` avoid Docker Hub's limit). `HEAVY=1` adds Vulhub's flask/ssti and log4j Solr and times their first answer. About 30 s with images cached. |
+| `node scripts/local.mjs` | Boxes on your computer through the real helper and this machine's Docker: a pulled image and a Dockerfile build run as containers while plain boxes stay in the page, all on the range's networks; HTTP and 5 MiB each way between an in-browser box and a container, container to in-browser box and to container, an in-browser box reaching a container through a container router, `files:` owners, hostname and routes, a terminal on a pty, `openTcp` from inside the box (and a refused port), the sidebar and Settings, and every container and network gone when the page closes. | Needs Docker and image pulls (`IMAGE_PREFIX=mirror.gcr.io/library/` and `WEBRANGE_AGENT_IMAGE=mirror.gcr.io/library/python:3.12-alpine` avoid Docker Hub's limit). `HEAVY=1` adds Vulhub's flask/ssti and log4j Solr and times their first answer. `ENGINE=vm` runs it all in the helper's VM instead (`WEBRANGE_ENGINE_URL=` a directory of `engine/build-guest.sh` output, `WEBRANGE_QEMU=` a QEMU); `HELPER_BIN=` tests a one-file helper. About 30 s with images cached (VM, no KVM: about 3 min). |
+| `node scripts/vm.mjs` | The helper's VM on this OS (QEMU, vfkit or WSL2): its API refuses requests without the token; pull, run, a BuildKit build with a heredoc, `AMD64=1` an amd64 image on arm64; stops cleanly and boots again with its disk. CI runs it on Linux (KVM, software CPU, arm64) and Windows. | `WEBRANGE_ENGINE_URL=` the VM's files (default: the release). About 2 min on QEMU's software CPU. |
 | `node scripts/library.mjs` | Challenge library (an imported Vulhub README becomes `readme:` with absolute picture links): a repository's challenge folders listed and filtered, one click imports a kCTF and an rCDS folder (source in the config's head, executables kept), folder browsing, a truncated repository browsed folder by folder, an organization's repositories, the proxy fallback, the rate-limit message. `LIVE=1` also imports Google's real kCTF pwn template and checks `serve.mjs` relays `raw.githubusercontent.com`. | Offline (GitHub answered from fixtures); `LIVE=1` needs raw.githubusercontent.com (`NODE_USE_ENV_PROXY=1` behind a proxy). |
 | `node scripts/ctf.mjs` | CTF mode and the importers: every format (CTFd/ctfcli with a Dockerfile, rCDS with a jail image, OpenChallSpec, kCTF, docker-compose, KYPO topology, training and provisioning, Vagrant with shell and Ansible provisioners, containerlab, CTFd export, a `.zip` and a `.tar.gz`) gives a clean config with hashed flags, and imported Ansible projects keep their groups, vars and limit; Import in Settings; every key in Settings > CTF; an imported Vagrant CTF boots, the flag comes from the target over the range network and is submitted in the Challenges window, and stays solved after a reload. | No image pulls; `socat` from the pinned Nix packages. |
 | `node scripts/jail.mjs` | An imported redpwn jail challenge (`redpwn/jail` with the system copied from an image, an x86-64 file among its files) runs that image as an amd64 box with `socat` on 5000; `nc` from the attacker gets the challenge's greeting (with its `JAIL_ENV_` variable, in `/app`, on x86_64), answer and flag; a real x86-64 glibc program runs on the arm64 attacker box, as the player. About 40 s. | Needs a registry (`IMAGE_PREFIX`, `NODE_USE_ENV_PROXY=1` as for images.mjs). |
@@ -1035,7 +1080,7 @@ and the guest control channel to the console.
   then gets SYN-ACK, RST or nothing, as a real host would give. Forwards
   run the other way: the helper accepts on 127.0.0.1 and the page opens
   the box's side with `Box.openTcp` (tcpvsock, as browser windows do).
-- **Boxes on your computer** (`src/local.js`, `helper/docker.mjs`,
+- **Boxes on your computer** (`src/local.js`, `helper/docker.mjs`, `helper/vm.mjs`, `engine/`,
   `helper/agent.py`). The same WebSocket carries Docker requests (`d.*`
   messages); the helper speaks the Engine API on the local socket
   (hijacked connections for attach and exec). A local box keeps its

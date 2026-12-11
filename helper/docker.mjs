@@ -31,7 +31,8 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 
-const AGENT = readFileSync(new URL("agent.py", import.meta.url), "utf8");
+// (The one-file helper, scripts/helper-bin.mjs, carries it in WEBRANGE_AGENT_PY.)
+const AGENT = globalThis.WEBRANGE_AGENT_PY ?? readFileSync(new URL("agent.py", import.meta.url), "utf8");
 /** The image the agents run in: any image with Python 3 and busybox's ip. */
 export const AGENT_IMAGE = process.env.WEBRANGE_AGENT_IMAGE ?? "python:3.12-alpine";
 const LABEL = "dev.webrange.helper";
@@ -67,15 +68,23 @@ export function dockerEndpoint() {
 
 /** A small Docker Engine API client (HTTP over the local socket). */
 export class Docker {
+	/** ep: { socketPath } or { host, port }, text (for messages), headers (sent on every request: the helper's VM wants its token), vm (the helper's VM). */
 	constructor(ep = dockerEndpoint()) {
 		this.ep = ep;
+	}
+
+	/** http.request options for a request to this Docker. */
+	opts(method, path, headers = {}, extra = {}) {
+		const { text, headers: always, vm, ...conn } = this.ep;
+		// The VM's own requests (/webrange/...) need a connection of their own: a kept-alive one is spliced to Docker.
+		return { ...conn, ...(path.startsWith("/webrange/") ? { agent: false } : {}), ...extra, method, path, headers: { ...always, ...headers } };
 	}
 
 	/** One request; resolves { status, headers, body: Buffer }. */
 	req(method, path, { body, headers = {}, timeout = 0 } = {}) {
 		return new Promise((resolve, reject) => {
 			const data = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
-			const r = request({ ...this.ep, method, path, timeout, headers: { ...(data ? { "content-type": "application/json", "content-length": data.length } : {}), ...headers } }, (res) => {
+			const r = request(this.opts(method, path, { ...(data ? { "content-type": "application/json", "content-length": data.length } : {}), ...headers }, { timeout }), (res) => {
 				const parts = [];
 				res.on("data", (d) => parts.push(d));
 				res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
@@ -101,7 +110,7 @@ export class Docker {
 	lines(method, path, body, onLine, headers = {}) {
 		return new Promise((resolve, reject) => {
 			const data = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
-			const r = request({ ...this.ep, method, path, headers: { ...(data ? { "content-length": data.length } : {}), ...headers } }, (res) => {
+			const r = request(this.opts(method, path, { ...(data ? { "content-length": data.length } : {}), ...headers }), (res) => {
 				let buf = "";
 				const err = [];
 				res.setEncoding("utf8");
@@ -131,11 +140,36 @@ export class Docker {
 		});
 	}
 
+	/** A request whose answer is plain text lines (the VM's builder): onLine(line) for each; resolves the status. */
+	textLines(method, path, body, onLine, headers = {}) {
+		return new Promise((resolve, reject) => {
+			const r = request(this.opts(method, path, { "content-length": body.length, ...headers }, { agent: false }), (res) => {
+				let buf = "";
+				res.setEncoding("utf8");
+				res.on("data", (d) => {
+					buf += d;
+					let i;
+					while ((i = buf.indexOf("\n")) >= 0) {
+						onLine(buf.slice(0, i).replace(/\r$/, ""));
+						buf = buf.slice(i + 1);
+					}
+				});
+				res.on("end", () => {
+					if (buf) onLine(buf);
+					resolve(res.statusCode);
+				});
+				res.on("error", reject);
+			});
+			r.on("error", reject);
+			r.end(body);
+		});
+	}
+
 	/** A hijacked connection (attach, exec start): resolves the raw socket. */
 	hijack(path, body) {
 		return new Promise((resolve, reject) => {
 			const data = Buffer.from(JSON.stringify(body ?? {}));
-			const r = request({ ...this.ep, method: "POST", path, headers: { "content-type": "application/json", "content-length": data.length, connection: "Upgrade", upgrade: "tcp" } });
+			const r = request(this.opts("POST", path, { "content-type": "application/json", "content-length": data.length, connection: "Upgrade", upgrade: "tcp" }));
 			r.on("upgrade", (res, sock, head) => {
 				if (head?.length) sock.unshift(head);
 				resolve(sock);
@@ -448,6 +482,27 @@ export class DockerSession {
 		for (const [k, v] of Object.entries(m.args ?? {})) args.push("--build-arg", `${k}=${v}`);
 		if (m.platform) args.push("--platform", m.platform.includes("/") ? m.platform : `linux/${m.platform}`);
 		args.push("-");
+		if (this.docker.ep.vm) {
+			// The helper's VM builds with its own docker CLI and BuildKit (engine/proxy).
+			const q = new URLSearchParams({ t: tag, dockerfile: m.dockerfile ?? "Dockerfile" });
+			if (m.target) q.set("target", String(m.target));
+			if (m.platform) q.set("platform", m.platform.includes("/") ? m.platform : `linux/${m.platform}`);
+			for (const [k, v] of Object.entries(m.args ?? {})) q.append("buildarg", `${k}=${v}`);
+			const tail = [];
+			let code = null;
+			const status = await this.docker.textLines("POST", `/webrange/build?${q}`, tar, (line) => {
+				const x = /^webrange-build-exit (\d+)$/.exec(line);
+				if (x) return void (code = Number(x[1]));
+				if (!line.trim()) return;
+				tail.push(line);
+				if (tail.length > 30) tail.shift();
+				out(line);
+			}, { "content-type": "application/x-tar" });
+			if (status !== 200) throw new Error(tail.at(-1) ?? `the VM's builder answered ${status}`);
+			if (code !== 0) throw new Error(tail.filter((l) => /error|failed/i.test(l)).at(-1) ?? tail.at(-1) ?? `docker build exited ${code}`);
+			const v = await this.docker.json("GET", `/images/${encodeURIComponent(tag)}/json`);
+			return imageInfo(tag, v);
+		}
 		const viaCli = await new Promise((resolve, reject) => {
 			let p;
 			try {
